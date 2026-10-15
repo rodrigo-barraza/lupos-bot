@@ -53,6 +53,7 @@ import {
 import {
   buildReferenceImagesBlock,
   buildRespondToDirective,
+  conversationHasWithheldContent,
   isPassReply,
   stripScaffoldingTags,
 } from "#root/services/discord/MessageEnvelope.ts";
@@ -61,6 +62,7 @@ import type { ReplyMode } from "#root/services/discord/Addressee.ts";
 import type { SteerableTurn } from "#root/services/discord/TurnSteering.ts";
 import PrepTimings from "#root/services/discord/PrepTimings.ts";
 import { prefetch } from "#root/utilities/PromiseMemo.ts";
+import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
 
 import utilities from "#root/utilities.ts";
 import LogFormatter from "#root/formatters/LogFormatter.ts";
@@ -1826,7 +1828,17 @@ export async function buildAndGenerateReply({
     // message to answer. It rides as an ephemeral tail turn — never
     // committed to the session — so frozen envelopes stay byte-stable
     // and the provider prompt cache survives across triggers.
+    // Without the MessageContent intent most envelopes are blank: the
+    // directive says what a content-withheld envelope is, and — when the
+    // message he answers replies to one — that he can't see it and how
+    // they can show it to him.
     const isAmbientTurn = replyMode === "ambient";
+    const repliedToWithheld =
+      !isAmbientTurn &&
+      cachedMessageReference &&
+      isMessageContentWithheld(cachedMessageReference)
+        ? { author: displayNameOf(cachedMessageReference) }
+        : undefined;
     const respondToTurn: ChatMessage = {
       role: "system",
       content: buildRespondToDirective({
@@ -1835,6 +1847,8 @@ export async function buildAndGenerateReply({
           displayNameOf(message as Message) || message.author?.username,
         authorId: message.author?.id,
         ...(isAmbientTurn && { addressed: false }),
+        contentWithheld: conversationHasWithheldContent(agentConversation),
+        repliedToWithheld,
       }),
     };
 

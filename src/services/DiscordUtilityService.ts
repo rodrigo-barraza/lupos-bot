@@ -24,6 +24,7 @@ import MessageArchive, {
   type FetchMessagesOptions,
 } from "#root/services/discord/MessageArchive.ts";
 import ChannelAnalytics from "#root/services/discord/ChannelAnalytics.ts";
+import { withLentContent } from "#root/services/discord/LentMessages.ts";
 import { errorMessage } from "#root/services/discord/errors.ts";
 
 /** Options for MongoDB-backed operations. */
@@ -149,7 +150,9 @@ const DiscordUtilityService = {
         }
       }
     }
-    return messageReference!;
+    // Discord's copy is blank when its content is withheld; a message
+    // someone showed Lupos reads as they showed it.
+    return withLentContent(messageReference!);
   },
   getDisplayNameFromUserOrMember({
     user,

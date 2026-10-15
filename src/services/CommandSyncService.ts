@@ -21,7 +21,7 @@ import type {
   Client,
   Guild,
   Collection,
-  RESTPostAPIChatInputApplicationCommandsJSONBody,
+  RESTPostAPIApplicationCommandsJSONBody,
   ApplicationCommandDataResolvable,
 } from "discord.js";
 
@@ -29,30 +29,33 @@ import DiscordWrapper from "#root/wrappers/DiscordWrapper.ts";
 import MongoService from "#root/services/MongoService.ts";
 import utilities from "#root/utilities.ts";
 import { MONGO_DB_NAME } from "#root/constants.ts";
-import type { Command } from "#root/commands/types.ts";
+import type { RegisteredCommand } from "#root/commands/types.ts";
 
 // Commands load into client.commands during init while the gateway
 // connects concurrently — poll until both are true before syncing.
 const READY_POLL_MILLISECONDS = 5_000;
 const MAX_READY_POLLS = 60;
 
-type ClientWithCommands = Client & { commands?: Collection<string, Command> };
+type ClientWithCommands = Client & {
+  commands?: Collection<string, RegisteredCommand>;
+};
 
 // ─── Pure helpers (exported for unit tests) ────────────────────
 
-/** Commands to register in a guild — a guildIds list restricts a
- *  command to exactly those guilds; no list means everywhere. */
+/** Commands to register in a guild — slash and message context-menu
+ *  commands alike. A guildIds list restricts a command to exactly those
+ *  guilds; no list means everywhere. */
 export function buildGuildCommandPayload(
-  commands: Command[],
+  commands: RegisteredCommand[],
   guildId: string,
-): RESTPostAPIChatInputApplicationCommandsJSONBody[] {
+): RESTPostAPIApplicationCommandsJSONBody[] {
   return commands
     .filter(
       (command) => !command.guildIds || command.guildIds.includes(guildId),
     )
     .map(
       (command) =>
-        command.data.toJSON() as RESTPostAPIChatInputApplicationCommandsJSONBody,
+        command.data.toJSON() as RESTPostAPIApplicationCommandsJSONBody,
     );
 }
 
@@ -110,7 +113,9 @@ async function persistGuildHash(guildId: string, hash: string): Promise<void> {
 
 // ─── Sync ──────────────────────────────────────────────────────
 
-function getLoadedCommands(client: ClientWithCommands): Command[] | null {
+function getLoadedCommands(
+  client: ClientWithCommands,
+): RegisteredCommand[] | null {
   const commands = client.commands;
   if (!commands || commands.size === 0) return null;
   return [...commands.values()];
@@ -120,7 +125,7 @@ function getLoadedCommands(client: ClientWithCommands): Command[] | null {
 async function syncGuild(
   client: Client,
   guild: Guild,
-  commands: Command[],
+  commands: RegisteredCommand[],
   guildHashes: Record<string, string>,
 ): Promise<void> {
   const payload = buildGuildCommandPayload(commands, guild.id);

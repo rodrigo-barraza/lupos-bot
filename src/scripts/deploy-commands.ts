@@ -5,7 +5,7 @@
 // afterward. Requires LUPOS_TOKEN (and any guild env vars commands
 // reference, e.g. GUILD_ID_TESTING) in the environment; run from dist.
 
-import type { RESTPostAPIChatInputApplicationCommandsJSONBody } from "discord.js";
+import type { RESTPostAPIApplicationCommandsJSONBody } from "discord.js";
 import { REST, Routes, Client, GatewayIntentBits } from "discord.js";
 import secrets from "../config.ts";
 import fs from "node:fs";
@@ -14,7 +14,7 @@ import { pathToFileURL } from "node:url";
 const { LUPOS_TOKEN } = secrets;
 
 interface DeployableCommand {
-  json: RESTPostAPIChatInputApplicationCommandsJSONBody;
+  json: RESTPostAPIApplicationCommandsJSONBody;
   /** When set, the command is only registered in these guilds. */
   guildIds?: string[];
 }
