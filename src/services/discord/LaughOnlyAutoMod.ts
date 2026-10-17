@@ -6,9 +6,10 @@
 // MessageContent intent — see wrappers/DiscordWrapper.ts): a listed
 // member's "lmao" arrives as "" and is kept. AutoMod reads the text on
 // Discord's side. In every guild that holds a member of
-// USER_IDS_LAUGH_ONLY_DELETED, Lupos keeps a keyword rule whose regex
-// matches a laugh-only message, with one action: an alert in a hidden
-// #lupos-automod channel. For each match Discord sends Lupos an
+// USER_IDS_LAUGH_ONLY_DELETED, Lupos keeps a keyword rule whose regexes
+// match a laugh-only message or a laugh with one word ("what lmao"),
+// with one action: an alert in a hidden #lupos-automod channel. For each
+// match Discord sends Lupos an
 // AutoModerationActionExecution — user, channel and message ids, none of
 // which need an intent. A listed author's message is deleted and its
 // alert kept as the record (the alert shows the text Lupos cannot read);
@@ -49,14 +50,14 @@ const RECONCILE_INTERVAL_MS = 10 * 60_000;
 const AUDIT_LOG_REASON =
   "Lupos's laugh-only rule (USER_IDS_LAUGH_ONLY_DELETED)";
 
-// ─── The pattern ───────────────────────────────────────────────
+// ─── The patterns ──────────────────────────────────────────────
 // Rust regex, as AutoMod runs it, matched against the whole message
 // (\A … \z). Discord refuses a pattern over 260 characters, or one nested
 // deeper than 10 levels as regex-syntax counts them: every group,
 // repetition, alternation, concatenation and bracketed class is a level,
 // and a class of two or more items one more. So the tokens of
 // LaughOnlyMessages' LAUGH_TOKEN are written flat — no group inside a
-// token — and the pattern sits at exactly 10. That costs three
+// token — and each pattern sits at exactly 10. That costs three
 // differences, measured on Whitemane's last two weeks of readable
 // messages (219 of the 220 laugh-only ones match, plus three typos like
 // "HAHHAHA"): tokens may run together without a separator ("lolhaha");
@@ -67,8 +68,8 @@ const AUDIT_LOG_REASON =
 /** Whitespace, punctuation (\pP) and the ASCII symbols people pad laughs with. */
 const SEPARATOR = "[\\s\\pP~^+=<>|`\u{FE0F}]";
 
-/** One token of laughter, case-insensitive through the (?i) flag. */
-const LAUGH_TOKENS = [
+/** One token of laughter written out in text or emoji, case-insensitive through the (?i) flag. */
+const TEXT_LAUGH_TOKENS = [
   "l+o[lo]*l[sz]?", // lol lool lolol lolll lolz
   "l+m+f*a+o+[sz]?", // lmao lmfao lmaooo lmaos
   "r+o+t?f+l+[mfao]*", // rofl rotfl roflmao
@@ -80,11 +81,45 @@ const LAUGH_TOKENS = [
   "l+[ue]+l+z?", // lul lulz lel
   "l+a+w+l+", // lawl
   "[\u{1F602}\u{1F923}\u{1F606}\u{1F639}\u{1F480}]", // 😂 🤣 😆 😹 💀
-  "<a?:\\w*(?:kek|lul|lmao|lol|rofl|laugh|haha|jaja|xd)\\w*:\\d+>", // <:KEKW:123>
 ];
 
+/** A custom emote whose name laughs. */
+const EMOTE_LAUGH_TOKEN =
+  "<a?:\\w*(?:kek|lul|lmao|lol|rofl|laugh|haha|jaja|xd)\\w*:\\d+>"; // <:KEKW:123>
+
+/** One or more laughs, each followed by any padding. */
+function laughs(tokens: string[]): string {
+  return `(?:(?:${tokens.join("|")})${SEPARATOR}*)+`;
+}
+
 /** A message that is nothing but laughter, in AutoMod's regex dialect. */
-export const LAUGH_ONLY_AUTOMOD_PATTERN = `(?i)\\A${SEPARATOR}*(?:(?:${LAUGH_TOKENS.join("|")})${SEPARATOR}*)+\\z`;
+export const LAUGH_ONLY_AUTOMOD_PATTERN = `(?i)\\A${SEPARATOR}*${laughs([...TEXT_LAUGH_TOKENS, EMOTE_LAUGH_TOKEN])}\\z`;
+
+// A laugh with one word before or after it ("what lmao", "lol ok") takes
+// two more patterns, one for each side: both in one would need the
+// tokens twice, well past 260 characters. A word is Rust's \w+ (letters,
+// marks, digits), held apart from the laughs by \b, so "lolok" stays
+// one word, as LaughOnlyMessages splits it. Even one side is 268
+// characters with every token, so these leave out the custom emotes:
+// "what <:KEKW:1>" is kept here, though LaughOnlyMessages takes it. One
+// gain: an emote named after a laugh, <:hehe:1>, reads as the laugh
+// "hehe" and the word "1", so the rule now flags it, as LaughOnlyMessages
+// does. In deuxv's 25,416 readable messages of 2026 to 10-09, 125 were a
+// laugh with one word, none of them with a custom emote, none with the
+// word between two laughs (also kept).
+
+/** Laughter with one word in front of it: "what lmao", "holy lol". */
+export const WORD_THEN_LAUGH_AUTOMOD_PATTERN = `(?i)\\A${SEPARATOR}*\\w+\\b${SEPARATOR}*${laughs(TEXT_LAUGH_TOKENS)}\\z`;
+
+/** Laughter with one word after it: "lol ok", "lmao cringe". */
+export const LAUGH_THEN_WORD_AUTOMOD_PATTERN = `(?i)\\A${SEPARATOR}*${laughs(TEXT_LAUGH_TOKENS)}\\b\\w+${SEPARATOR}*\\z`;
+
+/** Every regex the rule runs; a message that matches any of them is flagged. */
+export const LAUGH_AUTOMOD_PATTERNS: readonly string[] = [
+  LAUGH_ONLY_AUTOMOD_PATTERN,
+  WORD_THEN_LAUGH_AUTOMOD_PATTERN,
+  LAUGH_THEN_WORD_AUTOMOD_PATTERN,
+];
 
 // ─── Keeping the rule ──────────────────────────────────────────
 
@@ -129,13 +164,13 @@ function alertAction(channelId: string) {
   };
 }
 
-/** Whether the rule no longer runs this pattern into this channel. */
+/** Whether the rule no longer runs these patterns (in any order) into this channel. */
 function ruleDrifted(rule: AutoModerationRule, channelId: string): boolean {
   const patterns = rule.triggerMetadata.regexPatterns;
   return (
     rule.eventType !== AutoModerationRuleEventType.MessageSend ||
-    patterns.length !== 1 ||
-    patterns[0] !== LAUGH_ONLY_AUTOMOD_PATTERN ||
+    patterns.length !== LAUGH_AUTOMOD_PATTERNS.length ||
+    !LAUGH_AUTOMOD_PATTERNS.every((pattern) => patterns.includes(pattern)) ||
     rule.actions.length !== 1 ||
     rule.actions[0].type !== AutoModerationActionType.SendAlertMessage ||
     rule.actions[0].metadata.channelId !== channelId
@@ -200,7 +235,7 @@ async function resolveAlertChannel(
     type: ChannelType.GuildText,
     ...(template?.parentId ? { parent: template.parentId } : {}),
     topic:
-      "AutoMod alerts for Lupos's laugh-only rule. A listed member's laugh-only message is deleted and its alert kept here as the record; every other alert is cleared.",
+      "AutoMod alerts for Lupos's laugh-only rule. A listed member's laugh message is deleted and its alert kept here as the record; every other alert is cleared.",
     permissionOverwrites: [
       ...staffOverwrites,
       { id: everyoneId, deny: [PermissionFlagsBits.ViewChannel] },
@@ -270,7 +305,7 @@ async function reconcileGuild(
       name: AUTOMOD_RULE_NAME,
       eventType: AutoModerationRuleEventType.MessageSend,
       triggerType: AutoModerationRuleTriggerType.Keyword,
-      triggerMetadata: { regexPatterns: [LAUGH_ONLY_AUTOMOD_PATTERN] },
+      triggerMetadata: { regexPatterns: [...LAUGH_AUTOMOD_PATTERNS] },
       actions: [alertAction(channel.id)],
       enabled: true,
       reason: AUDIT_LOG_REASON,
@@ -279,11 +314,11 @@ async function reconcileGuild(
       `🤐 [LaughOnlyAutoMod] Created the AutoMod rule in "${guild.name}" (alerts in #${channel.name})`,
     );
   } else if (ruleDrifted(rule, channel.id)) {
-    // The pattern and the alert channel follow the code; whether the rule
+    // The patterns and the alert channel follow the code; whether the rule
     // is enabled, and whom it exempts, stay as the moderators set them.
     rule = await rule.edit({
       eventType: AutoModerationRuleEventType.MessageSend,
-      triggerMetadata: { regexPatterns: [LAUGH_ONLY_AUTOMOD_PATTERN] },
+      triggerMetadata: { regexPatterns: [...LAUGH_AUTOMOD_PATTERNS] },
       actions: [alertAction(channel.id)],
       reason: AUDIT_LOG_REASON,
     });
@@ -357,12 +392,12 @@ async function deleteFlaggedMessage(
     if (message.author.id !== userId || message.stickers.size > 0) return false;
     await message.delete();
     console.log(
-      `🤐 [LaughOnlyAutoMod] Deleted laugh-only message ${messageId} from ${message.author.tag} in #${"name" in channel ? channel.name : channelId} (flagged by AutoMod)`,
+      `🤐 [LaughOnlyAutoMod] Deleted laugh message ${messageId} from ${message.author.tag} in #${"name" in channel ? channel.name : channelId} (flagged by AutoMod)`,
     );
     return true;
   } catch (error: unknown) {
     console.log(
-      `Error deleting laugh-only message ${messageId} from ${userId}:`,
+      `Error deleting laugh message ${messageId} from ${userId}:`,
       error,
     );
     return false;
