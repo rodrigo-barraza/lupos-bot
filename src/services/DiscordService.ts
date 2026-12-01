@@ -121,7 +121,7 @@ import BoundedMap from "#root/utilities/BoundedMap.ts";
 import type { Command } from "#root/commands/types.ts";
 import ReactionHighlights from "#root/services/discord/ReactionHighlights.ts";
 import PresenceTracker from "#root/services/discord/PresenceTracker.ts";
-import { deleteIfLaughOnly } from "#root/services/discord/LaughOnlyMessages.ts";
+import { deleteIfLaugh } from "#root/services/discord/LaughOnlyMessages.ts";
 import LaughOnlyAutoMod from "#root/services/discord/LaughOnlyAutoMod.ts";
 
 import LogFormatter from "#root/formatters/LogFormatter.ts";
@@ -1169,8 +1169,9 @@ async function processMessage(
     return;
   }
 
-  // A listed member's NEW laugh-only messages ("lol", "lmao", "haha", …)
-  // are deleted as they arrive and never reach the rest of the pipeline.
+  // A listed member's NEW laugh-only messages ("lol", "lmao", "haha", …),
+  // and laughs with one word ("what lmao"), are deleted as they arrive and
+  // never reach the rest of the pipeline.
   // This reads the content; while Discord withholds it, LaughOnlyAutoMod
   // deletes them instead.
   if (
@@ -1180,7 +1181,7 @@ async function processMessage(
     BotSettingsService.get("USER_IDS_LAUGH_ONLY_DELETED").includes(
       message.author.id,
     ) &&
-    (await deleteIfLaughOnly(message))
+    (await deleteIfLaugh(message))
   ) {
     return;
   }
@@ -1612,7 +1613,7 @@ async function luposOnMessageUpdate(
     const fullMessage = newMessage.partial
       ? await newMessage.fetch().catch(() => null)
       : (newMessage as Message);
-    if (fullMessage && (await deleteIfLaughOnly(fullMessage))) return;
+    if (fullMessage && (await deleteIfLaugh(fullMessage))) return;
   }
 
   // Process if its author just edited the message to mention the bot

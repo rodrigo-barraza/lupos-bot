@@ -32,26 +32,40 @@ vi.mock("#root/services/BotSettingsService.ts", () => ({
 const {
   ALERT_CHANNEL_NAME,
   AUTOMOD_RULE_NAME,
+  LAUGH_AUTOMOD_PATTERNS,
   LAUGH_ONLY_AUTOMOD_PATTERN,
+  LAUGH_THEN_WORD_AUTOMOD_PATTERN,
+  WORD_THEN_LAUGH_AUTOMOD_PATTERN,
   luposOnAutoModerationActionExecution,
   reconcileLaughOnlyAutoMod,
 } = await import("#root/services/discord/LaughOnlyAutoMod.ts");
-const { isLaughOnlyMessage } =
+const { isLaughOnlyMessage, isLaughWithOneWord, isLaughMessage } =
   await import("#root/services/discord/LaughOnlyMessages.ts");
-const { LAUGHS, MIXED_LAUGHS, NOT_LAUGHS } = await import("./laughCases.ts");
+const { LAUGHS, LAUGHS_WITH_A_WORD, MIXED_LAUGHS, NOT_LAUGHS } =
+  await import("./laughCases.ts");
 
-// ─── The pattern ───────────────────────────────────────────────
+// ─── The patterns ──────────────────────────────────────────────
+
+/** Rust's \w, which is Unicode: JavaScript's is ASCII even with the u flag. */
+const RUST_WORD_CHAR = "[\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}\\p{Join_Control}]";
 
 /**
- * The pattern in JavaScript's dialect: (?i) → the i flag, \A … \z → ^ … $
- * (no m flag, so the whole message), \pP → \p{P}. Discord runs the Rust
+ * A pattern in JavaScript's dialect: (?i) → the i flag, \A … \z → ^ … $
+ * (no m flag, so the whole message), \pP → \p{P}, and \w, \b and \d
+ * spelled out as Rust reads them (Unicode). Discord runs the Rust
  * original, which was checked against the same cases with the regex crate.
  */
 function asJavaScript(pattern: string): RegExp {
   const body = pattern
     .replace(/^\(\?i\)\\A/, "^")
     .replace(/\\z$/, "$")
-    .replaceAll("\\pP", "\\p{P}");
+    .replaceAll("\\pP", "\\p{P}")
+    .replaceAll(
+      "\\b",
+      `(?:(?<=${RUST_WORD_CHAR})(?!${RUST_WORD_CHAR})|(?<!${RUST_WORD_CHAR})(?=${RUST_WORD_CHAR}))`,
+    )
+    .replaceAll("\\w", RUST_WORD_CHAR)
+    .replaceAll("\\d", "\\p{Nd}");
   return new RegExp(body, "iu");
 }
 
@@ -154,34 +168,64 @@ function nestDepth(pattern: string): number {
   return alternation();
 }
 
-describe("LAUGH_ONLY_AUTOMOD_PATTERN", () => {
-  const regex = asJavaScript(LAUGH_ONLY_AUTOMOD_PATTERN);
+describe("LAUGH_AUTOMOD_PATTERNS", () => {
+  const laughOnly = asJavaScript(LAUGH_ONLY_AUTOMOD_PATTERN);
+  const wordThenLaugh = asJavaScript(WORD_THEN_LAUGH_AUTOMOD_PATTERN);
+  const laughThenWord = asJavaScript(LAUGH_THEN_WORD_AUTOMOD_PATTERN);
+  const regexes = LAUGH_AUTOMOD_PATTERNS.map(asJavaScript);
+  /** What the rule flags: a message any of its patterns matches. */
+  const flagged = (content: string) =>
+    regexes.some((regex) => regex.test(content));
 
   it.each([...LAUGHS, ...MIXED_LAUGHS])(
     "flags a laugh-only message: %j",
     (content) => {
-      expect(regex.test(content)).toBe(true);
+      expect(laughOnly.test(content)).toBe(true);
       expect(isLaughOnlyMessage(content)).toBe(true);
     },
   );
 
+  it.each(LAUGHS_WITH_A_WORD)("flags a laugh with one word: %j", (content) => {
+    expect(flagged(content)).toBe(true);
+    expect(isLaughWithOneWord(content)).toBe(true);
+  });
+
   it.each(NOT_LAUGHS)("lets anything else through: %j", (content) => {
-    expect(regex.test(content)).toBe(false);
-    expect(isLaughOnlyMessage(content)).toBe(false);
+    expect(flagged(content)).toBe(false);
+    expect(isLaughMessage(content)).toBe(false);
   });
 
-  it("differs from isLaughOnlyMessage only where the flat pattern must", () => {
+  it("reads one word before the laughs, or one after them", () => {
+    expect(wordThenLaugh.test("What lmao")).toBe(true);
+    expect(laughThenWord.test("What lmao")).toBe(false);
+    expect(laughThenWord.test("lol ok")).toBe(true);
+    expect(wordThenLaugh.test("lol ok")).toBe(false);
+    // \b keeps a word whole: "lolok" is one word, and no laugh.
+    expect(laughThenWord.test("lolok")).toBe(false);
+    expect(wordThenLaugh.test("whatlol")).toBe(false);
+  });
+
+  it("differs from LaughOnlyMessages only where the flat patterns must", () => {
     // Tokens may run together: no room for a separator between them.
-    expect(regex.test("lolhaha")).toBe(true);
-    expect(isLaughOnlyMessage("lolhaha")).toBe(false);
-    // A custom emote counts only when its name laughs.
-    expect(regex.test("<:hehe:1>")).toBe(false);
-    expect(isLaughOnlyMessage("<:hehe:1>")).toBe(true);
+    expect(flagged("lolhaha")).toBe(true);
+    expect(isLaughMessage("lolhaha")).toBe(false);
+    // The one-word patterns have no room for the custom emotes.
+    expect(flagged("what <:KEKW:1>")).toBe(false);
+    expect(isLaughMessage("what <:KEKW:1>")).toBe(true);
+    // The laugh-only pattern takes an emote only when its name laughs;
+    // the rule still flags <:hehe:1>, read as the laugh "hehe" and the
+    // word "1", as LaughOnlyMessages takes it.
+    expect(laughOnly.test("<:hehe:1>")).toBe(false);
+    expect(flagged("<:hehe:1>")).toBe(true);
+    expect(isLaughMessage("<:hehe:1>")).toBe(true);
   });
 
-  it("fits Discord's limits: 260 characters, nesting 10 deep", () => {
-    expect([...LAUGH_ONLY_AUTOMOD_PATTERN].length).toBeLessThanOrEqual(260);
-    expect(nestDepth(LAUGH_ONLY_AUTOMOD_PATTERN)).toBeLessThanOrEqual(10);
+  it("fits Discord's limits: 10 patterns of 260 characters, nesting 10 deep", () => {
+    expect(LAUGH_AUTOMOD_PATTERNS.length).toBeLessThanOrEqual(10);
+    for (const pattern of LAUGH_AUTOMOD_PATTERNS) {
+      expect([...pattern].length).toBeLessThanOrEqual(260);
+      expect(nestDepth(pattern)).toBeLessThanOrEqual(10);
+    }
   });
 
   it("counts nesting the way regex-syntax does", () => {
@@ -215,7 +259,7 @@ function makeRule(overrides: Record<string, unknown> = {}) {
     creatorId: BOT_ID,
     enabled: true,
     eventType: 1,
-    triggerMetadata: { regexPatterns: [LAUGH_ONLY_AUTOMOD_PATTERN] },
+    triggerMetadata: { regexPatterns: [...LAUGH_AUTOMOD_PATTERNS] },
     actions: [
       {
         type: AutoModerationActionType.SendAlertMessage,
@@ -322,7 +366,7 @@ describe("reconcileLaughOnlyAutoMod", () => {
     expect(guild.autoModerationRules.create).toHaveBeenCalledWith(
       expect.objectContaining({
         name: AUTOMOD_RULE_NAME,
-        triggerMetadata: { regexPatterns: [LAUGH_ONLY_AUTOMOD_PATTERN] },
+        triggerMetadata: { regexPatterns: [...LAUGH_AUTOMOD_PATTERNS] },
         actions: [
           {
             type: AutoModerationActionType.SendAlertMessage,
@@ -416,7 +460,7 @@ describe("reconcileLaughOnlyAutoMod", () => {
 
     expect(rule.edit).toHaveBeenCalledWith(
       expect.objectContaining({
-        triggerMetadata: { regexPatterns: [LAUGH_ONLY_AUTOMOD_PATTERN] },
+        triggerMetadata: { regexPatterns: [...LAUGH_AUTOMOD_PATTERNS] },
       }),
     );
     expect(
@@ -424,6 +468,42 @@ describe("reconcileLaughOnlyAutoMod", () => {
     ).not.toHaveProperty("enabled");
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("disabled"));
     warn.mockRestore();
+  });
+
+  it("adds the one-word patterns to a rule that runs the laugh-only one alone", async () => {
+    const rule = makeRule({
+      id: "laugh-only",
+      triggerMetadata: { regexPatterns: [LAUGH_ONLY_AUTOMOD_PATTERN] },
+    });
+    const guild = makeGuild({
+      id: "laugh-only",
+      rules: [rule],
+      channels: [alertChannel],
+    });
+    await reconcileLaughOnlyAutoMod(makeClient([guild]));
+
+    expect(rule.edit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        triggerMetadata: { regexPatterns: [...LAUGH_AUTOMOD_PATTERNS] },
+      }),
+    );
+  });
+
+  it("keeps a rule whose patterns come back in another order", async () => {
+    const rule = makeRule({
+      id: "reordered",
+      triggerMetadata: {
+        regexPatterns: [...LAUGH_AUTOMOD_PATTERNS].reverse(),
+      },
+    });
+    const guild = makeGuild({
+      id: "reordered",
+      rules: [rule],
+      channels: [alertChannel],
+    });
+    await reconcileLaughOnlyAutoMod(makeClient([guild]));
+
+    expect(rule.edit).not.toHaveBeenCalled();
   });
 
   it("removes the rule from a guild with no listed member", async () => {

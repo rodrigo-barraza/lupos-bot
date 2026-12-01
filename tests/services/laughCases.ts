@@ -1,9 +1,9 @@
 /**
- * What counts as "nothing but laughing", shared by the two ways the
- * laugh-only rule is enforced: isLaughOnlyMessage, which reads the text
- * (LaughOnlyMessages.test.ts), and the AutoMod pattern Discord runs while
- * the text is withheld (LaughOnlyAutoMod.test.ts). Both must agree on
- * every case here.
+ * What the laugh-only rule takes — nothing but laughing, or a laugh with
+ * one word before or after it — shared by the two ways it is enforced:
+ * LaughOnlyMessages, which reads the text (LaughOnlyMessages.test.ts),
+ * and the AutoMod patterns Discord runs while the text is withheld
+ * (LaughOnlyAutoMod.test.ts). Both must agree on every case here.
  */
 
 export const LAUGHS = [
@@ -81,12 +81,45 @@ export const MIXED_LAUGHS = [
   '"lol"',
 ];
 
+/** A laugh with one word before or after it. */
+export const LAUGHS_WITH_A_WORD = [
+  "What lmao",
+  "what lmao",
+  "lmao what",
+  "lol what",
+  "haha ok",
+  "ok lol",
+  "lol no",
+  "lmao cringe",
+  "holy lol",
+  "lol gay",
+  "100% lmao",
+  "lmao oh?",
+  "lol.gaaayyy",
+  "**what** lmao",
+  "lmao _what_",
+  "what 😂",
+  "😂what",
+  "qué lol",
+  "<@123456> lol",
+  "lol lol what",
+  "what lol lmao",
+  "lol @everyone",
+  "loll x",
+  "hahaha!!! nice",
+  "xdd right",
+  "rofl copter",
+  "lmfao'd",
+  "ha ha ha ha yes",
+];
+
 export const NOT_LAUGHS = [
   "",
   "   ",
-  "lol what",
   "lmao no way",
-  "haha ok",
+  "holy shit lol",
+  "lol what lol",
+  "what lmao what",
   "that's funny",
   "hello",
   "hi",
@@ -94,22 +127,19 @@ export const NOT_LAUGHS = [
   "lo",
   "lo lo",
   "ok",
+  "what",
+  "lolok",
   "kekw is my favourite emote",
   "lol 👍",
+  "👍 lol",
   "👍",
   "😭",
   "lol <:sadge:1>",
+  "<:sadge:1> lol",
   "<:sadge:1>",
   "https://example.com lol",
-  "lol @everyone",
   "lolita",
-  "loll x",
-  "hahaha!!! nice",
-  "xdd right",
-  "rofl copter",
-  "lmfao'd",
   "l",
   "h",
   "a",
-  "ha ha ha ha yes",
 ];
