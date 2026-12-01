@@ -37,7 +37,9 @@ import type {
   StickerPart,
 } from "#root/services/discord/MessageEnvelope.ts";
 import type PrepTimings from "#root/services/discord/PrepTimings.ts";
+import { withLentContent } from "#root/services/discord/LentMessages.ts";
 import { prefetch } from "#root/utilities/PromiseMemo.ts";
+import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
 
 interface MessageProcessingData {
   index: number;
@@ -497,7 +499,8 @@ export async function extractContentFromMessages(
                 }),
             });
           } else {
-            messageData.repliedMessage = repliedMessage;
+            // discord.js's cache holds Discord's copy — blank if withheld.
+            messageData.repliedMessage = withLentContent(repliedMessage);
           }
         }
 
@@ -638,7 +641,7 @@ export async function extractContentFromMessages(
     for (const item of allPromises.replies) {
       const result = results[resultIndex++];
       if (result.status === "fulfilled" && result.value) {
-        repliesMap[item.messageId] = result.value as Message;
+        repliesMap[item.messageId] = withLentContent(result.value as Message);
       }
     }
     options.timings?.record("media", performance.now() - firstPassStartedAt);
@@ -837,6 +840,7 @@ export async function extractContentFromMessages(
               author: displayNameOf(repliedMessage),
               authorId: repliedMessage.author?.id,
               inContext: true,
+              contentWithheld: isMessageContentWithheld(repliedMessage),
             };
           } else {
             // Reply image URLs are context, not part of the current
@@ -846,6 +850,7 @@ export async function extractContentFromMessages(
               author: displayNameOf(repliedMessage),
               authorId: repliedMessage.author?.id,
               time: toIsoTime(repliedMessage.createdTimestamp),
+              contentWithheld: isMessageContentWithheld(repliedMessage),
               content: repliedMessage.content || undefined,
               transcription: repliedParts?.transcription,
               attachments: repliedParts?.attachments,
@@ -868,6 +873,7 @@ export async function extractContentFromMessages(
           time: toIsoTime(recentMessage.createdTimestamp),
           sequence: { index: userMessageXofY, total: sequentialUserMessages },
           edited: !!recentMessage.editedTimestamp,
+          contentWithheld: isMessageContentWithheld(recentMessage),
           replyTo,
           content: recentMessage.content || undefined,
           transcription: bodyParts.transcription,

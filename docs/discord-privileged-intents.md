@@ -23,6 +23,11 @@ about 19,800 users across 7 servers, Whitemane Forever alone about 15,100.
   down for five minutes, and `/health` shows `gatewayDownSince`.
 - **2026-10-10, 03:44 UTC:** the fallback deployed (master `e128b41`); Lupos
   is back online without the three intents.
+- **2026-10-14:** Server Members approved (flags `18890752`, bit 14) and
+  picked up on a restart at 19:19 UTC. Presence and Message Content are
+  still withheld.
+- **2026-10-15:** the owner decided to request Message Content now. The
+  texts are under "The Message Content request" below.
 - **Check what is granted:** `GET /applications/@me` with the bot token;
   in `flags`, bits 12/13 = Presence, 14/15 = Server Members, 18/19 =
   Message Content (the plain bit once approved through review, the
@@ -35,7 +40,7 @@ about 19,800 users across 7 servers, Whitemane Forever alone about 15,100.
 | --- | --- | --- |
 | Server Members | Join screening: accounts under four weeks old are kicked, a #politics mute is re-applied on rejoin, birthdays re-synced. Role-combination kick for new accounts. Onboarding completion: role-picker refresh, birthday DM prompt. #leavers log. Moderator sweeps (age purge, combo backfill, role revoke). Dashboard member list; the role jobs' view of who holds yapper / overreactor / birthday. | No join, update or leave events: no screening, onboarding prompt or leave log. Sweeps refuse at once. The dashboard serves cached members. An activity role may stay on a previous holder Lupos has not seen since boot. |
 | Presence | Game roles from "now playing", Twitch live notifications and the streamer role in #streamers, `GameActivity` stats, presence lines in Lupos's prompt, dashboard status. | All of it stops quietly. |
-| Message Content | Answering his name ("Lupos, …") and ping-off replies, ambient chime-ins, jukebox text commands, the `Messages` archive's content and media, deleted / edited message logs, the laugh-only rule, reaction highlights, other people's messages in his conversation context, conversation summaries. | Lupos still answers @-mentions, replies with the ping on, slash commands and buttons — Discord sends content for those, DMs and his own messages only. Other people's messages are blank, so his context is too. The archive stores metadata and marks new documents `contentWithheld: true` (the rescrape mode can fill them in once access is back); it never blanks content it already holds. The laugh-only rule runs through AutoMod instead: Lupos keeps a regex rule in each server with a listed member, whose alerts (in a hidden #lupos-automod) tell him which message to delete (`LaughOnlyAutoMod`; the rule is removed once Message Content is back). |
+| Message Content | Answering his name ("Lupos, …") and ping-off replies, ambient chime-ins, jukebox text commands, the `Messages` archive's content and media, deleted / edited message logs, the laugh-only rule, reaction highlights, other people's messages in his conversation context, conversation summaries. | Lupos still answers @-mentions, replies with the ping on, slash commands and buttons — Discord sends content for those, DMs and his own messages only. Other people's messages are blank, so his context is too. The archive stores metadata and marks new documents `contentWithheld: true` (the rescrape mode can fill them in once access is back); it never blanks content it already holds. The laugh-only rule runs through AutoMod instead: Lupos keeps a regex rule in each server with a listed member, whose alerts (in a hidden #lupos-automod) tell him which message to delete (`LaughOnlyAutoMod`; the rule is removed once Message Content is back). The message someone replies to is blank as well, gateway and REST alike, even when their reply @-mentions him: the last reply whose target he could read was on 2026-10-09 at 05:30 PDT. His prompt marks a blank message `content-withheld="true"` and tells him he can't see it, so he doesn't take it for an empty message. **Show Lupos** (right-click a message → Apps → Show Lupos) lends him that one message for a day, since Discord sends a message command its target in full (`LentMessages`, `commands/context/showLupos.ts`). If the person showing it had just asked him about it, he answers that ask again. |
 
 ## What the review asks for
 
@@ -101,6 +106,98 @@ turnaround time is published. Approved apps reapply every year.
 - **Message Content only as a separate, later request**, and only once the
   archive's retention, hard deletion and scraping modes have been settled —
   as it stands, the honest data-handling answer is the case against it.
+  *Superseded 2026-10-15:* Server Members is approved, so a Message Content
+  denial can no longer take it down, and the owner chose to apply now
+  rather than leave replies, conversation context and highlights blind.
+
+## The Message Content request (prepared 2026-10-15)
+
+Same form as the Server Members request below. Check **Message Content
+only** (Server Members is already approved; Presence stays off). Facts
+behind the texts, checked 2026-10-15:
+
+- Replies: Prism's stored prompts (`prism.agent_conversations`, project
+  `lupos`) show replies to someone else's message carrying that message's
+  text 21 of 24 times before 2026-10-09 and 0 of 31 times from 10-10 to the
+  10-14 approval.
+- Conversation window: `generateTextDetermineHowManyMessagesToFetch` picks
+  5 / 20 / 50 / 75 / 100 messages; 500 are fetched for counts and keyword
+  matching, and at most 100 reach the model.
+- Highlights: five distinct members reacting (any emoji) repost a message
+  to #highlights; posts since 10-10 have no text or image.
+- Not claimed: ambient chime-ins (`CHANNEL_IDS_AMBIENT` is empty), the
+  #jukebox text commands (no message there since 2025-12-08), and the
+  deleted-message log. Its channel `CHANNEL_ID_DELETED_MESSAGES`
+  (1392636842645520416, created beside #leavers-log …415) no longer
+  exists, so it has been logging nothing. The Server Members request's
+  Application Details still listed it, and a `/years` command that
+  doesn't exist. Both are dropped below.
+
+**Application Details** (1595 characters; the 2026-10-09 text
+without `/years` and the deleted-message log)
+
+```text
+Lupos is the community bot of Whitemane Forever (discord.gg/classicwhitemane), a World of Warcraft community of about 15,000 members, and is in a few smaller servers. It does three things.
+
+Character chat: when someone @-mentions Lupos or replies to one of its messages, it answers in character using an AI model. It can read images in the message, reply with a generated image, a sound effect or a voice clip, and set reminders. A simulated mood and needs (hunger, energy and so on) color its replies; they are shown live at https://lupos.rod.dev.
+
+Games and statistics, as slash commands: /deathroll, /heist and /gold (dice and heist games played for virtual gold, no real money), /roll, /guesswho (guess who wrote an anonymous quote), /leaderboard, /heatmap, /wordcloud and /mentions (activity statistics from the server's message history), and /beatup and /shock (playful timeouts of a few seconds to a minute). Rotating roles go to the most active chatter and reactor, a birthday role to members who share their birthday, role pickers let members choose roles, and popular messages are reposted to a highlights channel.
+
+Moderation for Whitemane Forever: new members are screened on join (accounts under four weeks old are removed, as are new accounts that match a known spam role pattern), mutes are re-applied to members who leave and rejoin, and moderators get a leave log.
+
+Lupos keeps a log of the messages in its servers for these statistics, games and logs. Our privacy policy at https://lupos.rod.dev/privacy says what is collected, who it is shared with and how to have it deleted.
+```
+
+**Privacy Policy:** Yes, same answers as below
+(https://lupos.rod.dev/privacy).
+
+**Message Content Intent** (1913 characters)
+
+```text
+Members of Whitemane Forever, a World of Warcraft server of about 15,000, talk with Lupos as a character in chat. To answer well it needs messages that do not mention it, and Discord withholds those:
+
+1. The message being asked about. Members reply to someone's message and @-mention Lupos ("@Lupos what does he mean?", "@Lupos draw this"). Discord sends the reply, not the message it replies to. Since October 9 Lupos has answered these blind; on October 15 it told a member the message they replied to was empty.
+2. The conversation it is answering in. When a member @-mentions Lupos, replies to one of its messages or addresses it by name ("Lupos, ..."), it reads the channel's recent messages and passes the last 5 to 100 of them (50 by default) to the model, so it answers in context.
+3. Highlights. A message that five or more members react to is reposted with its text and images to the #highlights channel. Since October 9 those reposts have been blank.
+4. Moderation. Our moderators' rule removes laugh-only messages ("lol", "lmao") from members they list.
+
+Interactions cannot do this. The message asked about and the conversation around it are other members' messages, and highlights and the moderation rule act on posts and reactions, not on commands. A message command hands over only the one message a member clicks, as an extra step every time, and never the conversation around it.
+
+Data: to write a reply, the message Lupos answers, the messages around it and what it remembers of the member go to our AI providers (Google Gemini; OpenAI or Anthropic for some features; ElevenLabs for voice) only to produce that reply, never to train models. Lupos keeps a log of its servers' messages on a private server for highlights, its history commands and looking up earlier messages when asked. Deletion on request within 30 days, via rod.dev or a moderator. Privacy policy: https://lupos.rod.dev/privacy
+```
+
+**Screenshots** (non-expiring links, in lupos-client
+`public/review/et4ny7yyxeb0/`, live once that branch is deployed):
+
+- https://lupos.rod.dev/review/et4ny7yyxeb0/message-content-blind-reply.png
+  — 2026-10-15 in #politics: "@Lupos draw this" on another member's
+  message, and Lupos answering that it was empty (that member's text is
+  blurred).
+- `highlights-before.png` / `highlights-after.png`, to be taken by the owner:
+  the #highlights repost of 2026-09-26
+  (https://discord.com/channels/609471635308937237/1295184997006708807/1553267749831184417)
+  beside the blank one of 2026-10-15
+  (https://discord.com/channels/609471635308937237/1295184997006708807/1560409571309125834).
+
+**"Are you storing any API Data off-platform (outside of Discord)?"**
+(966 characters)
+
+```text
+Yes. Lupos keeps:
+- a log of the messages in its servers (author ID and name, channel, time, text and attachments) for the #highlights channel, its statistics and games commands, and so it can look up earlier messages when a member asks about them;
+- short notes of what members tell it in conversation, so it can remember them;
+- the moderation outcome of member events (user ID, rule applied, time) in the bot's log, which rotates within days;
+- the birthday of members who opt in, until they ask for it to be removed.
+
+Messages sent to our AI providers are processed only to write the reply and are not used to train models.
+
+Everything is stored on a private server run by the owner, in a database and file store that are not reachable from the internet, with access limited to the owner. Members can have their data deleted by messaging rod.dev on Discord or a server moderator; requests are handled within 30 days. Privacy policy: https://lupos.rod.dev/privacy
+```
+
+Then, as on the approved Server Members request: "storing API Data for 30
+days or less?" — **No**; deletion contact — rod.dev on Discord or a
+moderator in Whitemane Forever, within 30 days; "encrypting the data that
+you store at rest?" — **No**.
 
 ## The request (prepared 2026-10-09)
 

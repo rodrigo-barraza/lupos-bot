@@ -161,6 +161,11 @@ export interface ReplyToPart extends MessageBodyParts {
   inContext?: boolean;
   /** The replied-to message was deleted. */
   deleted?: boolean;
+  /**
+   * Discord withheld the replied-to message's content (Lupos has no
+   * MessageContent intent and nobody showed it to him).
+   */
+  contentWithheld?: boolean;
 }
 
 export interface DiscordMessageEnvelope extends MessageBodyParts {
@@ -177,10 +182,21 @@ export interface DiscordMessageEnvelope extends MessageBodyParts {
   /** Position in a same-author burst, only when the burst has >1 message. */
   sequence?: { index: number; total: number };
   edited?: boolean;
+  /**
+   * Discord withheld this message's content: it doesn't @-mention Lupos,
+   * he has no MessageContent intent, and nobody showed it to him.
+   */
+  contentWithheld?: boolean;
   replyTo?: ReplyToPart;
 }
 
 // ─── Rendering ────────────────────────────────────────────────
+
+/**
+ * Marks an envelope (or its <replying-to>) whose content Discord withheld.
+ * Without it a withheld message reads as one that said nothing.
+ */
+export const CONTENT_WITHHELD_ATTRIBUTE = `content-withheld="true"`;
 
 function attr(name: string, value: string | undefined | null): string {
   if (value === undefined || value === null || value === "") return "";
@@ -271,7 +287,8 @@ function renderReplyTo(replyTo: ReplyToPart): string {
     attr("author-id", replyTo.authorId) +
     attr("time", replyTo.time) +
     (replyTo.inContext ? ` in-context="true"` : "") +
-    (replyTo.deleted ? ` deleted="true"` : "");
+    (replyTo.deleted ? ` deleted="true"` : "") +
+    (replyTo.contentWithheld ? ` ${CONTENT_WITHHELD_ATTRIBUTE}` : "");
 
   // Deleted or already-in-context replies need no body — the model
   // either can't see the original or already has it verbatim above.
@@ -301,7 +318,8 @@ export function buildDiscordMessageEnvelope(
     (envelope.sequence && envelope.sequence.total > 1
       ? ` sequence="${envelope.sequence.index}/${envelope.sequence.total}"`
       : "") +
-    (envelope.edited ? ` edited="true"` : "");
+    (envelope.edited ? ` edited="true"` : "") +
+    (envelope.contentWithheld ? ` ${CONTENT_WITHHELD_ATTRIBUTE}` : "");
 
   const blocks: string[] = [];
   if (envelope.replyTo) {
@@ -325,6 +343,16 @@ export interface RespondToDirective {
    * plain self-closing directive.
    */
   addressed?: boolean;
+  /**
+   * The conversation holds content-withheld envelopes: say what they are,
+   * so he never reads one as a message that said nothing.
+   */
+  contentWithheld?: boolean;
+  /**
+   * The message being answered replies to one whose content Discord
+   * withheld — he can't see what he's being asked about.
+   */
+  repliedToWithheld?: { author?: string };
 }
 
 /**
@@ -345,11 +373,42 @@ export function buildRespondToDirective(directive: RespondToDirective): string {
   const attrs =
     attr("id", directive.id) +
     attr("author", directive.author) +
-    attr("author-id", directive.authorId);
-  if (directive.addressed !== false) {
+    attr("author-id", directive.authorId) +
+    (directive.addressed === false ? ` addressed="false"` : "");
+  const paragraphs: string[] = [];
+  if (directive.addressed === false) {
+    paragraphs.push(
+      `Nobody addressed you — this message wasn't written to you. Chime in only if you have something the room would genuinely enjoy. Otherwise stay silent: reply with exactly ${PASS_REPLY_TOKEN} and nothing else, and nothing will be posted.`,
+    );
+  }
+  if (directive.contentWithheld || directive.repliedToWithheld) {
+    paragraphs.push(
+      `Discord hides most messages from you: you only see the ones that @mention you, your own, and ones someone showed you. A message marked ${CONTENT_WITHHELD_ATTRIBUTE} is real, but you can't see its words, images or links. Never call it empty and never guess what it says.`,
+    );
+  }
+  if (directive.repliedToWithheld) {
+    const whose = directive.repliedToWithheld.author
+      ? `${sanitizeUntrustedText(directive.repliedToWithheld.author)}'s message`
+      : "a message";
+    paragraphs.push(
+      `This one replies to ${whose}, which you can't see. Say so plainly, and tell them how to show it to you: right-click it (long-press on mobile) → Apps → Show Lupos. Once they do, you'll see it and answer them. Pasting its text into a message that @mentions you works too.`,
+    );
+  }
+  if (paragraphs.length === 0) {
     return `<respond-to${attrs} />`;
   }
-  return `<respond-to${attrs} addressed="false">\n\nNobody addressed you — this message wasn't written to you. Chime in only if you have something the room would genuinely enjoy. Otherwise stay silent: reply with exactly ${PASS_REPLY_TOKEN} and nothing else, and nothing will be posted.\n\n</respond-to>`;
+  return `<respond-to${attrs}>\n\n${paragraphs.join("\n\n")}\n\n</respond-to>`;
+}
+
+/** Whether any turn of the conversation holds a content-withheld envelope. */
+export function conversationHasWithheldContent(
+  messages: readonly { content?: unknown }[],
+): boolean {
+  return messages.some(
+    (message) =>
+      typeof message.content === "string" &&
+      message.content.includes(CONTENT_WITHHELD_ATTRIBUTE),
+  );
 }
 
 /**

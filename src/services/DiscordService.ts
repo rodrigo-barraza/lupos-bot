@@ -12,6 +12,8 @@ import type {
   PartialMessageReaction,
   PartialMessage,
   Interaction,
+  ChatInputCommandInteraction,
+  MessageContextMenuCommandInteraction,
   Guild,
   TextChannel,
   Collection as DiscordCollection,
@@ -118,11 +120,19 @@ import { luposOnChannelCreate } from "#root/services/discord/OnboardingDefaults.
 // with ButtonRouter at module load.
 import { generateRolesEmbedMessage } from "#root/services/discord/RolePicker.ts";
 import BoundedMap from "#root/utilities/BoundedMap.ts";
-import type { Command } from "#root/commands/types.ts";
+import { commandFor, isMessageCommand } from "#root/commands/types.ts";
+import type { RegisteredCommand } from "#root/commands/types.ts";
 import ReactionHighlights from "#root/services/discord/ReactionHighlights.ts";
 import PresenceTracker from "#root/services/discord/PresenceTracker.ts";
 import { deleteIfLaugh } from "#root/services/discord/LaughOnlyMessages.ts";
 import LaughOnlyAutoMod from "#root/services/discord/LaughOnlyAutoMod.ts";
+import {
+  applyLends,
+  findAnsweredAsk,
+  forgetLend,
+  forgetLendIfEdited,
+  withLentContent,
+} from "#root/services/discord/LentMessages.ts";
 
 import LogFormatter from "#root/formatters/LogFormatter.ts";
 
@@ -210,6 +220,9 @@ async function replyMessage(
 ) {
   // Handles incoming Discord messages and message updates
   const message = queuedDatum.message;
+  // Messages someone showed him ("Show Lupos") read as they were shown.
+  // Applied as the turn starts, so a message shown while it queued counts.
+  applyLends(queuedDatum.recentMessages);
   const timings =
     queuedDatum.timings ?? new PrepTimings(message.createdTimestamp);
   timings.recordQueueWait();
@@ -1031,8 +1044,10 @@ async function rejectIfFlaggedContent(message: Message) {
   // Check replied-to message content
   if (message.reference && (message.reference.messageId as string)) {
     try {
-      const repliedMessage = await (message as Message).channel.messages.fetch(
-        message.reference.messageId as string,
+      const repliedMessage = withLentContent(
+        await (message as Message).channel.messages.fetch(
+          message.reference.messageId as string,
+        ),
       );
       if (
         repliedMessage.content &&
@@ -1523,6 +1538,50 @@ async function acceptAndQueueReply(
   }
 }
 
+/**
+ * Someone just showed Lupos a message he couldn't read ("Show Lupos").
+ * If they had asked him about it moments ago and he answered without
+ * seeing it (findAnsweredAsk), that ask goes through the gates again, now
+ * that he can see what it replies to. Returns whether the ask was taken
+ * up again; its turn runs in the background.
+ */
+async function reanswerAfterShow(
+  client: Client,
+  shown: Message,
+  askerId: string,
+): Promise<boolean> {
+  const localMongo = MongoService.getClient("local");
+  const lupos = client.user;
+  if (!localMongo || !lupos) return false;
+  const recent = await DiscordUtilityService.fetchMessages(
+    client,
+    shown.channelId,
+    { limit: 100 },
+  );
+  if (!recent) return false;
+  const ask = findAnsweredAsk(recent.values(), {
+    shownId: shown.id,
+    askerId,
+    luposId: lupos.id,
+  });
+  if (!ask) return false;
+  console.log(
+    `👀 [DiscordService] ${ask.author.username} showed Lupos message ${shown.id} — taking up their ask ${ask.id} again.`,
+  );
+  void processMessage(
+    client,
+    { mongo: localMongo, localMongo },
+    ask,
+    "UPDATE",
+  ).catch((error: unknown) =>
+    console.error(
+      `❌ [DiscordService] Answering ask ${ask.id} again failed:`,
+      error,
+    ),
+  );
+  return true;
+}
+
 async function luposOnMessageCreate(
   client: Client,
   {
@@ -1597,6 +1656,8 @@ async function luposOnMessageUpdate(
     newMessage.channel.id,
     newMessage.id,
   );
+  // An edit makes the copy someone showed him ("Show Lupos") stale.
+  forgetLendIfEdited(newMessage.id, newMessage.editedTimestamp ?? null);
 
   // Editing a message down to a laugh is a way round the laugh-only rule,
   // so a listed member's edits are checked too (the update event can be
@@ -1663,6 +1724,7 @@ async function luposOnMessageDelete(
   // A deletion inside a frozen piggyback session makes its bytes stale —
   // drop the session so the next trigger rebuilds from live history.
   ChannelSessionCache.invalidateIfContains(message.channel.id, message.id);
+  forgetLend(message.id);
   return DeletedMessageLogger.handleMessageDelete(client, mongo, message);
 }
 
@@ -1810,14 +1872,21 @@ for (const youtubeButtonId of Object.keys(YOUTUBE_BUTTON_ACTIONS)) {
 // Per-user command cooldowns: "commandName:userId" → true while cooling down.
 const commandCooldowns = new BoundedMap<string, boolean>(5000, 60 * 60 * 1000);
 
-async function dispatchSlashCommand(
+async function dispatchCommand(
   client: Client,
-  interaction: import("discord.js").ChatInputCommandInteraction,
+  interaction:
+    | ChatInputCommandInteraction
+    | MessageContextMenuCommandInteraction,
 ) {
-  const functionName = "dispatchSlashCommand";
-  const command = (
-    client as Client & { commands: DiscordCollection<string, Command> }
-  ).commands.get(interaction.commandName);
+  const functionName = "dispatchCommand";
+  const command = commandFor(
+    (
+      client as Client & {
+        commands: DiscordCollection<string, RegisteredCommand>;
+      }
+    ).commands,
+    interaction,
+  );
 
   if (!command) {
     console.error(...LogFormatter.commandNotFound(functionName, interaction));
@@ -1852,7 +1921,7 @@ async function dispatchSlashCommand(
     const cooldownKey = `${interaction.commandName}:${interaction.user.id}`;
     if (commandCooldowns.has(cooldownKey)) {
       await interaction.reply({
-        content: `⏳ Slow down — you can use /${interaction.commandName} again shortly.`,
+        content: `⏳ Slow down — you can use ${interaction.isChatInputCommand() ? `/${interaction.commandName}` : `"${interaction.commandName}"`} again shortly.`,
         ephemeral: true,
       });
       return;
@@ -1865,7 +1934,13 @@ async function dispatchSlashCommand(
   }
 
   try {
-    await command.execute(interaction);
+    if (isMessageCommand(command)) {
+      await command.execute(
+        interaction as MessageContextMenuCommandInteraction,
+      );
+    } else {
+      await command.execute(interaction as ChatInputCommandInteraction);
+    }
   } catch (error: unknown) {
     // Always log — a command failure must never be silent.
     console.log(
@@ -1902,7 +1977,12 @@ async function luposOnInteractionCreate(
       await interaction.reply("Pong!");
       return;
     }
-    await dispatchSlashCommand(client, interaction);
+    await dispatchCommand(client, interaction);
+  } else if (interaction.isMessageContextMenuCommand()) {
+    console.log(
+      ...LogFormatter.interactionCreateCommand(functionName, interaction),
+    );
+    await dispatchCommand(client, interaction);
   }
 }
 
@@ -2252,5 +2332,7 @@ const DiscordService = {
 
 // The message gate, exported for tests (mocked discord.js objects).
 export { processMessage };
+// For the "Show Lupos" message command (commands/context/showLupos.ts).
+export { reanswerAfterShow };
 
 export default DiscordService;
