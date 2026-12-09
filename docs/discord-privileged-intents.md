@@ -42,6 +42,19 @@ about 19,800 users across 7 servers, Whitemane Forever alone about 15,100.
 | Presence | Game roles from "now playing", Twitch live notifications and the streamer role in #streamers, `GameActivity` stats, presence lines in Lupos's prompt, dashboard status. | All of it stops quietly. |
 | Message Content | Answering his name ("Lupos, …") and ping-off replies, ambient chime-ins, jukebox text commands, the `Messages` archive's content and media, deleted / edited message logs, the laugh-only rule, reaction highlights, other people's messages in his conversation context, conversation summaries. | Lupos still answers @-mentions, replies with the ping on, slash commands and buttons — Discord sends content for those, DMs and his own messages only. Other people's messages are blank, so his context is too. The archive stores metadata and marks new documents `contentWithheld: true` (the rescrape mode can fill them in once access is back); it never blanks content it already holds. The laugh-only rule runs through AutoMod instead: Lupos keeps a regex rule in each server with a listed member, whose alerts (in a hidden #lupos-automod) tell him which message to delete (`LaughOnlyAutoMod`; the rule is removed once Message Content is back). The message someone replies to is blank as well, gateway and REST alike, even when their reply @-mentions him: the last reply whose target he could read was on 2026-10-09 at 05:30 PDT. His prompt marks a blank message `content-withheld="true"` and tells him he can't see it, so he doesn't take it for an empty message. **Show Lupos** (right-click a message → Apps → Show Lupos) lends him that one message for a day, since Discord sends a message command its target in full (`LentMessages`, `commands/context/showLupos.ts`). If the person showing it had just asked him about it, he answers that ask again. |
 
+## Replies of replies (2026-12-09)
+
+The message Lupos answers brings its whole reply chain, not only the
+message it replies to: in "@Lupos which time did they agree on?" replying
+to "the later one works", which replies to "raid at 7 or 9?", both earlier
+links are quoted, oldest first, nested in its `<replying-to>`. The walk
+follows the chain through messages already in the window and then quotes
+up to `REPLY_CHAIN_DEPTH` (4) links beyond the parent, each from the
+window, the cache or one REST fetch (`ConversationExtractor.ts`
+`earlierLinks`). Other messages in the window keep one level. Without
+Message Content the links arrive withheld like every other message, so
+this needs the intent back to read anything.
+
 ## What the review asks for
 
 Sources: Discord's

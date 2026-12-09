@@ -166,6 +166,12 @@ export interface ReplyToPart extends MessageBodyParts {
    * MessageContent intent and nobody showed it to him).
    */
   contentWithheld?: boolean;
+  /**
+   * The message this one replies to in turn — set only along the reply
+   * chain of the message Lupos answers, so "@Lupos which did they pick?"
+   * on a reply to a reply reads the whole exchange, not its last line.
+   */
+  replyTo?: ReplyToPart;
 }
 
 export interface DiscordMessageEnvelope extends MessageBodyParts {
@@ -248,7 +254,8 @@ export function renderEmbed(embed: EmbedPart): string {
       : attr("url", embed.url);
   const attrs = attr("title", embed.title) + urlAttr;
   const bodyLines: string[] = [];
-  if (embed.description) bodyLines.push(sanitizeUntrustedText(embed.description));
+  if (embed.description)
+    bodyLines.push(sanitizeUntrustedText(embed.description));
   for (const field of embed.fields ?? []) {
     bodyLines.push(sanitizeUntrustedText(field));
   }
@@ -261,7 +268,9 @@ export function renderEmbed(embed: EmbedPart): string {
 function renderBodyParts(parts: MessageBodyParts): string[] {
   const blocks: string[] = [];
   if (parts.content?.trim()) {
-    blocks.push(`<content>\n${sanitizeUntrustedText(parts.content)}\n</content>`);
+    blocks.push(
+      `<content>\n${sanitizeUntrustedText(parts.content)}\n</content>`,
+    );
   }
   if (parts.transcription?.trim()) {
     blocks.push(
@@ -292,8 +301,14 @@ function renderReplyTo(replyTo: ReplyToPart): string {
 
   // Deleted or already-in-context replies need no body — the model
   // either can't see the original or already has it verbatim above.
+  // An earlier message in the chain comes first: it was written first.
   const bodyBlocks =
-    replyTo.deleted || replyTo.inContext ? [] : renderBodyParts(replyTo);
+    replyTo.deleted || replyTo.inContext
+      ? []
+      : [
+          ...(replyTo.replyTo ? [renderReplyTo(replyTo.replyTo)] : []),
+          ...renderBodyParts(replyTo),
+        ];
   if (bodyBlocks.length === 0) {
     return `<replying-to${attrs} />`;
   }

@@ -658,6 +658,55 @@ export async function extractContentFromMessages(
         messagesImagesCollection,
         localMongo,
       );
+    // The reply chain of the message Lupos answers: a reply to a reply to
+    // a reply is one exchange, and the question ("@Lupos which time did
+    // they agree on?") is usually about its earlier links. Walk the
+    // in-window part of the chain from the trigger; from the first message
+    // whose parent lies outside the window, quote up to REPLY_CHAIN_DEPTH
+    // earlier links nested inside its <replying-to>.
+    const triggerMessage = message as Message;
+    const chainIds = new Set([triggerMessage.id]);
+    for (
+      let link: Message | undefined = triggerMessage;
+      link?.reference?.messageId &&
+      inContextMessageIds.has(link.reference.messageId) &&
+      !chainIds.has(link.reference.messageId);
+    ) {
+      link = recentMessages.get(link.reference.messageId);
+      if (link) chainIds.add(link.id);
+    }
+    const earlierLinks = async (
+      from: Message,
+      depth: number,
+    ): Promise<ReplyToPart | undefined> => {
+      const id = from.reference?.messageId;
+      if (!id || depth <= 0) return undefined;
+      const known = recentMessages.get(id);
+      if (inContextMessageIds.has(id)) {
+        return {
+          id,
+          author: known ? displayNameOf(known) : undefined,
+          authorId: known?.author?.id,
+          inContext: true,
+          contentWithheld: known ? isMessageContentWithheld(known) : undefined,
+        };
+      }
+      const channel = from.channel ?? triggerMessage.channel;
+      const found: Message | null | undefined =
+        known ??
+        channel?.messages.cache.get(id) ??
+        (await channel?.messages.fetch(id).catch((error: Error) => {
+          console.log(`Could not fetch earlier reply ${id}:`, error.message);
+          return null;
+        }));
+      if (!found) return { id, deleted: true };
+      const parent = withLentContent(found);
+      const [parts, earlier] = await Promise.all([
+        collectBodyParts(parent),
+        earlierLinks(parent, depth - 1),
+      ]);
+      return { ...quotedReplyOf(parent, parts), replyTo: earlier };
+    };
     const collectedBodyParts = await Promise.all(
       messageProcessingData.map(async (messageData) => {
         if (messageData.isBot) return null;
@@ -669,19 +718,19 @@ export async function extractContentFromMessages(
           !!recentMessage.reference?.messageId &&
           !!repliedMessage &&
           !inContextMessageIds.has(repliedMessage.id);
-        const [bodyParts, repliedParts] = await Promise.all([
+        const [bodyParts, repliedParts, earlierReplies] = await Promise.all([
           collectBodyParts(recentMessage),
           quotesReply ? collectBodyParts(repliedMessage!) : undefined,
+          quotesReply && chainIds.has(recentMessage.id)
+            ? earlierLinks(repliedMessage!, REPLY_CHAIN_DEPTH)
+            : undefined,
         ]);
-        return { repliedMessage, bodyParts, repliedParts };
+        return { repliedMessage, bodyParts, repliedParts, earlierReplies };
       }),
     );
 
     // Build conversation with all collected data
-    for (const [
-      messageIndex,
-      messageData,
-    ] of messageProcessingData.entries()) {
+    for (const [messageIndex, messageData] of messageProcessingData.entries()) {
       const {
         recentMessage,
         user,
@@ -822,7 +871,7 @@ export async function extractContentFromMessages(
         }
       } else {
         // ── User message → <discord-message> envelope ─────────────
-        const { repliedMessage, bodyParts, repliedParts } =
+        const { repliedMessage, bodyParts, repliedParts, earlierReplies } =
           collectedBodyParts[messageIndex]!;
 
         let replyTo: ReplyToPart | undefined;
@@ -846,16 +895,8 @@ export async function extractContentFromMessages(
             // Reply image URLs are context, not part of the current
             // message — captions are included, images not re-attached.
             replyTo = {
-              id: repliedMessage.id,
-              author: displayNameOf(repliedMessage),
-              authorId: repliedMessage.author?.id,
-              time: toIsoTime(repliedMessage.createdTimestamp),
-              contentWithheld: isMessageContentWithheld(repliedMessage),
-              content: repliedMessage.content || undefined,
-              transcription: repliedParts?.transcription,
-              attachments: repliedParts?.attachments,
-              sticker: repliedParts?.sticker,
-              reactions: reactionsPartOf(repliedMessage),
+              ...quotedReplyOf(repliedMessage, repliedParts),
+              replyTo: earlierReplies,
             };
           }
         }
@@ -896,7 +937,10 @@ export async function extractContentFromMessages(
         conversation.push(msgEntry);
       }
     }
-    options.timings?.record("envelopes", performance.now() - envelopesStartedAt);
+    options.timings?.record(
+      "envelopes",
+      performance.now() - envelopesStartedAt,
+    );
   }
 
   // Clean up collections
@@ -921,6 +965,28 @@ export async function extractContentFromMessages(
 }
 
 /** Display name of a message's author: server nickname > global name > username. */
+/** How many links before the quoted parent a reply chain is followed. */
+export const REPLY_CHAIN_DEPTH = 4;
+
+/** A replied-to message quoted in full (its images as captions only). */
+function quotedReplyOf(
+  message: Message,
+  parts: Awaited<ReturnType<typeof collectMessageBodyParts>> | undefined,
+): ReplyToPart {
+  return {
+    id: message.id,
+    author: displayNameOf(message),
+    authorId: message.author?.id,
+    time: toIsoTime(message.createdTimestamp),
+    contentWithheld: isMessageContentWithheld(message),
+    content: message.content || undefined,
+    transcription: parts?.transcription,
+    attachments: parts?.attachments,
+    sticker: parts?.sticker,
+    reactions: reactionsPartOf(message),
+  };
+}
+
 export function displayNameOf(message: Message): string | undefined {
   return (
     message.member?.displayName ||
@@ -990,8 +1056,7 @@ export async function collectMessageBodyParts(
   const imagesCollection = messagesImagesCollection.get(message.id);
 
   const transcription = transcriptionsCollection?.size
-    ? transcriptionsCollection.values().next().value?.transcription ||
-      undefined
+    ? transcriptionsCollection.values().next().value?.transcription || undefined
     : undefined;
 
   const attachments: AttachmentPart[] = [];

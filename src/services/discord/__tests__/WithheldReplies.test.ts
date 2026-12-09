@@ -253,3 +253,109 @@ describe("a reply to a message Discord withheld", () => {
     expect(directive).not.toContain("Show Lupos");
   });
 });
+
+describe("a reply to a reply", () => {
+  // Discord sends these in full once Lupos holds MessageContent again.
+  const RAID_TIMES = fakeMessage({
+    id: "1560400000000000001",
+    content: "raid at 7 or 9?",
+    authorId: GLITTERBUG_ID,
+    username: "glitterbug",
+  });
+  const LATER = fakeMessage({
+    id: "1560400000000000002",
+    content: "the later one works",
+    authorId: "300000000000000001",
+    username: "kash",
+    referenceId: RAID_TIMES.id,
+  });
+  const ASK = fakeMessage({
+    id: "1560400000000000003",
+    content: `<@${BOT_ID}> which time did they agree on?`,
+    authorId: RODRIGO_ID,
+    username: "rod.dev",
+    referenceId: LATER.id,
+  });
+  const byId = (messages: FakeMessage[]) => async (id: string) =>
+    messages.find((m) => m.id === id) ?? null;
+
+  it("quotes the earlier links of the chain, oldest first", async () => {
+    channel.messages.fetch.mockImplementation(byId([RAID_TIMES, LATER]));
+    const { envelopes } = await turn(ASK, [ASK]);
+    const ask = envelopes[0];
+    expect(ask).toContain("the later one works");
+    expect(ask).toContain("raid at 7 or 9?");
+    expect(ask.indexOf("raid at 7 or 9?")).toBeLessThan(
+      ask.indexOf("the later one works"),
+    );
+    expect(ask).toContain(`<replying-to id="${RAID_TIMES.id}"`);
+  });
+
+  it("follows the chain past a parent that is already in the window", async () => {
+    const FIRST = fakeMessage({
+      id: "1560399999999999999",
+      content: "who's free tonight?",
+      authorId: "300000000000000003",
+      username: "nima",
+    });
+    const timesReplyingToFirst = {
+      ...RAID_TIMES,
+      reference: { messageId: FIRST.id },
+    };
+    channel.messages.fetch.mockImplementation(
+      byId([timesReplyingToFirst, FIRST]),
+    );
+    const { envelopes } = await turn(ASK, [LATER, ASK]);
+    expect(envelopes[0]).toContain("raid at 7 or 9?");
+    expect(envelopes[0]).toContain("who's free tonight?");
+    expect(envelopes[1]).toContain(
+      `<replying-to id="${LATER.id}" author="kash" author-id="300000000000000001" in-context="true" />`,
+    );
+  });
+
+  it("stops REPLY_CHAIN_DEPTH links before the quoted parent", async () => {
+    const chain: FakeMessage[] = [];
+    for (let i = 0; i < 8; i++) {
+      chain.push(
+        fakeMessage({
+          id: `15604100000000000${10 + i}`,
+          content: `link ${i}`,
+          authorId: "300000000000000001",
+          username: "kash",
+          referenceId: i ? chain[i - 1].id : undefined,
+        }),
+      );
+    }
+    const ask = fakeMessage({
+      id: "1560410000000000099",
+      content: `<@${BOT_ID}> sum this up`,
+      authorId: RODRIGO_ID,
+      username: "rod.dev",
+      referenceId: chain[7].id,
+    });
+    channel.messages.fetch.mockImplementation(byId(chain));
+    const { envelopes } = await turn(ask, [ask]);
+    for (let i = 3; i < 8; i++) expect(envelopes[0]).toContain(`link ${i}`);
+    expect(envelopes[0]).not.toContain("link 2");
+  });
+
+  it("walks no chain for a message Lupos is not answering", async () => {
+    channel.messages.fetch.mockImplementation(byId([RAID_TIMES, LATER]));
+    const other = fakeMessage({
+      id: "1560400000000000004",
+      content: "lol",
+      authorId: "300000000000000002",
+      username: "skippi",
+      referenceId: LATER.id,
+    });
+    const ask = fakeMessage({
+      id: "1560400000000000005",
+      content: `<@${BOT_ID}> hi`,
+      authorId: RODRIGO_ID,
+      username: "rod.dev",
+    });
+    const { envelopes } = await turn(ask, [other, ask]);
+    expect(envelopes[0]).toContain("the later one works");
+    expect(envelopes[0]).not.toContain("raid at 7 or 9?");
+  });
+});
