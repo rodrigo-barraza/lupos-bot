@@ -359,3 +359,36 @@ describe("a reply to a reply", () => {
     expect(envelopes[0]).not.toContain("raid at 7 or 9?");
   });
 });
+
+describe("reactions in the window", () => {
+  const reactions = (...pairs: [string, number][]) =>
+    new Collection(
+      pairs.map(([name, count]) => [
+        name,
+        { emoji: { name }, count, me: false },
+      ]),
+    );
+
+  it("shows every message's reactions with their counts, not only the trigger's", async () => {
+    const joke = {
+      ...fakeMessage({
+        id: "1560500000000000001",
+        content: "kash pulled the boss into the wipe again",
+        authorId: GLITTERBUG_ID,
+        username: "glitterbug",
+      }),
+      reactions: { cache: reactions(["😂", 5], ["💀", 2]) },
+    };
+    const ask = fakeMessage({
+      id: "1560500000000000002",
+      content: `<@${BOT_ID}> what landed?`,
+      authorId: RODRIGO_ID,
+      username: "rod.dev",
+    });
+    const { envelopes } = await turn(ask, [joke, ask]);
+    expect(envelopes[0]).toContain(
+      `<reactions count="2">😂 (5), 💀 (2)</reactions>`,
+    );
+    expect(envelopes[1]).not.toContain("<reactions");
+  });
+});

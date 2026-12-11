@@ -34,6 +34,15 @@ describe("isAddressedByName", () => {
     "lupos u there",
     "Lupos how are you",
     "@lupos, hi",
+    "lupos settle this",
+    "lupos thoughts?",
+    "lupos judge this",
+    "lupos poll those times",
+    "lupos remix that cat onto a throne",
+    "lupos catch me up on #politics",
+    "lupos fill me in",
+    "lupos recap the last hour",
+    "lupos verdict?",
   ])("addressed: %s", (text) => {
     expect(isAddressedByName(text)).toBe(true);
   });
@@ -50,6 +59,8 @@ describe("isAddressedByName", () => {
     "did you ask lupos?",
     "lupos said something weird earlier",
     "lupos made this yesterday",
+    "lupos rules",
+    "lupos settled it yesterday",
     "the lupos bot",
     "",
     "   ",
@@ -121,19 +132,25 @@ describe("repliesToUser", () => {
   });
 
   it("is false for a reply to someone else", async () => {
-    const { message, fetchReference } = replyMessage({ repliedUserId: HUMAN_ID });
+    const { message, fetchReference } = replyMessage({
+      repliedUserId: HUMAN_ID,
+    });
     expect(await repliesToUser(message, BOT_ID)).toBe(false);
     expect(fetchReference).not.toHaveBeenCalled();
   });
 
   it("resolves the author from the channel cache when repliedUser is missing", async () => {
-    const { message, fetchReference } = replyMessage({ cachedAuthorId: BOT_ID });
+    const { message, fetchReference } = replyMessage({
+      cachedAuthorId: BOT_ID,
+    });
     expect(await repliesToUser(message, BOT_ID)).toBe(true);
     expect(fetchReference).not.toHaveBeenCalled();
   });
 
   it("fetches the referenced message as a last resort", async () => {
-    const { message, fetchReference } = replyMessage({ fetchedAuthorId: BOT_ID });
+    const { message, fetchReference } = replyMessage({
+      fetchedAuthorId: BOT_ID,
+    });
     expect(await repliesToUser(message, BOT_ID)).toBe(true);
     expect(fetchReference).toHaveBeenCalledOnce();
   });
@@ -159,7 +176,10 @@ describe("resolveAddressing", () => {
   const bot = { id: BOT_ID } as User;
 
   it("prefers the @-mention", async () => {
-    const { message } = replyMessage({ mentionsBot: true, repliedUserId: BOT_ID });
+    const { message } = replyMessage({
+      mentionsBot: true,
+      repliedUserId: BOT_ID,
+    });
     expect(await resolveAddressing(message, bot)).toBe("mention");
   });
 

@@ -63,6 +63,8 @@ import type { SteerableTurn } from "#root/services/discord/TurnSteering.ts";
 import PrepTimings from "#root/services/discord/PrepTimings.ts";
 import { prefetch } from "#root/utilities/PromiseMemo.ts";
 import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
+import { presenceVisible } from "#root/services/discord/PresenceVisibility.ts";
+import { earlierChainImages } from "#root/services/discord/ReplyChainImages.ts";
 
 import utilities from "#root/utilities.ts";
 import LogFormatter from "#root/formatters/LogFormatter.ts";
@@ -1322,10 +1324,7 @@ export async function buildAndGenerateReply({
     if (message.attachments && message.attachments.size > 0) {
       const attachmentImages = messagesImagesCollection.get(
         (message as Message).id,
-      ) as import("discord.js").Collection<
-        string,
-        { url: string }
-      > | undefined;
+      ) as import("discord.js").Collection<string, { url: string }> | undefined;
       if (attachmentImages && attachmentImages.size > 0) {
         for (const imageObject of attachmentImages.values()) {
           const imageUrl = imageObject.url;
@@ -1361,10 +1360,7 @@ export async function buildAndGenerateReply({
     if (message.reference && message.reference.messageId) {
       const referencedMessageImages = messagesImagesCollection.get(
         message.reference.messageId as string,
-      ) as import("discord.js").Collection<
-        string,
-        { url: string }
-      > | undefined;
+      ) as import("discord.js").Collection<string, { url: string }> | undefined;
       // If the referenced message has an image in the collection, use that
       // (both user and bot messages are captioned into the collection)
       if (referencedMessageImages && referencedMessageImages.size > 0) {
@@ -1493,6 +1489,20 @@ export async function buildAndGenerateReply({
             );
           }
         }
+      }
+    }
+
+    // Remix chains: the pictures further up the reply chain ride along
+    // too, so a remix of a remix can combine every image of the gag.
+    if (cachedMessageReference) {
+      for (const chainImage of await earlierChainImages(
+        cachedMessageReference as Message,
+        bot.id,
+        recentMessages,
+      )) {
+        if (imageUrls.includes(chainImage.url)) continue;
+        imageLabels.push(chainImage.label);
+        imageUrls.push(chainImage.url);
       }
     }
 
@@ -1698,7 +1708,10 @@ export async function buildAndGenerateReply({
     if (messageGuildId) {
       let idsBlock = `# Discord IDs\n- Guild ID: ${messageGuildId}`;
       if (messageChannelId) idsBlock += `\n- Channel ID: ${messageChannelId}`;
-      idsBlock += `\n- Participant context above is intentionally slim. For anyone's full profile (presence, activities, roles, permissions, join/boost dates, voice state, timeout status) call get_discord_user_profile with this Guild ID and their numeric user ID (the digits inside their <@...> tag).`;
+      const presenceFields = presenceVisible(message.client)
+        ? "presence, activities, "
+        : "";
+      idsBlock += `\n- Participant context above is intentionally slim. For anyone's full profile (${presenceFields}roles, permissions, join/boost dates, voice state, timeout status) call get_discord_user_profile with this Guild ID and their numeric user ID (the digits inside their <@...> tag).`;
       platformContext.ids = idsBlock;
     }
 
@@ -1843,8 +1856,7 @@ export async function buildAndGenerateReply({
       role: "system",
       content: buildRespondToDirective({
         id: (message as Message).id,
-        author:
-          displayNameOf(message as Message) || message.author?.username,
+        author: displayNameOf(message as Message) || message.author?.username,
         authorId: message.author?.id,
         ...(isAmbientTurn && { addressed: false }),
         contentWithheld: conversationHasWithheldContent(agentConversation),
@@ -1877,7 +1889,9 @@ export async function buildAndGenerateReply({
         username: message.author?.username || "unknown",
         // One cache routing key per channel: its turns share the frozen
         // session prefix but are a new Prism conversation each.
-        ...(messageChannelId && { promptCacheKey: `lupos:${messageChannelId}` }),
+        ...(messageChannelId && {
+          promptCacheKey: `lupos:${messageChannelId}`,
+        }),
         ...AIService._getTraceParams(),
         // Stream the agent SSE when a status tracker or a steerable turn is
         // watching — presence shows live thinking/tool progress, and a

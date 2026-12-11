@@ -901,11 +901,9 @@ export async function extractContentFromMessages(
           }
         }
 
-        // The triggering message is the one the agent must answer; it is
-        // also the only one whose reactions matter (bribe detection).
-        const isTriggeringMessage =
-          recentMessage.id === (message as Message).id;
-
+        // Every message carries its reactions: they show how the room took
+        // it (which joke landed, who was piled on). A bribe still counts
+        // only on the message he answers — the persona's bribe rule says so.
         const envelopeContent = buildDiscordMessageEnvelope({
           id: recentMessage.id,
           author: displayNameOf(recentMessage) || user.username,
@@ -920,9 +918,7 @@ export async function extractContentFromMessages(
           transcription: bodyParts.transcription,
           attachments: bodyParts.attachments,
           sticker: bodyParts.sticker,
-          reactions: isTriggeringMessage
-            ? reactionsPartOf(recentMessage)
-            : undefined,
+          reactions: reactionsPartOf(recentMessage),
         });
 
         const msgEntry: ChatMessage = {

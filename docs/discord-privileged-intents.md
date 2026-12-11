@@ -64,6 +64,17 @@ window, the cache or one REST fetch (`ConversationExtractor.ts`
 Message Content the links arrive withheld like every other message, so
 this needs the intent back to read anything.
 
+## What Message Content gives him now (2026-12-11)
+
+The owner picked six things after Discord's approval:
+
+- **Reactions in his context.** Every message in his window carries its reactions with counts (`😂 (5), 💀 (2)`), not only the one he answers, so he can tell which joke landed. A bribe still counts only on the message he answers (the persona's bribe rule says so).
+- **No presence claims until Presence is granted.** `services/discord/PresenceVisibility.ts`: while the GuildPresences intent is missing, `/guild/user-profile` drops status, platforms, custom status and activities and says `presenceAvailable: false`; `/guild/members` and `/guild/voice-members` say the same, and the prompt's IDs block stops offering presence. Granted, everything comes back by itself at the next boot.
+- **Pack Court.** "lupos settle this", "lupos thoughts?", "lupos verdict?" and the rest now count as addressing him (`Addressee.ts`), and Prism's Pack Court rules have him read the exchange, name the sides by their real words, rule, sentence, and optionally fine or reward gold, open a poll or move the fight to a thread.
+- **Remix chains.** The first picture of each message above the replied-to one, up to `REPLY_CHAIN_DEPTH` links, rides as a reference image labelled EARLIER IN THE REPLY CHAIN (`ReplyChainImages.ts`), so a remix of a remix keeps the whole gag.
+- **Catch me up.** `catch_up_discord_channel` (tools-service) → `GET /guild/channel-recap` (`ChannelRecap.ts`): a channel's messages since the asker last spoke there, or the last N hours, read live from Discord, at most 300 messages and 72 hours, only a channel the asker can read.
+- **Right-click "Wolf Verdict" and "Lupos: Draw This".** `commands/context/wolfVerdict.ts` and `drawThis.ts` turn the right-click into the reply the member would have typed (`ContextAsk.ts`) and send it through `processMessage`, so every gate holds; his answer replies to the right-clicked message. "Show Lupos" stays registered as the fallback should Message Content ever be withdrawn.
+
 ## What the review asks for
 
 Sources: Discord's

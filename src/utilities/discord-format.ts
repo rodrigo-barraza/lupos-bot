@@ -174,7 +174,10 @@ export function formatReactions(
   switch (format) {
     case "inline":
       return entries
-        .map((r) => `${r.emoji.name}${r.me ? " (by you, Lupos)" : ""}`)
+        .map(
+          (r) =>
+            `${r.emoji.name} (${r.count})${r.me ? " (one by you, Lupos)" : ""}`,
+        )
         .join(", ");
     case "names":
       return entries.map((r) => r.emoji.name).join(", ");

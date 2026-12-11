@@ -80,6 +80,12 @@ import {
   setOwnNickname,
 } from "#root/services/DiscordActionService.ts";
 import RemindersService from "#root/services/RemindersService.ts";
+import { channelRecap } from "#root/services/discord/ChannelRecap.ts";
+import type { RecapQuery } from "#root/services/discord/ChannelRecap.ts";
+import {
+  presenceNotice,
+  presenceVisible,
+} from "#root/services/discord/PresenceVisibility.ts";
 
 const router = Router();
 
@@ -131,6 +137,8 @@ interface TransformedGuildMembers {
   totalMembers: number;
   roles: RoleGroup[];
   bots: MemberData[];
+  presenceAvailable: boolean;
+  presenceNote?: string;
 }
 
 /**
@@ -422,6 +430,8 @@ function formatMembersData(guild: Guild): TransformedGuildMembers {
     totalMembers: guild.memberCount,
     roles,
     bots,
+    // Without presence the list is only the bots: say so.
+    ...presenceNotice(guild.client),
   };
 }
 
@@ -1001,6 +1011,24 @@ router.get(
 
     const { channelIds, threadIds } = computeVisibleChannels(guild, member);
     res.json({ guildId, userId, channelIds, threadIds });
+  }),
+);
+
+// ─── GET /guild/channel-recap ───────────────────────────────────
+// "What did I miss?" — a channel's recent messages, read live, for the
+// catch_up_discord_channel tool. Only a channel the requester can read.
+// Query: ?guildId&channelId&requesterUserId&hours?&sinceMyLastMessage?
+//        &scopeGuildId?
+// Returns: { channel, from, to, sinceYourLastMessage?, count, truncated,
+//            messages: [{ id, time, author, content, replyTo?, url, … }] }
+router.get(
+  "/guild/channel-recap",
+  asyncHandler(async (req: Request, res: Response) => {
+    const { status, body } = await channelRecap(
+      DiscordWrapper.getClient("lupos"),
+      req.query as unknown as RecapQuery,
+    );
+    res.status(status).json(body);
   }),
 );
 
@@ -2434,7 +2462,9 @@ router.get(
             id: member.id,
             displayName: member.displayName,
             username: member.user.username,
-            status: member.presence?.status || "offline",
+            ...(presenceVisible(client) && {
+              status: member.presence?.status || "offline",
+            }),
             voiceState: {
               mute: member.voice.mute || false,
               deaf: member.voice.deaf || false,
@@ -2586,13 +2616,18 @@ router.get(
           : user.displayAvatarURL({ size: 512 }),
         bannerUrl: user.bannerURL() || null,
         profileColor: hexColor,
-        status: presence?.status || "offline",
-        activePlatforms:
-          presence?.status === "online" && presence.clientStatus
-            ? Object.keys(presence.clientStatus)
-            : [],
-        customStatus,
-        activities,
+        ...(presenceVisible(client)
+          ? {
+              presenceAvailable: true,
+              status: presence?.status || "offline",
+              activePlatforms:
+                presence?.status === "online" && presence.clientStatus
+                  ? Object.keys(presence.clientStatus)
+                  : [],
+              customStatus,
+              activities,
+            }
+          : presenceNotice(client)),
         accountCreatedAt: user.createdAt.toISOString(),
         joinedAt: member?.joinedTimestamp
           ? new Date(member.joinedTimestamp).toISOString()

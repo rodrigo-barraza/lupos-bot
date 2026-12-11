@@ -61,7 +61,17 @@ const GREETINGS = [
 // next word turns to him: a second-person word, a question word or an
 // imperative ("lupos what do you think", "lupos draw me a cat") —
 // never a third-person verb ("lupos is broken", "lupos can't draw").
-const SECOND_PERSON = ["you", "u", "ya", "ur", "your", "youre", "you're", "yall", "y'all"];
+const SECOND_PERSON = [
+  "you",
+  "u",
+  "ya",
+  "ur",
+  "your",
+  "youre",
+  "you're",
+  "yall",
+  "y'all",
+];
 const QUESTION_WORDS = [
   "what",
   "whats",
@@ -109,10 +119,35 @@ const IMPERATIVES = [
   "please",
   "pls",
   "plz",
+  // Pack Court, polls, remixes and catch-ups (2026-12-11).
+  "settle",
+  "judge",
+  "decide",
+  "rule",
+  "poll",
+  "remix",
+  "redraw",
+  "edit",
+  "recap",
+  "catch",
+  "fill",
+  "thoughts",
+  "verdict",
+  "weigh",
 ];
 // Auxiliaries count only when "you" follows: "lupos can you …" is an
 // address, "lupos can draw" / "lupos will be back" are not.
-const AUXILIARIES = ["can", "could", "would", "will", "do", "did", "are", "should", "have"];
+const AUXILIARIES = [
+  "can",
+  "could",
+  "would",
+  "will",
+  "do",
+  "did",
+  "are",
+  "should",
+  "have",
+];
 
 function escapeRegex(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -120,7 +155,9 @@ function escapeRegex(text: string): string {
 
 function alternation(words: readonly string[]): string {
   return words
-    .map((word) => escapeRegex(word).replace(/\\?'/g, "['’]").replace(/ /g, "\\s+"))
+    .map((word) =>
+      escapeRegex(word).replace(/\\?'/g, "['’]").replace(/ /g, "\\s+"),
+    )
     .join("|");
 }
 
