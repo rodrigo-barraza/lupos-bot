@@ -960,12 +960,6 @@ async function luposOnReadyCloneMessages(
     localMongo,
     DISCORD_GUILDS.whitemane,
   );
-
-  // Backfill media archive for Lupos messages with Discord CDN URLs
-  await DiscordUtilityService.backfillMediaArchive(client, localMongo, {
-    authorIds: ["1198099566088699904"],
-    guildId: DISCORD_GUILDS.whitemane,
-  });
 }
 
 async function luposOnReadyRescrapeChannels(
