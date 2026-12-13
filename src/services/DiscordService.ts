@@ -1,5 +1,5 @@
 import { confirmReactionOnly } from "#root/services/discord/ReactionOnlyReply.ts";
-import { NO_PING } from "#root/services/discord/ReplyDelivery.ts";
+import { asksToPing, NO_PING } from "#root/services/discord/ReplyDelivery.ts";
 import BotSettingsService from "#root/services/BotSettingsService.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 import { Collection, ChannelType, EmbedBuilder } from "discord.js";
@@ -538,6 +538,7 @@ ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.get
       {
         askerId: (message as Message).author.id,
         ambient: replyMode === "ambient",
+        pingTagged: asksToPing((message as Message).content),
       },
     );
     recordSessionReplyPosts(sessionChannelId, sentMessages);

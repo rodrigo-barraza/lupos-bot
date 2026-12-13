@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { MessageFlags } from "discord.js";
 
-import { mentionOptions, NO_PING } from "../ReplyDelivery.ts";
+import { asksToPing, mentionOptions, NO_PING } from "../ReplyDelivery.ts";
 
 const ASKER = "166745313258897409";
 const OTHER = "355955981202489344";
@@ -18,10 +18,24 @@ describe("a reply's mentions", () => {
     );
     expect(options.allowedMentions).toEqual({
       parse: [],
-      users: [OTHER],
+      users: [],
       repliedUser: false,
     });
     expect(options.flags).toBeUndefined();
+  });
+
+  it("ping the people he names only when the asker asked him to", () => {
+    expect(
+      asksToPing("rank chatters and @ them based on their throat game"),
+    ).toBe(true);
+    expect(asksToPing("ping kvz in an hour")).toBe(true);
+    expect(asksToPing("who is the worst chatter")).toBe(false);
+    const options = mentionOptions(`1. <@${OTHER}> 2. <@${ASKER}>`, {
+      askerId: ASKER,
+      ambient: false,
+      pingTagged: true,
+    });
+    expect(options.allowedMentions.users).toEqual([OTHER]);
   });
 
   it("ping nobody in an ambient interjection, posted silently", () => {
