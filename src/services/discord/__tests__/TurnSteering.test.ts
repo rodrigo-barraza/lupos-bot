@@ -187,9 +187,9 @@ describe("tryFoldIntoRunningTurn — who may fold", () => {
     streamingTurn();
     const followUp = fakeMessage();
     await tryFoldIntoRunningTurn(followUp, "mention");
-    expect(DiscordState.isEditANewMention(followUp.id, true, false, Date.now())).toBe(
-      false,
-    );
+    expect(
+      DiscordState.isEditANewMention(followUp.id, true, false, Date.now()),
+    ).toBe(false);
   });
 
   it("a newer turn by the same author replaces (and closes) the older one", () => {
@@ -306,6 +306,34 @@ describe("buildFoldInput", () => {
     );
     expect(text).toContain(
       'url="https://media.discordapp.net/attachments/1/3/clip.mp4"',
+    );
+  });
+
+  it("carries what the follow-up points at when the channel cache holds it", () => {
+    const pointedAt = fakeMessage({
+      authorId: BOB,
+      content: "the blue one",
+      attachments: [
+        {
+          url: "https://cdn.discordapp.com/attachments/1/9/blue.png",
+          contentType: "image/png",
+        },
+      ],
+    });
+    const message = Object.assign(
+      fakeMessage({ content: "no, this one", referenceId: pointedAt.id }),
+      {
+        channel: {
+          messages: { cache: new Collection([[pointedAt.id, pointedAt]]) },
+        },
+      },
+    );
+    const { text, images } = buildFoldInput(message);
+    expect(text).toContain(`<replying-to id="${pointedAt.id}"`);
+    expect(text).toContain('author="Bob"');
+    expect(text).toContain("the blue one");
+    expect(images).toContain(
+      "https://cdn.discordapp.com/attachments/1/9/blue.png",
     );
   });
 });

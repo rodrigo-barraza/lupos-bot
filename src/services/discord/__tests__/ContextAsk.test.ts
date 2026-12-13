@@ -89,6 +89,14 @@ describe("a right-click ask", () => {
     expect(target.react).toHaveBeenCalledWith("⏳");
   });
 
+  it("fetches as itself, never asking Discord for an id it doesn't have", async () => {
+    const { interaction, client } = interactionOn();
+    const rest = vi.spyOn(client.rest, "get");
+    const ask = askFromInteraction(interaction, "draw this");
+    expect(await ask.fetch()).toBe(ask);
+    expect(rest).not.toHaveBeenCalled();
+  });
+
   it("goes through processMessage as a new message", async () => {
     const { interaction, client } = interactionOn();
     const line = await sendAsk(interaction, "draw this", "on it");

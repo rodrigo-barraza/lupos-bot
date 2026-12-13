@@ -84,6 +84,10 @@ export function askFromInteraction(
   Object.assign(ask, {
     reply: (options: Parameters<Message["reply"]>[0]) => target.reply(options),
     react: (emoji: Parameters<Message["react"]>[0]) => target.react(emoji),
+    // The ask was never posted, so Discord has no message with its id: a
+    // refresh (the reply path fetches before sending) would 404 and the
+    // answer would never go out. The ask is already whole; it is its own fetch.
+    fetch: async () => ask,
   });
   return ask;
 }

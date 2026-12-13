@@ -435,6 +435,20 @@ export function isPassReply(text: string | null | undefined): boolean {
   return text.toLowerCase().includes(PASS_REPLY_TOKEN);
 }
 
+/**
+ * An addressed turn answered by its reaction alone: the whole reply is the
+ * pass token and nothing else. Stricter than isPassReply, since a person
+ * who asked him something must never lose a real answer to a stray token.
+ */
+export function isReactionOnlyReply(text: string | null | undefined): boolean {
+  return (text ?? "").trim().toLowerCase() === PASS_REPLY_TOKEN;
+}
+
+/** A reply with any stray pass token taken out (an answer that also said it). */
+export function withoutPassToken(text: string): string {
+  return text.replace(/\[\[pass\]\]/gi, "").trim();
+}
+
 // ─── Bot message annotation ───────────────────────────────────
 
 export interface MessageAnnotation {

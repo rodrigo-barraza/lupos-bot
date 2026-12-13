@@ -1,3 +1,5 @@
+import { confirmReactionOnly } from "#root/services/discord/ReactionOnlyReply.ts";
+import { deliveryFor } from "#root/services/discord/ReplyDelivery.ts";
 import BotSettingsService from "#root/services/BotSettingsService.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 import { Collection, ChannelType, EmbedBuilder } from "discord.js";
@@ -395,6 +397,7 @@ async function replyMessage(
     imageUrl,
     imagePrompt,
     passed,
+    reactionOnly,
   } = await buildAndGenerateReply({
     conversation: conversation as unknown as Record<string, unknown>[],
     memberMentionsCollection,
@@ -461,6 +464,28 @@ async function replyMessage(
   // stop typing unless another reply for this channel is queued. An
   // ambient turn that failed or came back empty is silent too — the
   // "..." fallback below is for people who actually asked him something.
+  // Addressed, and his reaction was the whole answer: no words, but the
+  // reaction must be there for the person who asked (ReactionOnlyReply).
+  if (reactionOnly) {
+    try {
+      const outcome = await confirmReactionOnly(message as Message);
+      if (outcome !== "reacted") {
+        console.warn(
+          `🫡 [DiscordService] Reaction-only answer to ${(message as Message).id} had no reaction on it: ${outcome}.`,
+        );
+      }
+      statusTracker.finishSuccess();
+    } catch (error: unknown) {
+      console.warn(
+        `❌ [DiscordService] Reaction-only answer to ${(message as Message).id} could not be shown: ${String(error)}`,
+      );
+      statusTracker.finishError();
+    }
+    stopTypingIfChannelIdle(sessionChannelId);
+    CurrentService.clearTraceId();
+    return;
+  }
+
   if (passed || (replyMode === "ambient" && nothingToPost)) {
     if (!passed) ChannelSessionCache.invalidate(sessionChannelId);
     statusTracker.finishCancelled();
@@ -500,6 +525,11 @@ ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.get
       generatedAudioRef,
       generatedVideoUrl,
       generatedImageUrl,
+      deliveryFor({
+        askerId: (message as Message).author.id,
+        askedAt: (message as Message).createdTimestamp,
+        ambient: replyMode === "ambient",
+      }),
     );
     recordSessionReplyPosts(sessionChannelId, sentMessages);
     if (steering) steering.delivered = true;

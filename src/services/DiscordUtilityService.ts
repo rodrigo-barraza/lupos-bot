@@ -1,3 +1,7 @@
+import {
+  mentionOptions,
+  type ReplyDelivery,
+} from "#root/services/discord/ReplyDelivery.ts";
 import utilities from "#root/utilities.ts";
 const { consoleLog } = utilities;
 import config from "#root/config.ts";
@@ -844,8 +848,12 @@ const DiscordUtilityService = {
     audioRef?: string | null,
     videoUrl?: string | null,
     imageUrl?: string | null,
+    delivery?: ReplyDelivery,
   ) {
     const messageChunkSizeLimit = 2000;
+    // Who gets pinged (ReplyDelivery); without one, Discord's defaults.
+    const deliveryOptions = (content: string | null | undefined) =>
+      delivery ? mentionOptions(content, delivery) : {};
     let fileName = "lupos.png";
     let imageDescription = "";
     let returnedFirstMessage: Message | null = null;
@@ -991,6 +999,10 @@ const DiscordUtilityService = {
       if (mediaFallbackUrls.length > 0) {
         mediaOnlyOptions.content = mediaFallbackUrls.join("\n");
       }
+      Object.assign(
+        mediaOnlyOptions,
+        deliveryOptions(mediaOnlyOptions.content as string | undefined),
+      );
       const mediaOnlyMessage =
         sendOrReply === "send"
           ? await (message.channel as TextChannel).send(mediaOnlyOptions)
@@ -1048,7 +1060,11 @@ const DiscordUtilityService = {
           description: imagePrompt ? imageDescription : "Generated image",
         });
       }
-      messageReplyOptions = { ...messageReplyOptions, files: files };
+      messageReplyOptions = {
+        ...messageReplyOptions,
+        files: files,
+        ...deliveryOptions(chunk),
+      };
       if (sendOrReply === "send") {
         const sentMessage = await (message.channel as TextChannel).send(
           messageReplyOptions,
@@ -1071,6 +1087,7 @@ const DiscordUtilityService = {
     if (mediaFallbackUrls.length > 0) {
       const fallbackMessage = await (message.channel as TextChannel).send({
         content: mediaFallbackUrls.join("\n"),
+        ...deliveryOptions(null),
       });
       sentMessages.push(fallbackMessage);
     }

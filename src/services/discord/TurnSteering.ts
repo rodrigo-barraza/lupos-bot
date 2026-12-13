@@ -34,7 +34,10 @@ import {
   buildDiscordMessageEnvelope,
   toIsoTime,
 } from "#root/services/discord/MessageEnvelope.ts";
-import type { AttachmentPart } from "#root/services/discord/MessageEnvelope.ts";
+import type {
+  AttachmentPart,
+  ReplyToPart,
+} from "#root/services/discord/MessageEnvelope.ts";
 
 /** The one reaction a folded follow-up gets. */
 export const FOLDED_REACTION = "👀";
@@ -156,14 +159,9 @@ export function openSteerableTurn(trigger: Message): SteerableTurn {
   return turn;
 }
 
-/**
- * The follow-up as Prism receives it: the same <discord-message> envelope
- * the conversation uses (so the model knows who said it and which id to
- * react to), plus its image attachments for vision. No captioning or
- * reply-quoting round trips — speed is the point.
- */
-export function buildFoldInput(message: Message): {
-  text: string;
+/** A message's attachments as envelope parts, and its image urls for vision. */
+function attachmentPartsOf(message: Message): {
+  attachments: AttachmentPart[];
   images: string[];
 } {
   const attachments: AttachmentPart[] = [];
@@ -191,21 +189,65 @@ export function buildFoldInput(message: Message): {
       ...(url?.startsWith("http") ? { url } : {}),
     });
   }
+  return { attachments, images };
+}
+
+/**
+ * What a follow-up replies to, as far as the channel cache holds it. A
+ * correction mid-turn ("no, THIS one") usually points at a message just
+ * posted, so the cache has it: its words and pictures ride along, and the
+ * running turn knows what it is being pointed at instead of only an id.
+ * Nothing is fetched (speed is the point); an uncached target stays an id.
+ */
+function replyToPartOf(message: Message): {
+  replyTo?: ReplyToPart;
+  images: string[];
+} {
+  const referenceId = message.reference?.messageId;
+  if (!referenceId) return { images: [] };
+  const target = message.channel?.messages?.cache?.get(referenceId);
+  if (!target) {
+    return {
+      replyTo: { id: referenceId, authorId: message.mentions?.repliedUser?.id },
+      images: [],
+    };
+  }
+  const { attachments, images } = attachmentPartsOf(target);
+  return {
+    replyTo: {
+      id: referenceId,
+      author: displayNameOf(target) || target.author?.username,
+      authorId: target.author?.id,
+      time: toIsoTime(target.createdTimestamp),
+      content: target.content || undefined,
+      ...(attachments.length > 0 && { attachments }),
+    },
+    images,
+  };
+}
+
+/**
+ * The follow-up as Prism receives it: the same <discord-message> envelope
+ * the conversation uses (so the model knows who said it and which id to
+ * react to), plus its image attachments for vision, and those of the
+ * message it replies to when the cache has it. No captioning or fetching
+ * round trips — speed is the point.
+ */
+export function buildFoldInput(message: Message): {
+  text: string;
+  images: string[];
+} {
+  const { attachments, images } = attachmentPartsOf(message);
+  const reference = replyToPartOf(message);
   const sticker =
     message.stickers?.size === 1 ? message.stickers.first() : undefined;
-  const referenceId = message.reference?.messageId;
   const text = buildDiscordMessageEnvelope({
     id: message.id,
     author: displayNameOf(message) || message.author.username,
     authorUsername: message.author.username,
     authorId: message.author.id,
     time: toIsoTime(message.createdTimestamp),
-    ...(referenceId && {
-      replyTo: {
-        id: referenceId,
-        authorId: message.mentions?.repliedUser?.id,
-      },
-    }),
+    ...(reference.replyTo && { replyTo: reference.replyTo }),
     content: message.content || undefined,
     attachments,
     ...(sticker && {
@@ -215,7 +257,7 @@ export function buildFoldInput(message: Message): {
       },
     }),
   });
-  return { text, images };
+  return { text, images: [...images, ...reference.images] };
 }
 
 /**
