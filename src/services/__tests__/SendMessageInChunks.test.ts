@@ -246,6 +246,19 @@ describe("replyChunks", () => {
     }
   });
 
+  it("reads bars inside code as code, not a spoiler", async () => {
+    const { replyChunks } = await import("../DiscordUtilityService.ts");
+    const chunks = replyChunks(`\`a || b\` ${"y".repeat(2100)}`, 2000);
+    expect(chunks.map((chunk) => chunk.length)).toEqual([2000, 109]);
+  });
+
+  it("never splits an emoji's surrogate pair", async () => {
+    const { replyChunks } = await import("../DiscordUtilityService.ts");
+    const chunks = replyChunks(`${"x".repeat(1999)}🐺 tail`, 2000);
+    expect(chunks[0]).toBe("x".repeat(1999));
+    expect(chunks[1].startsWith("🐺")).toBe(true);
+  });
+
   it("cuts at the limit when no spoiler is open there", async () => {
     const { replyChunks } = await import("../DiscordUtilityService.ts");
     const chunks = replyChunks(`||a|| ${"y".repeat(2100)}`, 2000);

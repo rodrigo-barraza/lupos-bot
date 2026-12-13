@@ -14,7 +14,7 @@ vi.mock("#root/services/discord/ContextAsk.ts", () => ({
   isContextAsk: vi.fn(() => false),
 }));
 
-const { Collection } = await import("discord.js");
+const { Collection, MessageType } = await import("discord.js");
 const PrismService = (await import("#root/services/PrismService.ts")).default;
 const DiscordState = (await import("../DiscordState.ts")).default;
 const {
@@ -501,16 +501,55 @@ describe("a right-click ask", () => {
 });
 
 describe("a reply during its author's running turn", () => {
-  it("points that turn at what it replies to, and only while it runs", () => {
+  function replyUnder(
+    quoted: ReturnType<typeof fakeMessage>,
+    authorId = ALICE,
+  ) {
+    return Object.assign(
+      fakeMessage({
+        authorId,
+        content: "no, this one",
+        referenceId: quoted.id,
+      }),
+      {
+        type: MessageType.Reply,
+        channel: { messages: { cache: new Collection([[quoted.id, quoted]]) } },
+      },
+    );
+  }
+
+  it("points that turn at a picture it replies to, and only while it runs", () => {
     const { turn } = streamingTurn();
-    const reply = fakeMessage({ content: "no, this one", referenceId: "7" });
+    const picture = fakeMessage({
+      authorId: BOB,
+      content: "",
+      attachments: [{ url: "https://cdn/x.png", contentType: "image/png" }],
+    });
+    const reply = replyUnder(picture);
     expect(pointsIntoRunningTurn(reply)).toBe(true);
     expect(pointsIntoRunningTurn(fakeMessage({ content: "lol" }))).toBe(false);
-    expect(
-      pointsIntoRunningTurn(fakeMessage({ authorId: BOB, referenceId: "7" })),
-    ).toBe(false);
+    expect(pointsIntoRunningTurn(replyUnder(picture, BOB))).toBe(false);
     turn.close();
     expect(pointsIntoRunningTurn(reply)).toBe(false);
+  });
+
+  it("leaves a reply under plain chat, or not yet seen, as ordinary chat", () => {
+    streamingTurn();
+    const chat = fakeMessage({ authorId: BOB, content: "brb" });
+    expect(pointsIntoRunningTurn(replyUnder(chat))).toBe(false);
+    const unseen = Object.assign(
+      fakeMessage({ content: "no, this one", referenceId: "7" }),
+      { type: MessageType.Reply },
+    );
+    expect(pointsIntoRunningTurn(unseen)).toBe(false);
+  });
+
+  it("marks the turn stale when a folded message itself is edited", async () => {
+    const { turn } = streamingTurn();
+    const folded = fakeMessage({ content: "lupos, make it blue" });
+    expect(await tryFoldIntoRunningTurn(folded, "mention")).toBe(true);
+    noteMessageChanged(CHANNEL, folded.id);
+    expect(turn.quoteChanged).toBe(true);
   });
 
   it("marks the turn stale when a message it quotes is edited or deleted", async () => {

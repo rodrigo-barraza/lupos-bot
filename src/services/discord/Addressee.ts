@@ -178,7 +178,7 @@ function escapeRegex(text: string): string {
 function alternation(words: readonly string[]): string {
   return words
     .map((word) =>
-      escapeRegex(word).replace(/\\?'/g, "['’]").replace(/ /g, "\\s+"),
+      escapeRegex(word).replace(/\\?'/g, "['’]").replace(/ /g, "[\\s,]+"),
     )
     .join("|");
 }

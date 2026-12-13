@@ -48,6 +48,8 @@ describe("isAddressedByName", () => {
     "well done lupos 🐺",
     "lupos no THIS one",
     "lupos nope, the other one",
+    "lupos no, this one",
+    "lupos no, that's wrong",
   ])("addressed: %s", (text) => {
     expect(isAddressedByName(text)).toBe(true);
   });

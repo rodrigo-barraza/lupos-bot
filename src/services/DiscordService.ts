@@ -1,5 +1,5 @@
 import { confirmReactionOnly } from "#root/services/discord/ReactionOnlyReply.ts";
-import { asksToPing, NO_PING } from "#root/services/discord/ReplyDelivery.ts";
+import { NO_PING } from "#root/services/discord/ReplyDelivery.ts";
 import BotSettingsService from "#root/services/BotSettingsService.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 import { Collection, ChannelType, EmbedBuilder } from "discord.js";
@@ -133,7 +133,6 @@ import LaughOnlyAutoMod from "#root/services/discord/LaughOnlyAutoMod.ts";
 import {
   applyLends,
   findAnsweredAsk,
-  forgetLend,
   forgetLendIfEdited,
   withLentContent,
 } from "#root/services/discord/LentMessages.ts";
@@ -482,9 +481,16 @@ async function replyMessage(
       // handed back to be answered on their own.
       if (outcome === "reacted" || outcome.startsWith("fallback")) {
         if (steering) steering.delivered = true;
-        await recordReplyMetrics(localMongo, message as Message);
+        // No words were posted: the answered message's text is not stored.
+        await recordReplyMetrics(localMongo, message as Message, {
+          withContent: false,
+        });
+        statusTracker.finishSuccess();
+      } else {
+        statusTracker.finishCancelled();
+        CurrentService.clearModels();
+        CurrentService.clearModelTypes();
       }
-      statusTracker.finishSuccess();
     } catch (error: unknown) {
       console.warn(
         `❌ [DiscordService] Reaction-only answer to ${(message as Message).id} could not be shown: ${String(error)}`,
@@ -535,11 +541,7 @@ ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.get
       generatedAudioRef,
       generatedVideoUrl,
       generatedImageUrl,
-      {
-        askerId: (message as Message).author.id,
-        ambient: replyMode === "ambient",
-        pingTagged: asksToPing((message as Message).content),
-      },
+      { ambient: replyMode === "ambient" },
     );
     recordSessionReplyPosts(sessionChannelId, sentMessages);
     if (steering) steering.delivered = true;
@@ -1249,10 +1251,23 @@ async function processMessage(
   // Without the MessageContent intent a reply with its ping off arrives
   // with its content withheld (an @-mention still carries it) — Lupos
   // can't read it, so it doesn't count as talking to him.
+  // A reply its author makes, under a picture, while their own turn is
+  // running ("no, this one") points that turn at it: it counts as a
+  // reply to him, so it folds into the turn (or queues) like one.
+  const pointing =
+    !resolvedAddressing &&
+    actionType === "CREATE" &&
+    !isSelfMessage &&
+    !isMessageFromBot &&
+    !isIgnoredAuthor(message) &&
+    pointsIntoRunningTurn(message as Message);
   const addressing: AddressingMode | null =
-    resolvedAddressing === "reply" && isMessageContentWithheld(message)
+    (resolvedAddressing === "reply" || pointing) &&
+    isMessageContentWithheld(message)
       ? null
-      : resolvedAddressing;
+      : pointing
+        ? "reply"
+        : resolvedAddressing;
 
   // Check for flagged words in message content or replied-to content —
   // on every path that can lead to a reply.
@@ -1301,22 +1316,6 @@ URL: ${utilities.getDiscordMessageUrl((message as Message).guild?.id || "", (mes
     await YouTubeService.pause(client, message);
     await YouTubeService.resume(client, message);
     await YouTubeService.setVolume(client, message);
-  }
-
-  // A reply its author makes while their own turn is running ("no, this
-  // one" under a picture) points that turn at something: it joins the
-  // turn, through the same content gate, without naming him. Only a
-  // turn that is running takes it; otherwise it is ordinary chat.
-  if (
-    !addressing &&
-    actionType === "CREATE" &&
-    !isSelfMessage &&
-    !isMessageFromBot &&
-    !isIgnoredAuthor(message) &&
-    pointsIntoRunningTurn(message as Message)
-  ) {
-    if (await rejectIfFlaggedContent(message)) return;
-    if (await tryFoldIntoRunningTurn(message, "reply")) return;
   }
 
   if (!addressing) {
@@ -1428,6 +1427,7 @@ async function considerAmbientInterjection(
 async function recordReplyMetrics(
   localMongo: import("mongodb").MongoClient,
   message: Message,
+  { withContent = true }: { withContent?: boolean } = {},
 ): Promise<void> {
   const models = CurrentService.getModels();
   const modelTypes = CurrentService.getModelTypes();
@@ -1444,7 +1444,7 @@ async function recordReplyMetrics(
     messageId: message.id,
     userId: message.author?.id,
     userName: message.author?.username,
-    content: message.cleanContent,
+    ...(withContent && { content: message.cleanContent }),
   });
   CurrentService.clearModels();
   CurrentService.clearModelTypes();
@@ -1785,11 +1785,8 @@ async function luposOnMessageDelete(
   mongo: import("mongodb").MongoClient,
   message: Message,
 ) {
-  // A deletion inside a frozen piggyback session makes its bytes stale —
-  // drop the session so the next trigger rebuilds from live history.
-  ChannelSessionCache.invalidateIfContains(message.channel.id, message.id);
-  noteMessageChanged(message.channel.id, message.id);
-  forgetLend(message.id);
+  // handleMessageDelete forgets it in this process first (sessions, turns,
+  // queued replies, right-click asks, lent copies), then archives it.
   return DeletedMessageLogger.handleMessageDelete(client, mongo, message);
 }
 
@@ -2192,6 +2189,10 @@ const DiscordService = {
       ["onEventVoiceStateUpdate", mongo, luposOnVoiceStateUpdate],
     ];
 
+    // The message process holds the reply queue, the running turns and the
+    // channel sessions: it must hear every delete (one message or a purge)
+    // to forget what it holds, while the archive stays the other's.
+    messageEvents.push(["onEventMessageDeleteForget"]);
     const EVENT_REGISTRATIONS: Record<string, [string, ...unknown[]][]> = {
       services: [...cloneEvents, ...guildEvents, ...interactionEvents],
       messages: [...messageEvents],

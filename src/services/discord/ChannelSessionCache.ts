@@ -251,6 +251,9 @@ const ChannelSessionCache = {
     // over from a superseded session would mark live messages as
     // already-represented and silently drop them from future slices.
     const previous = piggyback ? sessions.get(channelId) : undefined;
+    // The session this turn rode was retired meanwhile (an edit, a
+    // delete): what it sent was built on it, so nothing is frozen.
+    if (piggyback && !previous) return;
     const frozenConversation = [...sentConversation];
     if (assistantText) {
       frozenConversation.push({

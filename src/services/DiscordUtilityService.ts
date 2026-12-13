@@ -2,6 +2,7 @@ import {
   mentionOptions,
   type ReplyDelivery,
 } from "#root/services/discord/ReplyDelivery.ts";
+import { forgetDeletedMessage } from "#root/services/discord/DeletedMessageLogger.ts";
 import utilities from "#root/utilities.ts";
 const { consoleLog } = utilities;
 import config from "#root/config.ts";
@@ -68,29 +69,44 @@ export function replyChunks(text: string, limit: number): string[] {
   const chunks: string[] = [];
   let rest = text;
   while (rest.length > limit) {
-    let cut = limit;
-    if (rest[cut - 1] === "|" && rest[cut] === "|") cut -= 1;
+    const cut = safeCut(rest, limit);
     const head = rest.slice(0, cut);
-    const open = (head.split("||").length - 1) % 2 === 1;
+    const prose = maskCode(head);
+    const open = (prose.split("||").length - 1) % 2 === 1;
     if (!open) {
       chunks.push(head);
       rest = rest.slice(cut);
       continue;
     }
-    const opening = head.lastIndexOf("||");
+    const opening = prose.lastIndexOf("||");
     if (opening > 0) {
       chunks.push(rest.slice(0, opening));
       rest = rest.slice(opening);
       continue;
     }
     // The spoiler opens this message and outruns it: close and reopen.
-    let inner = limit - 2;
-    if (rest[inner - 1] === "|" && rest[inner] === "|") inner -= 1;
+    const inner = safeCut(rest, limit - 2);
     chunks.push(`${rest.slice(0, inner)}||`);
     rest = `||${rest.slice(inner)}`;
   }
   chunks.push(rest);
   return chunks;
+}
+
+/** A cut at or below `at` that splits neither a "||" nor a surrogate pair. */
+function safeCut(text: string, at: number): number {
+  let cut = at;
+  if (text[cut - 1] === "|" && text[cut] === "|") cut -= 1;
+  const code = text.charCodeAt(cut - 1);
+  if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+  return cut;
+}
+
+/** Code blocks and spans blanked out, same length, so "||" in code is not a spoiler. */
+function maskCode(text: string): string {
+  return text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, (code) =>
+    " ".repeat(code.length),
+  );
 }
 
 const DiscordUtilityService = {
@@ -389,6 +405,20 @@ const DiscordUtilityService = {
         mongo,
         message,
       );
+    });
+  },
+  /**
+   * Forget deleted messages in this process (DeletedMessageLogger's
+   * forgetDeletedMessage): one message, or every message of a purge.
+   */
+  onEventMessageDeleteForget(client: Client) {
+    client.on(Events.MessageDelete, (message) =>
+      forgetDeletedMessage(message.channelId, message.id),
+    );
+    return client.on(Events.MessageBulkDelete, (messages, channel) => {
+      for (const message of messages.values()) {
+        forgetDeletedMessage(channel.id, message.id);
+      }
     });
   },
   onEventMessageReactionAdd(
@@ -888,8 +918,8 @@ const DiscordUtilityService = {
   ) {
     const messageChunkSizeLimit = 2000;
     // Who gets pinged (ReplyDelivery); without one, Discord's defaults.
-    const deliveryOptions = (content: string | null | undefined) =>
-      delivery ? mentionOptions(content, delivery) : {};
+    const deliveryOptions = (_content?: string | null) =>
+      delivery ? mentionOptions(delivery) : {};
     let fileName = "lupos.png";
     let imageDescription = "";
     let returnedFirstMessage: Message | null = null;

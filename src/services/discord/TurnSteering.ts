@@ -22,7 +22,7 @@
 // ============================================================
 
 import { isContextAsk } from "#root/services/discord/ContextAsk.ts";
-import type { Message } from "discord.js";
+import { MessageType, type Message } from "discord.js";
 
 import PrismService, { conversationIdOf } from "#root/services/PrismService.ts";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
@@ -213,6 +213,14 @@ function attachmentPartsOf(message: Message): {
 }
 
 /** The message a follow-up replies to, as the channel cache holds it. */
+function hasPicture(message: Message): boolean {
+  return (
+    (message.attachments?.size ?? 0) > 0 ||
+    (message.stickers?.size ?? 0) > 0 ||
+    !!firstPictureOf(message)
+  );
+}
+
 function cachedQuoteOf(message: Message): Message | undefined {
   const referenceId = message.reference?.messageId;
   if (!referenceId) return undefined;
@@ -251,8 +259,20 @@ function replyToPartOf(
   const lent = withLentContent(quoted);
   // Words the content gate would refuse never reach the turn, however the
   // quoted message was found: it stays an id.
+  const quotedText = lent
+    ? [
+        lent.content,
+        ...(lent.embeds ?? []).flatMap((embed) => [
+          embed.title,
+          embed.description,
+          ...(embed.fields ?? []).flatMap((f) => [f.name, f.value]),
+        ]),
+      ]
+        .filter(Boolean)
+        .join("\n")
+    : "";
   const target =
-    lent?.content && CensorService.containsFlaggedWords(lent.content)
+    quotedText && CensorService.containsFlaggedWords(quotedText)
       ? undefined
       : lent;
   if (!target) {
@@ -417,7 +437,13 @@ export async function tryFoldIntoRunningTurn(
  * to, so it joins the turn without naming him.
  */
 export function pointsIntoRunningTurn(message: Message): boolean {
-  if (!message.reference?.messageId) return false;
+  if (message.type !== MessageType.Reply || !message.reference?.messageId) {
+    return false;
+  }
+  // Only a picture is something to point at; a reply under plain chat
+  // stays ordinary chat.
+  const quoted = cachedQuoteOf(message);
+  if (!quoted || !hasPicture(quoted)) return false;
   const turn = activeTurns.get(keyOf(message.channelId, message.author.id));
   return !!turn && !turn.closed && !!turn.conversationId;
 }
@@ -429,7 +455,11 @@ export function pointsIntoRunningTurn(message: Message): boolean {
 export function noteMessageChanged(channelId: string, messageId: string): void {
   for (const turn of activeTurns.values()) {
     if (turn.channelId !== channelId) continue;
-    if (turn.folds.some((fold) => fold.quotedId === messageId)) {
+    if (
+      turn.folds.some(
+        (fold) => fold.quotedId === messageId || fold.message.id === messageId,
+      )
+    ) {
       turn.quoteChanged = true;
     }
   }

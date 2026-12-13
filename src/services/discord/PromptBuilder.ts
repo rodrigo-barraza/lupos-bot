@@ -1988,6 +1988,10 @@ export async function buildAndGenerateReply({
         reactionOnly: true,
       };
     }
+    // A pass token beside media or code is stripped from what is posted,
+    // so the frozen session would not match the channel: rebaseline.
+    const strippedPass =
+      !isAmbientTurn && /\[\[pass\]\]/i.test(generatedText ?? "");
     if (!isAmbientTurn) generatedText = withoutPassToken(generatedText);
 
     if (isAmbientTurn && isPassReply(generatedText)) {
@@ -2014,7 +2018,7 @@ export async function buildAndGenerateReply({
     // so the next trigger doesn't re-read them as unanswered news.
     // A message a fold quoted changed while the turn ran: the frozen
     // copy would be stale, so the next request rebaselines instead.
-    if (session && steering?.quoteChanged) {
+    if (session && (steering?.quoteChanged || strippedPass)) {
       ChannelSessionCache.invalidate(session.channelId);
     } else if (session) {
       const answeredFolds = steering?.answeredFoldTurns() ?? [];
