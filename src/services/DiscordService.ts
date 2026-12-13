@@ -387,6 +387,9 @@ async function replyMessage(
       `🗑️ [DiscordService] Message ${(message as Message).id} was deleted during content extraction, aborting.`,
     );
     DiscordState.cancelledMessageIds.delete((message as Message).id);
+    statusTracker.finishCancelled();
+    stopTypingIfChannelIdle(sessionChannelId);
+    CurrentService.clearTraceId();
     return;
   }
 
@@ -468,6 +471,7 @@ async function replyMessage(
   // Addressed, and his reaction was the whole answer: no words, but the
   // reaction must be there for the person who asked (ReactionOnlyReply).
   if (reactionOnly) {
+    let delivered = false;
     try {
       const outcome = await confirmReactionOnly(message as Message);
       if (outcome !== "reacted") {
@@ -479,24 +483,29 @@ async function replyMessage(
       // there, or the fallback went out. A deleted message or a check
       // that could not be made answers no one, so folded follow-ups are
       // handed back to be answered on their own.
-      if (outcome === "reacted" || outcome.startsWith("fallback")) {
-        if (steering) steering.delivered = true;
-        // No words were posted: the answered message's text is not stored.
-        await recordReplyMetrics(localMongo, message as Message, {
-          withContent: false,
-        });
-        statusTracker.finishSuccess();
-      } else {
-        statusTracker.finishCancelled();
-        CurrentService.clearModels();
-        CurrentService.clearModelTypes();
-      }
+      delivered = outcome === "reacted" || outcome.startsWith("fallback");
     } catch (error: unknown) {
       console.warn(
         `❌ [DiscordService] Reaction-only answer to ${(message as Message).id} could not be shown: ${String(error)}`,
       );
       statusTracker.finishError();
     }
+    if (delivered) {
+      if (steering) steering.delivered = true;
+      statusTracker.finishSuccess();
+      // No words were posted: the answered message's text is not stored.
+      await recordReplyMetrics(localMongo, message as Message, {
+        withContent: false,
+      }).catch((error: unknown) =>
+        console.warn(
+          `📉 [DiscordService] Reply metrics for ${(message as Message).id} not recorded: ${String(error)}`,
+        ),
+      );
+    } else {
+      statusTracker.finishCancelled();
+    }
+    CurrentService.clearModels();
+    CurrentService.clearModelTypes();
     stopTypingIfChannelIdle(sessionChannelId);
     CurrentService.clearTraceId();
     return;

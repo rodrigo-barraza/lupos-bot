@@ -67,29 +67,38 @@ async function runEventHandler(
  */
 export function replyChunks(text: string, limit: number): string[] {
   const chunks: string[] = [];
-  let rest = text;
-  while (rest.length > limit) {
-    const cut = safeCut(rest, limit);
-    const head = rest.slice(0, cut);
-    const prose = maskCode(head);
-    const open = (prose.split("||").length - 1) % 2 === 1;
+  // Code is found once, across the whole reply, so a fence that spans a
+  // cut stays code on both sides.
+  const prose = maskCode(text);
+  let start = 0;
+  let reopened = false;
+  const piece = (from: number, to: number) =>
+    (reopened ? "||" : "") + text.slice(from, to);
+  while (text.length - start + (reopened ? 2 : 0) > limit) {
+    const room = limit - (reopened ? 2 : 0);
+    const cut = start + safeCut(text.slice(start), room);
+    const before = prose.slice(0, cut);
+    const open = (before.split("||").length - 1) % 2 === 1;
     if (!open) {
-      chunks.push(head);
-      rest = rest.slice(cut);
+      chunks.push(piece(start, cut));
+      start = cut;
+      reopened = false;
       continue;
     }
-    const opening = prose.lastIndexOf("||");
-    if (opening > 0) {
-      chunks.push(rest.slice(0, opening));
-      rest = rest.slice(opening);
+    const opening = before.lastIndexOf("||");
+    if (opening > start) {
+      chunks.push(piece(start, opening));
+      start = opening;
+      reopened = false;
       continue;
     }
-    // The spoiler opens this message and outruns it: close and reopen.
-    const inner = safeCut(rest, limit - 2);
-    chunks.push(`${rest.slice(0, inner)}||`);
-    rest = `||${rest.slice(inner)}`;
+    // The spoiler outruns a message: close it here and reopen it.
+    const inner = start + safeCut(text.slice(start), room - 2);
+    chunks.push(`${piece(start, inner)}||`);
+    start = inner;
+    reopened = true;
   }
-  chunks.push(rest);
+  chunks.push(piece(start, text.length));
   return chunks;
 }
 

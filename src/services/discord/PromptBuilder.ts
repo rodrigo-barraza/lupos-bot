@@ -2018,7 +2018,17 @@ export async function buildAndGenerateReply({
     // so the next trigger doesn't re-read them as unanswered news.
     // A message a fold quoted changed while the turn ran: the frozen
     // copy would be stale, so the next request rebaselines instead.
-    if (session && (steering?.quoteChanged || strippedPass)) {
+    // Verbatim code appended to the post after this point (a banner, a
+    // diff) would be missing from the frozen copy: rebaseline instead.
+    const appendsVerbatim =
+      appendVerbatimCodeResults(
+        generatedText ?? "",
+        agentResponse.toolResults,
+      ) !== (generatedText ?? "");
+    if (
+      session &&
+      (steering?.quoteChanged || strippedPass || appendsVerbatim)
+    ) {
       ChannelSessionCache.invalidate(session.channelId);
     } else if (session) {
       const answeredFolds = steering?.answeredFoldTurns() ?? [];

@@ -215,7 +215,9 @@ function attachmentPartsOf(message: Message): {
 /** The message a follow-up replies to, as the channel cache holds it. */
 function hasPicture(message: Message): boolean {
   return (
-    (message.attachments?.size ?? 0) > 0 ||
+    !!message.attachments?.some((a) =>
+      (a.contentType ?? "").startsWith("image/"),
+    ) ||
     (message.stickers?.size ?? 0) > 0 ||
     !!firstPictureOf(message)
   );
@@ -263,8 +265,10 @@ function replyToPartOf(
     ? [
         lent.content,
         ...(lent.embeds ?? []).flatMap((embed) => [
+          embed.author?.name,
           embed.title,
           embed.description,
+          embed.footer?.text,
           ...(embed.fields ?? []).flatMap((f) => [f.name, f.value]),
         ]),
       ]
@@ -463,6 +467,14 @@ export function noteMessageChanged(channelId: string, messageId: string): void {
       turn.quoteChanged = true;
     }
   }
+}
+
+/** Whether a turn is still running in the channel. */
+export function hasRunningTurnIn(channelId: string): boolean {
+  for (const turn of activeTurns.values()) {
+    if (turn.channelId === channelId && !turn.closed) return true;
+  }
+  return false;
 }
 
 /** Test hook. */

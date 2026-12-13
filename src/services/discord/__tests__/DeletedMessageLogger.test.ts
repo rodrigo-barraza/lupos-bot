@@ -7,6 +7,7 @@ vi.mock("#root/config.ts", () => ({ default: {} }));
 vi.mock("#root/services/DiscordUtilityService.ts", () => ({ default: {} }));
 vi.mock("#root/services/discord/ContextAsk.ts", () => ({
   askIdsOnTarget: (id: string) => (id === "target-1" ? ["ask-1"] : []),
+  deliveryTargetOf: (m: { target?: { id: string } }) => m.target ?? m,
 }));
 
 const DiscordState = (await import("../DiscordState.ts")).default;
@@ -27,5 +28,22 @@ describe("deleting a right-clicked message", () => {
       } as never,
     );
     expect(markCancelled).toHaveBeenCalledWith("ask-1");
+  });
+
+  it("takes an ask out of the queue by its target, however long it waited", () => {
+    DiscordState.queuedData.push({
+      message: {
+        id: "old-ask",
+        target: { id: "target-2" },
+        channel: { id: "c" },
+      },
+    } as never);
+    const interval = setInterval(() => {}, 1e6);
+    DiscordState.typingIntervals["c"] = interval;
+    DeletedMessageLogger.forgetDeletedMessage("c", "target-2");
+    expect(DiscordState.queuedData).toHaveLength(0);
+    expect(DiscordState.isMessageCancelled("old-ask")).toBe(true);
+    expect(DiscordState.typingIntervals["c"]).toBeUndefined();
+    clearInterval(interval);
   });
 });

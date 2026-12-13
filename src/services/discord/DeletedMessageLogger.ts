@@ -10,9 +10,15 @@
 // ============================================================
 
 import ChannelSessionCache from "#root/services/discord/ChannelSessionCache.ts";
-import { noteMessageChanged } from "#root/services/discord/TurnSteering.ts";
+import {
+  hasRunningTurnIn,
+  noteMessageChanged,
+} from "#root/services/discord/TurnSteering.ts";
 import { forgetLend } from "#root/services/discord/LentMessages.ts";
-import { askIdsOnTarget } from "#root/services/discord/ContextAsk.ts";
+import {
+  askIdsOnTarget,
+  deliveryTargetOf,
+} from "#root/services/discord/ContextAsk.ts";
 import type {
   Client,
   Message,
@@ -44,14 +50,29 @@ export function forgetDeletedMessage(
   const cancelled = new Set([messageId, ...askIdsOnTarget(messageId)]);
   const before = DiscordState.queuedData.length;
   for (let i = DiscordState.queuedData.length - 1; i >= 0; i--) {
-    const queuedId = DiscordState.queuedData[i].message?.id;
-    if (queuedId && cancelled.has(queuedId))
+    const queued = DiscordState.queuedData[i].message as Message | undefined;
+    // An ask is matched by its target too, however long it has waited.
+    if (
+      queued?.id &&
+      (cancelled.has(queued.id) || deliveryTargetOf(queued).id === messageId)
+    ) {
+      cancelled.add(queued.id);
       DiscordState.queuedData.splice(i, 1);
+    }
   }
   if (DiscordState.queuedData.length < before) {
     console.log(
       `🗑️ [DeletedMessageLogger] Removed deleted message ${messageId} (and its asks) from the pending queue.`,
     );
+    // Nothing left to answer here: the typing indicator goes too.
+    const pending = DiscordState.queuedData.some(
+      (q) => (q.message as Message | undefined)?.channel?.id === channelId,
+    );
+    const interval = DiscordState.typingIntervals[channelId];
+    if (!pending && !hasRunningTurnIn(channelId) && interval) {
+      clearInterval(interval);
+      delete DiscordState.typingIntervals[channelId];
+    }
   }
   for (const id of cancelled) DiscordState.markCancelled(id);
   ChannelSessionCache.invalidateIfContains(channelId, messageId);

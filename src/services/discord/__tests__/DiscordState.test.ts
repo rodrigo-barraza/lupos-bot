@@ -29,9 +29,9 @@ describe("DiscordState", () => {
       expect(DiscordState.isMessageCancelled("123")).toBe(true);
     });
 
-    it("auto-expires cancellations after 5 minutes", () => {
+    it("auto-expires cancellations after an hour, past any queue wait", () => {
       DiscordState.markCancelled("123");
-      vi.advanceTimersByTime(5 * 60 * 1000 - 1);
+      vi.advanceTimersByTime(60 * 60 * 1000 - 1);
       expect(DiscordState.isMessageCancelled("123")).toBe(true);
       vi.advanceTimersByTime(2);
       expect(DiscordState.isMessageCancelled("123")).toBe(false);

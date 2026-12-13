@@ -252,6 +252,14 @@ describe("replyChunks", () => {
     expect(chunks.map((chunk) => chunk.length)).toEqual([2000, 109]);
   });
 
+  it("keeps a code fence that spans a cut as code on both sides", async () => {
+    const { replyChunks } = await import("../DiscordUtilityService.ts");
+    const code = "```js\na || b\n" + "x".repeat(2010) + "\n```\n";
+    const chunks = replyChunks(code.padEnd(3995, "y") + "||secret||", 2000);
+    expect(chunks.some((c) => c.includes("||secret||"))).toBe(true);
+    expect(chunks.join("")).toBe(code.padEnd(3995, "y") + "||secret||");
+  });
+
   it("never splits an emoji's surrogate pair", async () => {
     const { replyChunks } = await import("../DiscordUtilityService.ts");
     const chunks = replyChunks(`${"x".repeat(1999)}🐺 tail`, 2000);
