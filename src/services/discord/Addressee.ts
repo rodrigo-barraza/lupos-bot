@@ -142,8 +142,18 @@ const IMPERATIVES = [
   "thoughts",
   "verdict",
   "weigh",
-  // A correction turns to him too: "lupos no THIS one" (2026-12-12).
-  "no",
+  // A correction turns to him too: "lupos no THIS one", never "lupos no
+  // longer works" (2026-12-12).
+  "no this",
+  "no that",
+  "no the",
+  "no not",
+  "no its",
+  "no it's",
+  "no thats",
+  "no that's",
+  "no i",
+  "no you",
   "nope",
   "wrong",
 ];

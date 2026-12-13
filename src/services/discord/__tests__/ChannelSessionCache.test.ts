@@ -262,6 +262,29 @@ describe("ChannelSessionCache", () => {
     expect(ChannelSessionCache.get(CHANNEL)).toBeUndefined();
   });
 
+  it("retires a session when a message it holds only as a quote changes, yet never skips that message", () => {
+    ChannelSessionCache.commit({
+      channelId: CHANNEL,
+      piggyback: false,
+      sentConversation: [turn("user", "hi")],
+      envelopeMessageIds: ["999", "1000"],
+      quotedMessageIds: ["1001"],
+      triggerMessageId: "1000",
+      assistantText: "ok",
+      assistantName: "Lupos",
+      participantUserIds: ["u1"],
+    });
+    const plan = ChannelSessionCache.planFor({
+      channelId: CHANNEL,
+      recentMessageIds: ["999", "1000", "1001"],
+      windowSize: 3,
+    });
+    expect(plan.mode).toBe("piggyback");
+    if (plan.mode === "piggyback") expect(plan.skipIds.has("1001")).toBe(false);
+    ChannelSessionCache.invalidateIfContains(CHANNEL, "1001");
+    expect(ChannelSessionCache.get(CHANNEL)).toBeUndefined();
+  });
+
   it("does nothing when disabled via config", () => {
     (config as Record<string, unknown>).PIGGYBACK_SESSIONS = "false";
     commitBaseline();

@@ -68,6 +68,7 @@ describe("isAddressedByName", () => {
     "lupos settled it yesterday",
     "the lupos bot",
     "lupos nothing",
+    "lupos no longer works",
     "gjlupos",
     "",
     "   ",

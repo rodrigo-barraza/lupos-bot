@@ -102,6 +102,8 @@ import {
 import {
   openSteerableTurn,
   tryFoldIntoRunningTurn,
+  pointsIntoRunningTurn,
+  noteMessageChanged,
 } from "#root/services/discord/TurnSteering.ts";
 import type { SteerableTurn } from "#root/services/discord/TurnSteering.ts";
 import {
@@ -474,7 +476,11 @@ async function replyMessage(
           `🫡 [DiscordService] Reaction-only answer to ${(message as Message).id} had no reaction on it: ${outcome}.`,
         );
       }
-      if (outcome !== "gone") {
+      // Delivered only when the member can see it: his reaction is
+      // there, or the fallback went out. A deleted message or a check
+      // that could not be made answers no one, so folded follow-ups are
+      // handed back to be answered on their own.
+      if (outcome === "reacted" || outcome.startsWith("fallback")) {
         if (steering) steering.delivered = true;
         await recordReplyMetrics(localMongo, message as Message);
       }
@@ -1296,6 +1302,22 @@ URL: ${utilities.getDiscordMessageUrl((message as Message).guild?.id || "", (mes
     await YouTubeService.setVolume(client, message);
   }
 
+  // A reply its author makes while their own turn is running ("no, this
+  // one" under a picture) points that turn at something: it joins the
+  // turn, through the same content gate, without naming him. Only a
+  // turn that is running takes it; otherwise it is ordinary chat.
+  if (
+    !addressing &&
+    actionType === "CREATE" &&
+    !isSelfMessage &&
+    !isMessageFromBot &&
+    !isIgnoredAuthor(message) &&
+    pointsIntoRunningTurn(message as Message)
+  ) {
+    if (await rejectIfFlaggedContent(message)) return;
+    if (await tryFoldIntoRunningTurn(message, "reply")) return;
+  }
+
   if (!addressing) {
     // Not talking to Lupos — in an ambient channel he may still chime in.
     await considerAmbientInterjection(client, localMongo, message, actionType);
@@ -1695,6 +1717,8 @@ async function luposOnMessageUpdate(
     newMessage.channel.id,
     newMessage.id,
   );
+  // …and a running turn that quotes it must not freeze its old words.
+  noteMessageChanged(newMessage.channel.id, newMessage.id);
   // An edit makes the copy someone showed him ("Show Lupos") stale.
   forgetLendIfEdited(newMessage.id, newMessage.editedTimestamp ?? null);
 
@@ -1763,6 +1787,7 @@ async function luposOnMessageDelete(
   // A deletion inside a frozen piggyback session makes its bytes stale —
   // drop the session so the next trigger rebuilds from live history.
   ChannelSessionCache.invalidateIfContains(message.channel.id, message.id);
+  noteMessageChanged(message.channel.id, message.id);
   forgetLend(message.id);
   return DeletedMessageLogger.handleMessageDelete(client, mongo, message);
 }

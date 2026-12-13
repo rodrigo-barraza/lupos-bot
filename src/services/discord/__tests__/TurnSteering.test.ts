@@ -10,6 +10,9 @@ vi.mock("#root/services/PrismService.ts", () => ({
 vi.mock("#root/services/DiscordUtilityService.ts", () => ({
   default: { getUsernameNoSpaces: () => "alice" },
 }));
+vi.mock("#root/services/discord/ContextAsk.ts", () => ({
+  isContextAsk: vi.fn(() => false),
+}));
 
 const { Collection } = await import("discord.js");
 const PrismService = (await import("#root/services/PrismService.ts")).default;
@@ -19,6 +22,8 @@ const {
   buildFoldInput,
   openSteerableTurn,
   quotedMessageOf,
+  pointsIntoRunningTurn,
+  noteMessageChanged,
   resetTurnSteering,
   tryFoldIntoRunningTurn,
 } = await import("../TurnSteering.ts");
@@ -418,5 +423,109 @@ describe("buildFoldInput", () => {
     );
     expect(buildFoldInput(message).text).toContain("shown words");
     clearLends();
+  });
+
+  it("reads an embed's words when it points at one", () => {
+    const board = Object.assign(fakeMessage({ authorId: BOB, content: "" }), {
+      embeds: [
+        {
+          title: "Leaderboard",
+          fields: [{ name: "#1", value: "kvz" }],
+        },
+      ],
+    });
+    const message = Object.assign(
+      fakeMessage({
+        content: `<@${LUPOS}> who is first`,
+        referenceId: board.id,
+      }),
+      { channel: { messages: { cache: new Collection([[board.id, board]]) } } },
+    );
+    const { text } = buildFoldInput(message);
+    expect(text).toContain('title="Leaderboard"');
+    expect(text).toContain("#1: kvz");
+  });
+
+  it("never quotes words the content gate refuses", async () => {
+    const CensorService = (await import("#root/services/CensorService.ts"))
+      .default;
+    vi.spyOn(CensorService, "containsFlaggedWords").mockImplementation(
+      (text: string) => text.includes("forbidden"),
+    );
+    const flagged = fakeMessage({ authorId: BOB, content: "forbidden words" });
+    const message = Object.assign(
+      fakeMessage({ content: `<@${LUPOS}> this`, referenceId: flagged.id }),
+      {
+        channel: {
+          messages: { cache: new Collection([[flagged.id, flagged]]) },
+        },
+      },
+    );
+    const { text } = buildFoldInput(message);
+    expect(text).toContain(`<replying-to id="${flagged.id}"`);
+    expect(text).not.toContain("forbidden");
+  });
+
+  it("sends one uploaded picture to vision once", () => {
+    const upload = fakeMessage({
+      authorId: BOB,
+      attachments: [
+        {
+          url: "https://cdn.discordapp.com/attachments/1/9/a.png",
+          proxyURL: "https://media.discordapp.net/attachments/1/9/a.png",
+          contentType: "image/png",
+        },
+      ],
+    });
+    const message = Object.assign(
+      fakeMessage({ content: `<@${LUPOS}> this`, referenceId: upload.id }),
+      {
+        channel: { messages: { cache: new Collection([[upload.id, upload]]) } },
+      },
+    );
+    expect(buildFoldInput(message).images).toEqual([
+      "https://cdn.discordapp.com/attachments/1/9/a.png",
+    ]);
+  });
+});
+
+describe("a right-click ask", () => {
+  it("never folds into its author's running turn", async () => {
+    const { isContextAsk } =
+      await import("#root/services/discord/ContextAsk.ts");
+    streamingTurn();
+    vi.mocked(isContextAsk).mockReturnValueOnce(true);
+    expect(await tryFoldIntoRunningTurn(fakeMessage(), "mention")).toBe(false);
+    expect(PrismService.postAgentInput).not.toHaveBeenCalled();
+  });
+});
+
+describe("a reply during its author's running turn", () => {
+  it("points that turn at what it replies to, and only while it runs", () => {
+    const { turn } = streamingTurn();
+    const reply = fakeMessage({ content: "no, this one", referenceId: "7" });
+    expect(pointsIntoRunningTurn(reply)).toBe(true);
+    expect(pointsIntoRunningTurn(fakeMessage({ content: "lol" }))).toBe(false);
+    expect(
+      pointsIntoRunningTurn(fakeMessage({ authorId: BOB, referenceId: "7" })),
+    ).toBe(false);
+    turn.close();
+    expect(pointsIntoRunningTurn(reply)).toBe(false);
+  });
+
+  it("marks the turn stale when a message it quotes is edited or deleted", async () => {
+    const { turn } = streamingTurn();
+    const quoted = fakeMessage({ authorId: BOB, content: "the red one" });
+    const message = Object.assign(
+      fakeMessage({ content: "no, this one", referenceId: quoted.id }),
+      {
+        channel: { messages: { cache: new Collection([[quoted.id, quoted]]) } },
+      },
+    );
+    expect(await tryFoldIntoRunningTurn(message, "reply")).toBe(true);
+    noteMessageChanged(CHANNEL, "some-other-message");
+    expect(turn.quoteChanged).toBe(false);
+    noteMessageChanged(CHANNEL, quoted.id);
+    expect(turn.quoteChanged).toBe(true);
   });
 });

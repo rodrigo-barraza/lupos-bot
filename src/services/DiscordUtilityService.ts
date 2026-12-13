@@ -59,22 +59,35 @@ async function runEventHandler(
 
 /**
  * A reply cut into Discord-sized messages, never inside a ||spoiler||: a
- * cut that would leave a spoiler open moves back to just before it, so the
- * punchline stays hidden in the next message.
+ * cut never splits the two bars of a delimiter, a cut that would leave a
+ * spoiler open moves back to just before it, and a spoiler longer than a
+ * whole message is closed at the cut and reopened in the next, so every
+ * piece of the punchline stays hidden.
  */
 export function replyChunks(text: string, limit: number): string[] {
   const chunks: string[] = [];
   let rest = text;
   while (rest.length > limit) {
     let cut = limit;
+    if (rest[cut - 1] === "|" && rest[cut] === "|") cut -= 1;
     const head = rest.slice(0, cut);
-    const marks = head.split("||").length - 1;
-    if (marks % 2 === 1) {
-      const opening = head.lastIndexOf("||");
-      if (opening > 0) cut = opening;
+    const open = (head.split("||").length - 1) % 2 === 1;
+    if (!open) {
+      chunks.push(head);
+      rest = rest.slice(cut);
+      continue;
     }
-    chunks.push(rest.slice(0, cut));
-    rest = rest.slice(cut);
+    const opening = head.lastIndexOf("||");
+    if (opening > 0) {
+      chunks.push(rest.slice(0, opening));
+      rest = rest.slice(opening);
+      continue;
+    }
+    // The spoiler opens this message and outruns it: close and reopen.
+    let inner = limit - 2;
+    if (rest[inner - 1] === "|" && rest[inner] === "|") inner -= 1;
+    chunks.push(`${rest.slice(0, inner)}||`);
+    rest = `||${rest.slice(inner)}`;
   }
   chunks.push(rest);
   return chunks;

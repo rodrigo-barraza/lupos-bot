@@ -58,7 +58,9 @@ export async function confirmReactionOnly(
   asked: Message,
 ): Promise<ReactionOnlyOutcome> {
   const message = deliveryTargetOf(asked);
-  const found = await ownReaction(message);
+  let found = await ownReaction(message);
+  // One retry: a read that timed out once usually answers the second time.
+  if (found === "unknown") found = await ownReaction(message);
   if (found === "present") return "reacted";
   if (found === "gone") return "gone";
   if (found === "unknown") return "unverified";

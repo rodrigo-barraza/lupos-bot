@@ -38,6 +38,13 @@ async function handleMessageDelete(
   mongo: MongoClient,
   message: Message | PartialMessage,
 ) {
+  // Every right-click ask on it is cancelled first: their answers would
+  // stand under it, and the id is all that takes (an uncached message
+  // arrives partial and may not be fetchable any more).
+  for (const askId of askIdsOnTarget(message.id)) {
+    DiscordState.markCancelled(askId);
+  }
+
   // Fetch partial messages
   if (message.partial) {
     try {
@@ -64,10 +71,6 @@ async function handleMessageDelete(
   }
   // Mark as cancelled for in-flight processing
   DiscordState.markCancelled(deletedMessageId);
-  // …and every right-click ask on it: their answers would stand under it.
-  for (const askId of askIdsOnTarget(deletedMessageId)) {
-    DiscordState.markCancelled(askId);
-  }
 
   // ── Soft-delete in MongoDB ──────────────────────────────────────
   // Tag the message as deleted rather than removing it, so the full

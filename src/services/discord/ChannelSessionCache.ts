@@ -50,6 +50,13 @@ export interface ChannelSession {
   watermarkId: string;
   /** Bot-posted message ids already covered by stored assistant turns. */
   botPostedIds: Set<string>;
+  /**
+   * Messages frozen only as quotes inside another envelope (a correction
+   * folded into a turn quotes what it points at). An edit or delete of
+   * one retires the session, but each still gets its own envelope when it
+   * comes up, so it is never in the slice's skip list.
+   */
+  quotedIds: Set<string>;
   /** Cumulative participant user ids, insertion-ordered (memory search scope). */
   participantUserIds: string[];
   /** Running character count of frozenConversation (≈ tokens × 4). */
@@ -96,7 +103,9 @@ function ttlOverrideMs(): number | null {
  * The cache life to assume when Prism reports none (one that predates the
  * done event's `promptCache`) — the same figures Prism's model profiles use.
  */
-export function fallbackCacheLifeMs(modelType = config.LANGUAGE_MODEL_TYPE): number {
+export function fallbackCacheLifeMs(
+  modelType = config.LANGUAGE_MODEL_TYPE,
+): number {
   switch (modelType) {
     case "ANTHROPIC":
       return 5 * 60 * 1000;
@@ -211,6 +220,7 @@ const ChannelSessionCache = {
     piggyback,
     sentConversation,
     envelopeMessageIds,
+    quotedMessageIds = [],
     triggerMessageId,
     assistantText,
     assistantName,
@@ -223,6 +233,8 @@ const ChannelSessionCache = {
     sentConversation: ChatMessage[];
     /** Discord ids of every message represented in sentConversation. */
     envelopeMessageIds: string[];
+    /** Messages sentConversation holds only as quotes (see quotedIds). */
+    quotedMessageIds?: string[];
     triggerMessageId: string;
     assistantText: string | null;
     assistantName: string;
@@ -265,6 +277,7 @@ const ChannelSessionCache = {
       messageIds,
       watermarkId: triggerMessageId,
       botPostedIds: new Set(previous?.botPostedIds ?? []),
+      quotedIds: new Set([...(previous?.quotedIds ?? []), ...quotedMessageIds]),
       participantUserIds: cumulativeParticipants,
       approxChars: frozenConversation.reduce(
         (sum, message) => sum + messageChars(message),
@@ -273,7 +286,8 @@ const ChannelSessionCache = {
       turns: (previous?.turns ?? 0) + 1,
       lastRequestAtMs: Date.now(),
       cacheExpiresAtMs:
-        typeof cacheExpiresAtMs === "number" && Number.isFinite(cacheExpiresAtMs)
+        typeof cacheExpiresAtMs === "number" &&
+        Number.isFinite(cacheExpiresAtMs)
           ? cacheExpiresAtMs
           : Date.now() + fallbackCacheLifeMs(),
     };
@@ -324,7 +338,11 @@ const ChannelSessionCache = {
   invalidateIfContains(channelId: string, messageId: string): void {
     const session = sessions.get(channelId);
     if (!session) return;
-    if (session.messageIds.has(messageId) || session.botPostedIds.has(messageId)) {
+    if (
+      session.messageIds.has(messageId) ||
+      session.botPostedIds.has(messageId) ||
+      session.quotedIds.has(messageId)
+    ) {
       sessions.delete(channelId);
     }
   },

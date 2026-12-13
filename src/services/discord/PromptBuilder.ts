@@ -691,7 +691,7 @@ export interface GeneratedReply {
 
 /**
  * Whether an agent response brought back something to post besides its
- * words: a drawing, audio, a clip or a display image. A reaction-only
+ * words: a drawing, audio, a clip, a display image or a code result. A reaction-only
  * answer never throws one away (a turn can finish a drawing and answer a
  * folded "thanks" with a reaction); the media goes out on its own.
  */
@@ -715,7 +715,9 @@ function carriesMedia(agentResponse: {
   }
   return (
     !!extractDisplayMediaUrl(results, "video") ||
-    !!extractDisplayMediaUrl(results, "image")
+    !!extractDisplayMediaUrl(results, "image") ||
+    // A finished code result (a diff, an ASCII banner) is posted verbatim.
+    appendVerbatimCodeResults("", results) !== ""
   );
 }
 
@@ -2010,7 +2012,11 @@ export async function buildAndGenerateReply({
     // Follow-ups folded into this turn and answered by it are frozen
     // after the conversation and before the reply, as Discord shows them,
     // so the next trigger doesn't re-read them as unanswered news.
-    if (session) {
+    // A message a fold quoted changed while the turn ran: the frozen
+    // copy would be stale, so the next request rebaselines instead.
+    if (session && steering?.quoteChanged) {
+      ChannelSessionCache.invalidate(session.channelId);
+    } else if (session) {
       const answeredFolds = steering?.answeredFoldTurns() ?? [];
       ChannelSessionCache.commit({
         channelId: session.channelId,
@@ -2022,12 +2028,12 @@ export async function buildAndGenerateReply({
         envelopeMessageIds: [
           ...session.representedMessageIds,
           ...answeredFolds.map((fold) => fold.id),
-          // A fold quotes the message it replies to in full: an edit or
-          // delete of that message must retire the frozen copy too.
-          ...answeredFolds.flatMap((fold) =>
-            fold.quotedId ? [fold.quotedId] : [],
-          ),
         ],
+        // A fold quotes what it points at in full: an edit or delete of
+        // that message must retire the frozen copy too.
+        quotedMessageIds: answeredFolds.flatMap((fold) =>
+          fold.quotedId ? [fold.quotedId] : [],
+        ),
         triggerMessageId: (message as Message).id,
         assistantText: generatedText || null,
         assistantName: (bot?.username || "Lupos").replace(/\s+/g, ""),

@@ -837,20 +837,7 @@ export async function extractContentFromMessages(
           });
         }
 
-        const annotationEmbeds: EmbedPart[] = (recentMessage.embeds ?? []).map(
-          (embed: import("discord.js").Embed) => ({
-            title: embed.title || undefined,
-            description: embed.description || undefined,
-            url: embed.url || undefined,
-            fields: embed.fields?.length
-              ? embed.fields.map(
-                  (field: { name: string; value: string }) =>
-                    `${field.name}: ${field.value}`,
-                )
-              : undefined,
-            footer: embed.footer?.text || undefined,
-          }),
-        );
+        const annotationEmbeds = embedPartsOf(recentMessage);
 
         const annotation = buildMessageAnnotation({
           forId: recentMessage.id,
@@ -963,6 +950,22 @@ export async function extractContentFromMessages(
 /** Display name of a message's author: server nickname > global name > username. */
 /** How many links before the quoted parent a reply chain is followed. */
 export const REPLY_CHAIN_DEPTH = 4;
+
+/** A message's embeds as envelope parts (title, text, fields, footer). */
+export function embedPartsOf(message: Message): EmbedPart[] {
+  return (message.embeds ?? []).map((embed: import("discord.js").Embed) => ({
+    title: embed.title || undefined,
+    description: embed.description || undefined,
+    url: embed.url || undefined,
+    fields: embed.fields?.length
+      ? embed.fields.map(
+          (field: { name: string; value: string }) =>
+            `${field.name}: ${field.value}`,
+        )
+      : undefined,
+    footer: embed.footer?.text || undefined,
+  }));
+}
 
 /** A replied-to message quoted in full (its images as captions only). */
 export function quotedReplyOf(

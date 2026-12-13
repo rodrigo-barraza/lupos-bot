@@ -32,8 +32,10 @@ import DiscordState from "#root/services/discord/DiscordState.ts";
 import type { ReplyMode } from "#root/services/discord/Addressee.ts";
 import {
   displayNameOf,
+  embedPartsOf,
   quotedReplyOf,
 } from "#root/services/discord/ConversationExtractor.ts";
+import CensorService from "#root/services/CensorService.ts";
 import { withLentContent } from "#root/services/discord/LentMessages.ts";
 import { firstPictureOf } from "#root/services/discord/ReplyChainImages.ts";
 import {
@@ -91,6 +93,12 @@ export class SteerableTurn {
   modelReplied = false;
   /** Its reply reached Discord. */
   delivered = false;
+  /**
+   * A message one of its folds quotes was edited or deleted while the turn
+   * ran: what the turn holds of it is stale, so the channel session must
+   * not freeze it (PromptBuilder rebaselines instead of committing).
+   */
+  quoteChanged = false;
   readonly folds: FoldedMessage[] = [];
   /** Prism input id → the boundary it was applied at. */
   readonly applied = new Map<string, string>();
@@ -240,7 +248,13 @@ function replyToPartOf(
 ): { replyTo?: ReplyToPart; images: string[] } {
   const referenceId = message.reference?.messageId;
   if (!referenceId) return { images: [] };
-  const target = withLentContent(quoted);
+  const lent = withLentContent(quoted);
+  // Words the content gate would refuse never reach the turn, however the
+  // quoted message was found: it stays an id.
+  const target =
+    lent?.content && CensorService.containsFlaggedWords(lent.content)
+      ? undefined
+      : lent;
   if (!target) {
     return {
       replyTo: { id: referenceId, authorId: message.mentions?.repliedUser?.id },
@@ -251,14 +265,22 @@ function replyToPartOf(
   const sticker =
     target.stickers?.size === 1 ? target.stickers.first() : undefined;
   const stickerUrl = sticker?.url?.startsWith("http") ? sticker.url : undefined;
-  const picture = firstPictureOf(target);
+  // An upload is already in `images`; firstPictureOf adds an embed's
+  // picture only when there is no upload (it would name the same file).
+  const picture = images.length === 0 ? firstPictureOf(target) : null;
   return {
-    replyTo: quotedReplyOf(target, {
-      attachments,
-      ...(sticker && {
-        sticker: { name: sticker.name, ...(stickerUrl && { url: stickerUrl }) },
+    replyTo: {
+      ...quotedReplyOf(target, {
+        attachments,
+        ...(sticker && {
+          sticker: {
+            name: sticker.name,
+            ...(stickerUrl && { url: stickerUrl }),
+          },
+        }),
       }),
-    }),
+      ...(target.embeds?.length ? { embeds: embedPartsOf(target) } : {}),
+    },
     images: [
       ...new Set([
         ...images,
@@ -387,6 +409,30 @@ export async function tryFoldIntoRunningTurn(
     );
   }
   return true;
+}
+
+/**
+ * Whether a message is a reply its author makes while their own turn is
+ * running in that channel: it points that turn at the message it replies
+ * to, so it joins the turn without naming him.
+ */
+export function pointsIntoRunningTurn(message: Message): boolean {
+  if (!message.reference?.messageId) return false;
+  const turn = activeTurns.get(keyOf(message.channelId, message.author.id));
+  return !!turn && !turn.closed && !!turn.conversationId;
+}
+
+/**
+ * A message was edited or deleted: every turn in its channel whose folds
+ * quote it holds a stale copy and must not freeze it into the session.
+ */
+export function noteMessageChanged(channelId: string, messageId: string): void {
+  for (const turn of activeTurns.values()) {
+    if (turn.channelId !== channelId) continue;
+    if (turn.folds.some((fold) => fold.quotedId === messageId)) {
+      turn.quoteChanged = true;
+    }
+  }
 }
 
 /** Test hook. */

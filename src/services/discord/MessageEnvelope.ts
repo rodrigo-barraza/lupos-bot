@@ -149,6 +149,12 @@ export interface MessageBodyParts {
   attachments?: AttachmentPart[];
   sticker?: StickerPart;
   reactions?: ReactionsPart;
+  /**
+   * Embeds, rendered only where a quote sets them (a correction pointing
+   * at a leaderboard): the conversation's own envelopes never do, so
+   * their bytes stay as they were.
+   */
+  embeds?: EmbedPart[];
 }
 
 export interface ReplyToPart extends MessageBodyParts {
@@ -283,6 +289,9 @@ function renderBodyParts(parts: MessageBodyParts): string[] {
   }
   if (parts.sticker) {
     blocks.push(renderSticker(parts.sticker));
+  }
+  for (const embed of parts.embeds ?? []) {
+    blocks.push(renderEmbed(embed));
   }
   if (parts.reactions) {
     blocks.push(renderReactions(parts.reactions));

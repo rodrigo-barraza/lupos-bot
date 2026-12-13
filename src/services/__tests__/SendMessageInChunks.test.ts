@@ -230,6 +230,22 @@ describe("replyChunks", () => {
     expect(chunks).toEqual(["x".repeat(1995), "||Bruce Wayne||"]);
   });
 
+  it("never splits a delimiter's two bars across the cut", async () => {
+    const { replyChunks } = await import("../DiscordUtilityService.ts");
+    const chunks = replyChunks(`${"x".repeat(1999)}||secret||`, 2000);
+    expect(chunks).toEqual(["x".repeat(1999), "||secret||"]);
+  });
+
+  it("closes and reopens a spoiler longer than a message", async () => {
+    const { replyChunks } = await import("../DiscordUtilityService.ts");
+    const chunks = replyChunks(`||${"s".repeat(2500)}||`, 2000);
+    expect(chunks).toHaveLength(2);
+    for (const chunk of chunks) {
+      expect(chunk.length).toBeLessThanOrEqual(2000);
+      expect(chunk.startsWith("||") && chunk.endsWith("||")).toBe(true);
+    }
+  });
+
   it("cuts at the limit when no spoiler is open there", async () => {
     const { replyChunks } = await import("../DiscordUtilityService.ts");
     const chunks = replyChunks(`||a|| ${"y".repeat(2100)}`, 2000);
