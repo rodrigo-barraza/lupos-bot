@@ -27,6 +27,15 @@ describe("his replies' em-dashes", () => {
     );
   });
 
+  it("keep the spaces around code and links they sit beside", () => {
+    expect(withoutEmDashes("try `/help` — it works")).toBe(
+      "try `/help`, it works",
+    );
+    expect(withoutEmDashes("<https://x.com> — read it")).toBe(
+      "<https://x.com>, read it",
+    );
+  });
+
   it("leave a reply without any untouched", () => {
     expect(withoutEmDashes("no dashes here")).toBe("no dashes here");
   });

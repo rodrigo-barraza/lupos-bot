@@ -222,3 +222,17 @@ describe("sendMessageInChunks", () => {
     expect(file.description).toBe("p".repeat(1000));
   });
 });
+
+describe("replyChunks", () => {
+  it("never cuts a reply inside a spoiler", async () => {
+    const { replyChunks } = await import("../DiscordUtilityService.ts");
+    const chunks = replyChunks(`${"x".repeat(1995)}||Bruce Wayne||`, 2000);
+    expect(chunks).toEqual(["x".repeat(1995), "||Bruce Wayne||"]);
+  });
+
+  it("cuts at the limit when no spoiler is open there", async () => {
+    const { replyChunks } = await import("../DiscordUtilityService.ts");
+    const chunks = replyChunks(`||a|| ${"y".repeat(2100)}`, 2000);
+    expect(chunks.map((chunk) => chunk.length)).toEqual([2000, 106]);
+  });
+});

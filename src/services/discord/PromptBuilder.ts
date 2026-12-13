@@ -689,6 +689,36 @@ export interface GeneratedReply {
   reactionOnly?: boolean;
 }
 
+/**
+ * Whether an agent response brought back something to post besides its
+ * words: a drawing, audio, a clip or a display image. A reaction-only
+ * answer never throws one away (a turn can finish a drawing and answer a
+ * folded "thanks" with a reaction); the media goes out on its own.
+ */
+function carriesMedia(agentResponse: {
+  images?: unknown[];
+  audioRef?: unknown;
+  toolResults?: { result?: unknown }[];
+}): boolean {
+  if ((agentResponse.images?.length ?? 0) > 0) return true;
+  if (agentResponse.audioRef) return true;
+  const results = (agentResponse.toolResults ?? []) as Parameters<
+    typeof extractDisplayMediaUrl
+  >[0];
+  if (
+    (agentResponse.toolResults ?? []).some(
+      (toolResult) =>
+        (toolResult.result as Record<string, unknown> | null)?.audioRef,
+    )
+  ) {
+    return true;
+  }
+  return (
+    !!extractDisplayMediaUrl(results, "video") ||
+    !!extractDisplayMediaUrl(results, "image")
+  );
+}
+
 export async function buildAndGenerateReply({
   conversation,
   memberMentionsCollection,
@@ -1937,7 +1967,11 @@ export async function buildAndGenerateReply({
     // An addressed turn answered with a reaction and nothing else ("GJ
     // lupos" gets a look, not a sentence): same as a pass, nothing is
     // committed, and replyMessage confirms the reaction landed.
-    if (!isAmbientTurn && isReactionOnlyReply(generatedText)) {
+    if (
+      !isAmbientTurn &&
+      isReactionOnlyReply(generatedText) &&
+      !carriesMedia(agentResponse)
+    ) {
       console.log(
         `🫡 [DiscordService] Answered ${(message as Message).id} with a reaction alone.`,
       );
@@ -1988,6 +2022,11 @@ export async function buildAndGenerateReply({
         envelopeMessageIds: [
           ...session.representedMessageIds,
           ...answeredFolds.map((fold) => fold.id),
+          // A fold quotes the message it replies to in full: an edit or
+          // delete of that message must retire the frozen copy too.
+          ...answeredFolds.flatMap((fold) =>
+            fold.quotedId ? [fold.quotedId] : [],
+          ),
         ],
         triggerMessageId: (message as Message).id,
         assistantText: generatedText || null,

@@ -57,6 +57,29 @@ async function runEventHandler(
   }
 }
 
+/**
+ * A reply cut into Discord-sized messages, never inside a ||spoiler||: a
+ * cut that would leave a spoiler open moves back to just before it, so the
+ * punchline stays hidden in the next message.
+ */
+export function replyChunks(text: string, limit: number): string[] {
+  const chunks: string[] = [];
+  let rest = text;
+  while (rest.length > limit) {
+    let cut = limit;
+    const head = rest.slice(0, cut);
+    const marks = head.split("||").length - 1;
+    if (marks % 2 === 1) {
+      const opening = head.lastIndexOf("||");
+      if (opening > 0) cut = opening;
+    }
+    chunks.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  chunks.push(rest);
+  return chunks;
+}
+
 const DiscordUtilityService = {
   // Bulk scraping/archival + Mongo persistence — implementation moved to
   // discord/MessageArchive.ts (R1 split); delegated here so existing
@@ -1011,20 +1034,12 @@ const DiscordUtilityService = {
       return { firstMessage: mediaOnlyMessage, sentMessages };
     }
 
-    for (
-      let i = 0;
-      i < generatedTextResponse!.length;
-      i += messageChunkSizeLimit
-    ) {
-      const chunk = generatedTextResponse!.substring(
-        i,
-        i + messageChunkSizeLimit,
-      );
+    const chunks = replyChunks(generatedTextResponse!, messageChunkSizeLimit);
+    for (const [index, chunk] of chunks.entries()) {
       let messageReplyOptions: Record<string, unknown> = { content: chunk };
       const files: import("discord.js").AttachmentPayload[] = [];
 
-      const isLastChunk =
-        i + messageChunkSizeLimit >= generatedTextResponse!.length;
+      const isLastChunk = index === chunks.length - 1;
 
       if (encodedImageDataBase64 && isLastChunk) {
         files.push({

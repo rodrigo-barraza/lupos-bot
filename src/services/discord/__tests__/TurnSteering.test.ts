@@ -18,12 +18,14 @@ const {
   FOLDED_REACTION,
   buildFoldInput,
   openSteerableTurn,
+  quotedMessageOf,
   resetTurnSteering,
   tryFoldIntoRunningTurn,
 } = await import("../TurnSteering.ts");
 
 const ALICE = "800000000000000001";
 const BOB = "800000000000000002";
+const LUPOS = "1198099566088699904";
 const CHANNEL = "600000000000000001";
 const OTHER_CHANNEL = "600000000000000002";
 
@@ -274,7 +276,7 @@ describe("SteerableTurn.settle — folds the turn did not answer are handed back
 });
 
 describe("buildFoldInput", () => {
-  it("renders the follow-up as a <discord-message> envelope with its images", () => {
+  it("renders the follow-up as a <discord-message> envelope with its images", async () => {
     const message = fakeMessage({
       content: "and this one?",
       referenceId: "700000000000000001",
@@ -309,7 +311,7 @@ describe("buildFoldInput", () => {
     );
   });
 
-  it("carries what the follow-up points at when the channel cache holds it", () => {
+  it("carries what the follow-up points at when the channel cache holds it", async () => {
     const pointedAt = fakeMessage({
       authorId: BOB,
       content: "the blue one",
@@ -321,7 +323,10 @@ describe("buildFoldInput", () => {
       ],
     });
     const message = Object.assign(
-      fakeMessage({ content: "no, this one", referenceId: pointedAt.id }),
+      fakeMessage({
+        content: `<@${LUPOS}> no, this one`,
+        referenceId: pointedAt.id,
+      }),
       {
         channel: {
           messages: { cache: new Collection([[pointedAt.id, pointedAt]]) },
@@ -335,5 +340,83 @@ describe("buildFoldInput", () => {
     expect(images).toContain(
       "https://cdn.discordapp.com/attachments/1/9/blue.png",
     );
+  });
+
+  it("sends an embedded picture or a sticker it points at to vision", async () => {
+    const embedded = Object.assign(
+      fakeMessage({ authorId: BOB, content: "" }),
+      {
+        embeds: [{ image: { url: "https://cdn.discordapp.com/e/pic.png" } }],
+      },
+    );
+    const stickered = Object.assign(
+      fakeMessage({ authorId: BOB, content: "" }),
+      {
+        stickers: new Collection([
+          [
+            "s",
+            {
+              name: "wolfwave",
+              url: "https://media.discordapp.net/stickers/s.png",
+            },
+          ],
+        ]),
+      },
+    );
+    const cache = new Collection([
+      [embedded.id, embedded],
+      [stickered.id, stickered],
+    ]);
+    for (const [target, url] of [
+      [embedded, "https://cdn.discordapp.com/e/pic.png"],
+      [stickered, "https://media.discordapp.net/stickers/s.png"],
+    ] as const) {
+      const message = Object.assign(
+        fakeMessage({
+          content: `<@${LUPOS}> this one`,
+          referenceId: target.id,
+        }),
+        { channel: { messages: { cache } } },
+      );
+      expect(buildFoldInput(message).images).toEqual([url]);
+    }
+  });
+
+  it("fetches what it points at when the cache does not hold it", async () => {
+    const pointedAt = fakeMessage({ authorId: BOB, content: "the red one" });
+    const message = Object.assign(
+      fakeMessage({ content: `<@${LUPOS}> that`, referenceId: pointedAt.id }),
+      {
+        channel: { messages: { cache: new Collection() } },
+        fetchReference: vi.fn().mockResolvedValue(pointedAt),
+      },
+    );
+    const { text, quotedId } = buildFoldInput(
+      message,
+      await quotedMessageOf(message),
+    );
+    expect(text).toContain("the red one");
+    expect(quotedId).toBe(pointedAt.id);
+  });
+
+  it("reads a message someone showed him when Discord withheld its content", async () => {
+    const { IntentsBitField } = await import("discord.js");
+    const { lendMessage, clearLends } = await import("../LentMessages.ts");
+    const blank = Object.assign(fakeMessage({ authorId: BOB, content: "" }), {
+      embeds: [],
+      client: { options: { intents: new IntentsBitField([]) } },
+    });
+    lendMessage(
+      Object.assign(fakeMessage({ authorId: BOB, content: "shown words" }), {
+        id: blank.id,
+        embeds: [],
+      }),
+    );
+    const message = Object.assign(
+      fakeMessage({ content: `<@${LUPOS}> no, this`, referenceId: blank.id }),
+      { channel: { messages: { cache: new Collection([[blank.id, blank]]) } } },
+    );
+    expect(buildFoldInput(message).text).toContain("shown words");
+    clearLends();
   });
 });

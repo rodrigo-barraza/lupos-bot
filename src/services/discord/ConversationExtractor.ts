@@ -965,9 +965,14 @@ export async function extractContentFromMessages(
 export const REPLY_CHAIN_DEPTH = 4;
 
 /** A replied-to message quoted in full (its images as captions only). */
-function quotedReplyOf(
+export function quotedReplyOf(
   message: Message,
-  parts: Awaited<ReturnType<typeof collectMessageBodyParts>> | undefined,
+  parts:
+    | Pick<
+        Awaited<ReturnType<typeof collectMessageBodyParts>>,
+        "transcription" | "attachments" | "sticker"
+      >
+    | undefined,
 ): ReplyToPart {
   return {
     id: message.id,

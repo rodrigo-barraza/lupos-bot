@@ -1,62 +1,40 @@
-// An answer pings its asker only when it took long enough that they may
-// have looked away; everyone else he tags is pinged; an ambient quip is
-// silent and pings no one it wasn't meant for.
+// His replies never ping their asker, however long they took, nor whoever
+// the reply lands under; members he tags on purpose still are; an ambient
+// quip pings nobody and is silent.
 
 import { describe, expect, it } from "vitest";
 import { MessageFlags } from "discord.js";
 
-import {
-  deliveryFor,
-  mentionOptions,
-  PING_ASKER_AFTER_MS,
-} from "../ReplyDelivery.ts";
+import { mentionOptions, NO_PING } from "../ReplyDelivery.ts";
 
 const ASKER = "166745313258897409";
 const OTHER = "355955981202489344";
-const ASKED_AT = Date.parse("2026-12-12T20:00:00Z");
 
-describe("a reply's delivery", () => {
-  it("does not ping an asker who is still in the conversation", () => {
-    const delivery = deliveryFor({
-      askerId: ASKER,
-      askedAt: ASKED_AT,
-      ambient: false,
-      now: ASKED_AT + 8_000,
-    });
+describe("a reply's mentions", () => {
+  it("never ping the asker or the replied-to author", () => {
     const options = mentionOptions(
-      `<@${ASKER}> lol no. ask <@${OTHER}>`,
-      delivery,
+      `<@${ASKER}> lol no. ask <@!${OTHER}> <@&123> @everyone`,
+      { askerId: ASKER, ambient: false },
     );
-    expect(options.allowedMentions.repliedUser).toBe(false);
-    expect(options.allowedMentions.users).toEqual([OTHER]);
+    expect(options.allowedMentions).toEqual({
+      parse: [],
+      users: [OTHER],
+      repliedUser: false,
+    });
     expect(options.flags).toBeUndefined();
   });
 
-  it("pings the asker when the answer took long", () => {
-    const delivery = deliveryFor({
+  it("ping nobody in an ambient interjection, posted silently", () => {
+    const options = mentionOptions(`chat is cooked <@${OTHER}>`, {
       askerId: ASKER,
-      askedAt: ASKED_AT,
-      ambient: false,
-      now: ASKED_AT + PING_ASKER_AFTER_MS + 1,
+      ambient: true,
     });
-    const options = mentionOptions(
-      `<@!${ASKER}> here's your drawing`,
-      delivery,
-    );
-    expect(options.allowedMentions.repliedUser).toBe(true);
-    expect(options.allowedMentions.users).toEqual([ASKER]);
+    expect(options.allowedMentions.users).toEqual([]);
+    expect(options.allowedMentions.repliedUser).toBe(false);
+    expect(options.flags).toBe(MessageFlags.SuppressNotifications);
   });
 
-  it("posts an ambient interjection as a silent message", () => {
-    const delivery = deliveryFor({
-      askerId: ASKER,
-      askedAt: ASKED_AT,
-      ambient: true,
-      now: ASKED_AT + PING_ASKER_AFTER_MS * 5,
-    });
-    const options = mentionOptions("chat is cooked", delivery);
-    expect(options.flags).toBe(MessageFlags.SuppressNotifications);
-    expect(options.allowedMentions.repliedUser).toBe(false);
-    expect(options.allowedMentions.parse).toEqual(["roles", "everyone"]);
+  it("are none at all on his refusals and fallbacks", () => {
+    expect(NO_PING.allowedMentions).toEqual({ parse: [], repliedUser: false });
   });
 });

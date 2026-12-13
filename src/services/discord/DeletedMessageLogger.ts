@@ -9,6 +9,7 @@
 // 4. Posting a rich embed in the #deleted-messages audit channel
 // ============================================================
 
+import { askIdsOnTarget } from "#root/services/discord/ContextAsk.ts";
 import type {
   Client,
   Message,
@@ -63,6 +64,10 @@ async function handleMessageDelete(
   }
   // Mark as cancelled for in-flight processing
   DiscordState.markCancelled(deletedMessageId);
+  // …and every right-click ask on it: their answers would stand under it.
+  for (const askId of askIdsOnTarget(deletedMessageId)) {
+    DiscordState.markCancelled(askId);
+  }
 
   // ── Soft-delete in MongoDB ──────────────────────────────────────
   // Tag the message as deleted rather than removing it, so the full

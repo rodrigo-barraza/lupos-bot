@@ -1,5 +1,5 @@
 import { confirmReactionOnly } from "#root/services/discord/ReactionOnlyReply.ts";
-import { deliveryFor } from "#root/services/discord/ReplyDelivery.ts";
+import { NO_PING } from "#root/services/discord/ReplyDelivery.ts";
 import BotSettingsService from "#root/services/BotSettingsService.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 import { Collection, ChannelType, EmbedBuilder } from "discord.js";
@@ -474,6 +474,10 @@ async function replyMessage(
           `🫡 [DiscordService] Reaction-only answer to ${(message as Message).id} had no reaction on it: ${outcome}.`,
         );
       }
+      if (outcome !== "gone") {
+        if (steering) steering.delivered = true;
+        await recordReplyMetrics(localMongo, message as Message);
+      }
       statusTracker.finishSuccess();
     } catch (error: unknown) {
       console.warn(
@@ -499,7 +503,7 @@ async function replyMessage(
     // channel — without one, the frozen history would drift from Discord.
     ChannelSessionCache.invalidate(sessionChannelId);
     statusTracker.finishError();
-    await message.reply("...");
+    await message.reply({ content: "...", ...NO_PING });
     DiscordState.lastMessageSentTime = TemporalHelpers.nowISO();
 
     console.error(`❌ [DiscordService:replyMessage] NO RESPONSE GENERATED
@@ -525,11 +529,10 @@ ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.get
       generatedAudioRef,
       generatedVideoUrl,
       generatedImageUrl,
-      deliveryFor({
+      {
         askerId: (message as Message).author.id,
-        askedAt: (message as Message).createdTimestamp,
         ambient: replyMode === "ambient",
-      }),
+      },
     );
     recordSessionReplyPosts(sessionChannelId, sentMessages);
     if (steering) steering.delivered = true;
@@ -614,25 +617,7 @@ ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.get
     );
   }
 
-  const models = CurrentService.getModels();
-  const modelTypes = CurrentService.getModelTypes();
-
-  const db = localMongo.db(MONGO_DB_NAME);
-  const collection2 = db.collection("MetricsMessageGeneration");
-  await collection2.insertOne({
-    models: models.join(", "),
-    modelTypes: modelTypes.join(", "),
-    guildId: (message as Message).guild?.id || "DM",
-    guildName: (message as Message).guild?.name || "DM",
-    channel: ((message as Message).channel as TextChannel)?.name || "DM",
-    channelId: (message as Message).channel?.id || "DM",
-    messageId: (message as Message).id,
-    userId: message.author?.id,
-    userName: message.author?.username,
-    content: message.cleanContent,
-  });
-  CurrentService.clearModels();
-  CurrentService.clearModelTypes();
+  await recordReplyMetrics(localMongo, message as Message);
   CurrentService.clearTraceId();
 
   return;
@@ -1058,7 +1043,7 @@ async function rejectIfFlaggedContent(message: Message) {
       `⛔ [DiscordService] Message contains flagged words, ignoring.`,
     );
     try {
-      await message.reply(FLAGGED_REPLY);
+      await message.reply({ content: FLAGGED_REPLY, ...NO_PING });
     } catch (error: unknown) {
       console.log("Error sending flagged words response:", error);
     }
@@ -1081,7 +1066,7 @@ async function rejectIfFlaggedContent(message: Message) {
           `⛔ [DiscordService] Replied message contains flagged words, ignoring.`,
         );
         try {
-          await message.reply(FLAGGED_REPLY);
+          await message.reply({ content: FLAGGED_REPLY, ...NO_PING });
         } catch (error: unknown) {
           console.log("Error sending flagged words response:", error);
         }
@@ -1106,9 +1091,10 @@ async function sendMaintenanceCountdown(message: Message) {
     EXPLOSION_GIFS[Math.floor(Math.random() * EXPLOSION_GIFS.length)];
 
   try {
-    const sentMessage = await message.reply(
-      `I AM CURRENTLY UNDER MAINTENANCE, TRY AGAIN LATER.\nMESSAGE SELF DESTRUCTING IN ${secondsRemaining} SECONDS`,
-    );
+    const sentMessage = await message.reply({
+      content: `I AM CURRENTLY UNDER MAINTENANCE, TRY AGAIN LATER.\nMESSAGE SELF DESTRUCTING IN ${secondsRemaining} SECONDS`,
+      ...NO_PING,
+    });
 
     const interval = setInterval(async () => {
       secondsRemaining--;
@@ -1410,6 +1396,35 @@ async function considerAmbientInterjection(
     `🌙 [processMessage] Chiming in unaddressed on ${(message as Message).id} in #${((message as Message).channel as TextChannel)?.name} (score ${verdict.score}).`,
   );
   await acceptAndQueueReply(client, localMongo, message, actionType, "ambient");
+}
+
+/**
+ * One answered message in MetricsMessageGeneration, the activity endpoint's
+ * count of Discord replies: a posted reply and a reaction-only answer alike.
+ */
+async function recordReplyMetrics(
+  localMongo: import("mongodb").MongoClient,
+  message: Message,
+): Promise<void> {
+  const models = CurrentService.getModels();
+  const modelTypes = CurrentService.getModelTypes();
+
+  const db = localMongo.db(MONGO_DB_NAME);
+  const collection2 = db.collection("MetricsMessageGeneration");
+  await collection2.insertOne({
+    models: models.join(", "),
+    modelTypes: modelTypes.join(", "),
+    guildId: message.guild?.id || "DM",
+    guildName: message.guild?.name || "DM",
+    channel: (message.channel as TextChannel)?.name || "DM",
+    channelId: message.channel?.id || "DM",
+    messageId: message.id,
+    userId: message.author?.id,
+    userName: message.author?.username,
+    content: message.cleanContent,
+  });
+  CurrentService.clearModels();
+  CurrentService.clearModelTypes();
 }
 
 /**

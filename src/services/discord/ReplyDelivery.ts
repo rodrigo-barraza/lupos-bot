@@ -4,75 +4,46 @@
 // A person in a live conversation doesn't ping whoever they answer: they
 // are right there, reading. Discord pings the asker twice over, once for
 // the reply itself and once for the <@id> tag his persona writes, and a
-// buzz for every quip is how members came to block him. So an answer
-// pings its asker only when it took long enough that they may have looked
-// away. Anyone else he tags still gets pinged, as he meant; an unaddressed
-// (ambient) interjection is a silent message and pings nobody.
+// buzz for every quip is how members came to block him. So his replies
+// never ping their asker, nor whoever a reply lands under (a right-click
+// ask replies to someone else's message). Members he tags on purpose in
+// an answer ("rank and @ them") are still pinged; roles and @everyone
+// never are. An unaddressed (ambient) interjection pings nobody at all
+// and posts as a silent message.
 // ============================================================
 
 import { MessageFlags } from "discord.js";
 
-/** How long an answer may take before the asker is pinged after all. */
-export const PING_ASKER_AFTER_MS = 60_000;
-
 export interface ReplyDelivery {
   /** The member he is answering. */
   askerId: string;
-  /** Ping the asker (the answer took long enough that they may be gone). */
-  pingAsker: boolean;
-  /** Post as a silent message (no push or desktop notification). */
-  silent: boolean;
+  /** Nobody addressed him: ping no one, post silently. */
+  ambient: boolean;
 }
 
-/** How a reply to `askerId` is delivered, from how it came and how long it took. */
-export function deliveryFor({
-  askerId,
-  askedAt,
-  ambient,
-  now = Date.now(),
-}: {
-  askerId: string;
-  askedAt: number;
-  ambient: boolean;
-  now?: number;
-}): ReplyDelivery {
-  return {
-    askerId,
-    pingAsker: !ambient && now - askedAt > PING_ASKER_AFTER_MS,
-    silent: ambient,
-  };
-}
+/** A reply that pings no one: his refusals, fallbacks and notices. */
+export const NO_PING = Object.freeze({
+  allowedMentions: { parse: [] as never[], repliedUser: false },
+});
 
 /** The users a message's text tags (<@id> / <@!id>). */
 function taggedUserIds(content: string): string[] {
   return [...new Set([...content.matchAll(/<@!?(\d+)>/g)].map((m) => m[1]))];
 }
 
-/**
- * The allowedMentions and flags one posted message carries: everyone he
- * tags is pinged but the asker, who is pinged only when `pingAsker`.
- * Roles and @everyone parse as they always did.
- */
+/** The allowedMentions and flags one posted message of a reply carries. */
 export function mentionOptions(
   content: string | null | undefined,
   delivery: ReplyDelivery,
 ): {
-  allowedMentions: {
-    parse: ("roles" | "everyone")[];
-    users: string[];
-    repliedUser: boolean;
-  };
+  allowedMentions: { parse: never[]; users: string[]; repliedUser: false };
   flags?: number;
 } {
-  const users = taggedUserIds(content ?? "").filter(
-    (id) => delivery.pingAsker || id !== delivery.askerId,
-  );
+  const users = delivery.ambient
+    ? []
+    : taggedUserIds(content ?? "").filter((id) => id !== delivery.askerId);
   return {
-    allowedMentions: {
-      parse: ["roles", "everyone"],
-      users,
-      repliedUser: delivery.pingAsker,
-    },
-    ...(delivery.silent && { flags: MessageFlags.SuppressNotifications }),
+    allowedMentions: { parse: [], users, repliedUser: false },
+    ...(delivery.ambient && { flags: MessageFlags.SuppressNotifications }),
   };
 }

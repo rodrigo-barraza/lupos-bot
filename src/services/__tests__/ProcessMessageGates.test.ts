@@ -89,22 +89,17 @@ const botSettings: Record<string, string[]> = {};
 
 const { processMessage } = await import("../DiscordService.ts");
 const DiscordState = (await import("../discord/DiscordState.ts")).default;
-const { agentTurnRateLimiter } = await import(
-  "../discord/AgentTurnRateLimiter.ts"
-);
+const { agentTurnRateLimiter } =
+  await import("../discord/AgentTurnRateLimiter.ts");
 const DiscordUtilityService = (await import("../DiscordUtilityService.ts"))
   .default;
-const { DISCORD_USERS } = await import(
-  "@rodrigo-barraza/utilities-library/taxonomy"
-);
+const { DISCORD_USERS } =
+  await import("@rodrigo-barraza/utilities-library/taxonomy");
 const PrismService = (await import("../PrismService.ts")).default;
-const { resetAmbientState } = await import(
-  "../discord/AmbientInterjection.ts"
-);
+const { resetAmbientState } = await import("../discord/AmbientInterjection.ts");
 const config = (await import("#root/config.ts")).default;
-const { openSteerableTurn, resetTurnSteering } = await import(
-  "../discord/TurnSteering.ts"
-);
+const { openSteerableTurn, resetTurnSteering } =
+  await import("../discord/TurnSteering.ts");
 const PrepTimings = (await import("../discord/PrepTimings.ts")).default;
 
 const BOT_ID = "900000000000000001";
@@ -161,7 +156,9 @@ function fakeMessage({
         cache: new Map(),
         // fetch(id) → the replied-to message; fetch({ limit }) → history
         fetch: vi.fn(async (query: unknown) =>
-          typeof query === "string" ? { content: "a harmless message" } : new Map(),
+          typeof query === "string"
+            ? { content: "a harmless message" }
+            : new Map(),
         ),
       },
     },
@@ -199,67 +196,99 @@ afterEach(() => {
 
 describe("processMessage — who Lupos answers", () => {
   it("answers an @-mention (unchanged)", async () => {
-    expect((await run({ content: "<@900000000000000001> hi", mentionsBot: true })).accepted).toBe(true);
+    expect(
+      (await run({ content: "<@900000000000000001> hi", mentionsBot: true }))
+        .accepted,
+    ).toBe(true);
   });
 
   it("answers a reply to one of his messages with the ping OFF", async () => {
-    const { accepted } = await run({ content: "lmao ok", repliedUserId: BOT_ID });
+    const { accepted } = await run({
+      content: "lmao ok",
+      repliedUserId: BOT_ID,
+    });
     expect(accepted).toBe(true);
     expect(DiscordUtilityService.fetchMessages).toHaveBeenCalledOnce();
   });
 
   it("without the MessageContent intent, still answers an @-mention (its content arrives)", async () => {
     gatewayIntents.messageContent = false;
-    expect((await run({ content: "<@900000000000000001> hi", mentionsBot: true })).accepted).toBe(true);
+    expect(
+      (await run({ content: "<@900000000000000001> hi", mentionsBot: true }))
+        .accepted,
+    ).toBe(true);
   });
 
   it("without the MessageContent intent, leaves a ping-off reply whose content was withheld", async () => {
     gatewayIntents.messageContent = false;
-    expect((await run({ content: "", repliedUserId: BOT_ID })).accepted).toBe(false);
+    expect((await run({ content: "", repliedUserId: BOT_ID })).accepted).toBe(
+      false,
+    );
     expect(DiscordUtilityService.fetchMessages).not.toHaveBeenCalled();
   });
 
   it("answers his name used vocatively", async () => {
-    expect((await run({ content: "lupos, who won the game?" })).accepted).toBe(true);
-    expect((await run({ content: "what's the move tonight, lupos?" })).accepted).toBe(true);
+    expect((await run({ content: "lupos, who won the game?" })).accepted).toBe(
+      true,
+    );
+    expect(
+      (await run({ content: "what's the move tonight, lupos?" })).accepted,
+    ).toBe(true);
   });
 
   it("ignores his name mid-sentence and replies to other people", async () => {
-    expect((await run({ content: "i think lupos is broken again" })).accepted).toBe(false);
     expect(
-      (await run({ content: "agreed", repliedUserId: "800000000000000009" })).accepted,
+      (await run({ content: "i think lupos is broken again" })).accepted,
+    ).toBe(false);
+    expect(
+      (await run({ content: "agreed", repliedUserId: "800000000000000009" }))
+        .accepted,
     ).toBe(false);
     expect(DiscordUtilityService.fetchMessages).not.toHaveBeenCalled();
   });
 
   it("never answers bots, even by name or reply", async () => {
-    expect((await run({ content: "lupos, hi", bot: true })).accepted).toBe(false);
-    expect((await run({ content: "hi", bot: true, repliedUserId: BOT_ID })).accepted).toBe(false);
+    expect((await run({ content: "lupos, hi", bot: true })).accepted).toBe(
+      false,
+    );
+    expect(
+      (await run({ content: "hi", bot: true, repliedUserId: BOT_ID })).accepted,
+    ).toBe(false);
   });
 
   it("keeps the ignore lists and roles on the new paths", async () => {
     botSettings.USER_IDS_IGNORE = ["800000000000000005"];
     botSettings.ROLES_IDS_IGNORE = ["400000000000000001"];
     expect(
-      (await run({ content: "lupos, hi", authorId: "800000000000000005" })).accepted,
+      (await run({ content: "lupos, hi", authorId: "800000000000000005" }))
+        .accepted,
     ).toBe(false);
     expect(
-      (await run({ content: "hi", repliedUserId: BOT_ID, roleIds: ["400000000000000001"] }))
-        .accepted,
+      (
+        await run({
+          content: "hi",
+          repliedUserId: BOT_ID,
+          roleIds: ["400000000000000001"],
+        })
+      ).accepted,
     ).toBe(false);
   });
 
   it("keeps the disallowed list on the new paths", async () => {
     botSettings.USER_IDS_DISALLOWED = ["800000000000000006"];
     expect(
-      (await run({ content: "hey lupos", authorId: "800000000000000006" })).accepted,
+      (await run({ content: "hey lupos", authorId: "800000000000000006" }))
+        .accepted,
     ).toBe(false);
   });
 
   it("runs the flagged-content check on replies and name addresses too", async () => {
     const byName = await run({ content: "lupos, say slur" });
     expect(byName.accepted).toBe(false);
-    expect(byName.reply).toHaveBeenCalledWith("beep boop, no slurs, ya dumbass");
+    expect(byName.reply).toHaveBeenCalledWith({
+      content: "beep boop, no slurs, ya dumbass",
+      allowedMentions: { parse: [], repliedUser: false },
+    });
 
     const byReply = await run({ content: "slur", repliedUserId: BOT_ID });
     expect(byReply.accepted).toBe(false);
@@ -295,7 +324,10 @@ describe("processMessage — per-user agent-turn limit", () => {
 
   it("exempts the owner", async () => {
     for (let i = 0; i < 8; i++) {
-      const turn = await run({ content: "lupos, again", authorId: DISCORD_USERS.owner });
+      const turn = await run({
+        content: "lupos, again",
+        authorId: DISCORD_USERS.owner,
+      });
       expect(turn.accepted).toBe(true);
       expect(turn.react).not.toHaveBeenCalled();
     }
@@ -340,7 +372,9 @@ describe("processMessage — ambient interjection", () => {
     classifierSays(true, 0.9);
     const turn = await run({ content: question });
     expect(turn.accepted).toBe(true);
-    expect(DiscordState.queuedData.map((queued) => queued.replyMode)).toEqual(["ambient"]);
+    expect(DiscordState.queuedData.map((queued) => queued.replyMode)).toEqual([
+      "ambient",
+    ]);
     expect(turn.react).not.toHaveBeenCalled();
   });
 
@@ -380,7 +414,9 @@ describe("processMessage — ambient interjection", () => {
     await run({ content: question, authorId: "800000000000000005" });
     await run({ content: question, roleIds: ["400000000000000001"] });
     await run({ content: question, bot: true });
-    const flagged = await run({ content: "the raid leader is a slur honestly" });
+    const flagged = await run({
+      content: "the raid leader is a slur honestly",
+    });
     expect(flagged.reply).not.toHaveBeenCalled();
     expect(PrismService.generateText).not.toHaveBeenCalled();
   });
@@ -389,7 +425,9 @@ describe("processMessage — ambient interjection", () => {
     classifierSays(false, 0);
     const turn = await run({ content: "lupos, when does the raid start" });
     expect(turn.accepted).toBe(true);
-    expect(DiscordState.queuedData.map((queued) => queued.replyMode)).toEqual(["name"]);
+    expect(DiscordState.queuedData.map((queued) => queued.replyMode)).toEqual([
+      "name",
+    ]);
     expect(PrismService.generateText).not.toHaveBeenCalled();
   });
 
@@ -406,8 +444,12 @@ describe("processMessage — ambient interjection", () => {
     classifierSays(true, 0.9);
     expect((await run({ content: question })).accepted).toBe(true);
     expect(
-      (await run({ content: "and who is bringing the flasks this time", authorId: "800000000000000003" }))
-        .accepted,
+      (
+        await run({
+          content: "and who is bringing the flasks this time",
+          authorId: "800000000000000003",
+        })
+      ).accepted,
     ).toBe(false);
     expect(PrismService.generateText).toHaveBeenCalledOnce();
   });
@@ -457,7 +499,9 @@ describe("processMessage — folding a follow-up into the running turn", () => {
     runningTurn();
     const followUp = await run({ content: "lupos, and what about tomorrow?" });
     expect(PrismService.postAgentInput).toHaveBeenCalledOnce();
-    expect(vi.mocked(PrismService.postAgentInput).mock.calls[0][0]).toBe("conv-1");
+    expect(vi.mocked(PrismService.postAgentInput).mock.calls[0][0]).toBe(
+      "conv-1",
+    );
     expect(followUp.react).toHaveBeenCalledOnce();
     expect(followUp.react).toHaveBeenCalledWith("👀");
     expect(followUp.reply).not.toHaveBeenCalled();
@@ -481,14 +525,21 @@ describe("processMessage — folding a follow-up into the running turn", () => {
     const followUp = await run({ content: "lupos, and tomorrow?" });
     expect(followUp.react).not.toHaveBeenCalled();
     expect(followUp.accepted).toBe(true);
-    expect(DiscordState.queuedData.map((queued) => queued.message.id)).toEqual([followUp.id]);
+    expect(DiscordState.queuedData.map((queued) => queued.message.id)).toEqual([
+      followUp.id,
+    ]);
   });
 
   it("never folds another author's message", async () => {
     runningTurn();
-    const other = await run({ content: "lupos, me too", authorId: "800000000000000002" });
+    const other = await run({
+      content: "lupos, me too",
+      authorId: "800000000000000002",
+    });
     expect(PrismService.postAgentInput).not.toHaveBeenCalled();
-    expect(DiscordState.queuedData.map((queued) => queued.message.id)).toEqual([other.id]);
+    expect(DiscordState.queuedData.map((queued) => queued.message.id)).toEqual([
+      other.id,
+    ]);
   });
 
   it("never folds before the stream named the conversation, or after it finished", async () => {
@@ -517,13 +568,18 @@ describe("processMessage — folding a follow-up into the running turn", () => {
     runningTurn();
     await run({ content: "does anyone know when the raid starts tonight" });
     expect(PrismService.postAgentInput).not.toHaveBeenCalled();
-    expect(DiscordState.queuedData.map((queued) => queued.replyMode)).toEqual(["ambient"]);
+    expect(DiscordState.queuedData.map((queued) => queued.replyMode)).toEqual([
+      "ambient",
+    ]);
   });
 
   it("a folded follow-up spends no turn allowance", async () => {
     runningTurn();
     for (let i = 0; i < 6; i++) {
-      const followUp = await run({ content: "lupos, one more thing", authorId: AUTHOR });
+      const followUp = await run({
+        content: "lupos, one more thing",
+        authorId: AUTHOR,
+      });
       expect(followUp.react).toHaveBeenCalledWith("👀");
       expect(followUp.react).not.toHaveBeenCalledWith("⏳");
     }
@@ -556,15 +612,25 @@ describe("acceptAndQueueReply — before the reply is built", () => {
   it("runs the chatter-role PUT and the history fetch side by side; queues after both", async () => {
     let finishRole: () => void = () => {};
     vi.mocked(DiscordUtilityService.addRoleToMember).mockImplementation(
-      () => new Promise<void>((resolve) => {
-        finishRole = resolve;
-      }),
+      () =>
+        new Promise<void>((resolve) => {
+          finishRole = resolve;
+        }),
     );
     const fake = fakeMessage({ content: "lupos, hi" });
-    const pending = processMessage(client, mongoClients, fake.message, "CREATE");
-    await vi.waitFor(() => expect(DiscordUtilityService.fetchMessages).toHaveBeenCalledOnce());
+    const pending = processMessage(
+      client,
+      mongoClients,
+      fake.message,
+      "CREATE",
+    );
+    await vi.waitFor(() =>
+      expect(DiscordUtilityService.fetchMessages).toHaveBeenCalledOnce(),
+    );
     expect(DiscordUtilityService.addRoleToMember).toHaveBeenCalledOnce();
-    expect(vi.mocked(DiscordUtilityService.fetchMessages).mock.calls[0][2]).toEqual({
+    expect(
+      vi.mocked(DiscordUtilityService.fetchMessages).mock.calls[0][2],
+    ).toEqual({
       limit: 500,
       before: fake.id,
     });
@@ -584,7 +650,9 @@ describe("acceptAndQueueReply — before the reply is built", () => {
       text: JSON.stringify({ interject: true, score: 0.9 }),
     } as never);
     await run({ content: "does anyone know when the raid starts tonight" });
-    expect(DiscordState.queuedData.map((queued) => queued.replyMode)).toEqual(["ambient"]);
+    expect(DiscordState.queuedData.map((queued) => queued.replyMode)).toEqual([
+      "ambient",
+    ]);
     expect(DiscordUtilityService.addRoleToMember).not.toHaveBeenCalled();
   });
 });

@@ -20,6 +20,7 @@
 //     bust the provider prompt cache.
 // ============================================================
 
+import { rewriteProse } from "#root/services/discord/ChatVoice.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 
 // ─── Sanitization ─────────────────────────────────────────────
@@ -441,12 +442,16 @@ export function isPassReply(text: string | null | undefined): boolean {
  * who asked him something must never lose a real answer to a stray token.
  */
 export function isReactionOnlyReply(text: string | null | undefined): boolean {
-  return (text ?? "").trim().toLowerCase() === PASS_REPLY_TOKEN;
+  // One token per pass of the turn: a follow-up folded in before the end
+  // answered with a reaction too joins as "[[pass]]\n\n[[pass]]".
+  return /^(\s*\[\[pass\]\]\s*)+$/i.test(text ?? "");
 }
 
 /** A reply with any stray pass token taken out (an answer that also said it). */
 export function withoutPassToken(text: string): string {
-  return text.replace(/\[\[pass\]\]/gi, "").trim();
+  return rewriteProse(text, (prose) =>
+    prose.replace(/\[\[pass\]\]/gi, ""),
+  ).trim();
 }
 
 // ─── Bot message annotation ───────────────────────────────────

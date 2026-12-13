@@ -10,22 +10,36 @@
 /** Code blocks, inline code and links: kept byte for byte. */
 const PROTECTED = /```[\s\S]*?```|`[^`\n]*`|<?https?:\/\/[^\s>]+>?/g;
 
-/** One run of prose with its em-dashes turned into commas. */
-function proseWithoutEmDashes(prose: string): string {
-  return prose
-    .replace(/\s*—\s*$/gm, "...")
-    .replace(/^\s*—\s*/gm, "")
-    .replace(/\s*—\s*/g, ", ");
+/** Stands in for a protected span while the prose around it is rewritten. */
+const HOLD = (index: number) => `\uE000${index}\uE000`;
+
+/**
+ * Rewrite a reply's prose with `rewrite`, leaving its code and links as
+ * written. The whole text is rewritten at once with each protected span
+ * held by a placeholder, so line starts and ends are the text's own.
+ */
+export function rewriteProse(
+  text: string,
+  rewrite: (prose: string) => string,
+): string {
+  const held: string[] = [];
+  const prose = text.replace(PROTECTED, (span) => {
+    held.push(span);
+    return HOLD(held.length - 1);
+  });
+  return rewrite(prose).replace(
+    /\uE000(\d+)\uE000/g,
+    (_, index: string) => held[Number(index)],
+  );
 }
 
 /** The reply with every em-dash in its prose replaced, code and links untouched. */
 export function withoutEmDashes(text: string): string {
   if (!text.includes("—")) return text;
-  let result = "";
-  let last = 0;
-  for (const match of text.matchAll(PROTECTED)) {
-    result += proseWithoutEmDashes(text.slice(last, match.index)) + match[0];
-    last = match.index! + match[0].length;
-  }
-  return result + proseWithoutEmDashes(text.slice(last));
+  return rewriteProse(text, (prose) =>
+    prose
+      .replace(/[ \t]*—[ \t]*$/gm, "...")
+      .replace(/^[ \t]*—[ \t]*/gm, "")
+      .replace(/[ \t]*—[ \t]*/g, ", "),
+  );
 }
