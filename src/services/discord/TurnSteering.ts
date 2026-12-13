@@ -21,7 +21,8 @@
 // settle() to be queued as its own turn: 👀 never means "ignored".
 // ============================================================
 
-import type { Message } from "discord.js";
+import { isContextAsk } from "#root/services/discord/ContextAsk.ts";
+import { MessageType, type Message } from "discord.js";
 
 import PrismService, { conversationIdOf } from "#root/services/PrismService.ts";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
@@ -29,12 +30,22 @@ import type { ChatMessage } from "#root/services/AIService.ts";
 import type { PrismSseEvent } from "#root/types/prism.ts";
 import DiscordState from "#root/services/discord/DiscordState.ts";
 import type { ReplyMode } from "#root/services/discord/Addressee.ts";
-import { displayNameOf } from "#root/services/discord/ConversationExtractor.ts";
+import {
+  displayNameOf,
+  embedPartsOf,
+  quotedReplyOf,
+} from "#root/services/discord/ConversationExtractor.ts";
+import CensorService from "#root/services/CensorService.ts";
+import { withLentContent } from "#root/services/discord/LentMessages.ts";
+import { firstPictureOf } from "#root/services/discord/ReplyChainImages.ts";
 import {
   buildDiscordMessageEnvelope,
   toIsoTime,
 } from "#root/services/discord/MessageEnvelope.ts";
-import type { AttachmentPart } from "#root/services/discord/MessageEnvelope.ts";
+import type {
+  AttachmentPart,
+  ReplyToPart,
+} from "#root/services/discord/MessageEnvelope.ts";
 
 /** The one reaction a folded follow-up gets. */
 export const FOLDED_REACTION = "👀";
@@ -59,6 +70,8 @@ export interface FoldedMessage {
   posted: Promise<string | null>;
   /** The settled value of `posted` (undefined while in flight). */
   inputId?: string | null;
+  /** The message it quotes in full, when it replies to one. */
+  quotedId?: string;
 }
 
 function keyOf(channelId: string, authorId: string): string {
@@ -80,6 +93,12 @@ export class SteerableTurn {
   modelReplied = false;
   /** Its reply reached Discord. */
   delivered = false;
+  /**
+   * A message one of its folds quotes was edited or deleted while the turn
+   * ran: what the turn holds of it is stale, so the channel session must
+   * not freeze it (PromptBuilder rebaselines instead of committing).
+   */
+  quoteChanged = false;
   readonly folds: FoldedMessage[] = [];
   /** Prism input id → the boundary it was applied at. */
   readonly applied = new Map<string, string>();
@@ -120,10 +139,14 @@ export class SteerableTurn {
    * — the channel session freezes them ahead of the assistant turn, in
    * the order Discord shows them.
    */
-  answeredFoldTurns(): { id: string; turn: ChatMessage }[] {
+  answeredFoldTurns(): { id: string; turn: ChatMessage; quotedId?: string }[] {
     return this.folds
       .filter((fold) => this.wasAnsweredInTurn(fold))
-      .map((fold) => ({ id: fold.message.id, turn: fold.turn }));
+      .map((fold) => ({
+        id: fold.message.id,
+        turn: fold.turn,
+        ...(fold.quotedId && { quotedId: fold.quotedId }),
+      }));
   }
 
   /**
@@ -156,14 +179,9 @@ export function openSteerableTurn(trigger: Message): SteerableTurn {
   return turn;
 }
 
-/**
- * The follow-up as Prism receives it: the same <discord-message> envelope
- * the conversation uses (so the model knows who said it and which id to
- * react to), plus its image attachments for vision. No captioning or
- * reply-quoting round trips — speed is the point.
- */
-export function buildFoldInput(message: Message): {
-  text: string;
+/** A message's attachments as envelope parts, and its image urls for vision. */
+function attachmentPartsOf(message: Message): {
+  attachments: AttachmentPart[];
   images: string[];
 } {
   const attachments: AttachmentPart[] = [];
@@ -191,21 +209,139 @@ export function buildFoldInput(message: Message): {
       ...(url?.startsWith("http") ? { url } : {}),
     });
   }
+  return { attachments, images };
+}
+
+/** The message a follow-up replies to, as the channel cache holds it. */
+function hasPicture(message: Message): boolean {
+  return (
+    !!message.attachments?.some((a) =>
+      (a.contentType ?? "").startsWith("image/"),
+    ) ||
+    (message.stickers?.size ?? 0) > 0 ||
+    !!firstPictureOf(message)
+  );
+}
+
+function cachedQuoteOf(message: Message): Message | undefined {
+  const referenceId = message.reference?.messageId;
+  if (!referenceId) return undefined;
+  return message.channel?.messages?.cache?.get(referenceId);
+}
+
+/**
+ * The message a follow-up replies to: the cache's copy at once, else one
+ * fetch (undefined when it has none, or the message is gone).
+ */
+export async function quotedMessageOf(
+  message: Message,
+): Promise<Message | undefined> {
+  if (!message.reference?.messageId) return undefined;
+  return (
+    cachedQuoteOf(message) ??
+    (await message.fetchReference?.().catch(() => null)) ??
+    undefined
+  );
+}
+
+/**
+ * What a follow-up replies to. A correction mid-turn ("@Lupos no, THIS
+ * one") points at a message, usually one just posted: it rides along
+ * quoted as the conversation quotes a reply (words, author, reactions,
+ * the withheld marker, any content someone showed him), and its picture
+ * (an upload, an embed's image, a sticker) goes to vision, so the running
+ * turn knows what it is being pointed at instead of only an id.
+ */
+function replyToPartOf(
+  message: Message,
+  quoted: Message | undefined,
+): { replyTo?: ReplyToPart; images: string[] } {
+  const referenceId = message.reference?.messageId;
+  if (!referenceId) return { images: [] };
+  const lent = withLentContent(quoted);
+  // Words the content gate would refuse never reach the turn, however the
+  // quoted message was found: it stays an id.
+  const quotedText = lent
+    ? [
+        lent.content,
+        ...(lent.embeds ?? []).flatMap((embed) => [
+          embed.author?.name,
+          embed.title,
+          embed.description,
+          embed.footer?.text,
+          ...(embed.fields ?? []).flatMap((f) => [f.name, f.value]),
+        ]),
+      ]
+        .filter(Boolean)
+        .join("\n")
+    : "";
+  const target =
+    quotedText && CensorService.containsFlaggedWords(quotedText)
+      ? undefined
+      : lent;
+  if (!target) {
+    return {
+      replyTo: { id: referenceId, authorId: message.mentions?.repliedUser?.id },
+      images: [],
+    };
+  }
+  const { attachments, images } = attachmentPartsOf(target);
+  const sticker =
+    target.stickers?.size === 1 ? target.stickers.first() : undefined;
+  const stickerUrl = sticker?.url?.startsWith("http") ? sticker.url : undefined;
+  // An upload is already in `images`; firstPictureOf adds an embed's
+  // picture only when there is no upload (it would name the same file).
+  const picture = images.length === 0 ? firstPictureOf(target) : null;
+  return {
+    replyTo: {
+      ...quotedReplyOf(target, {
+        attachments,
+        ...(sticker && {
+          sticker: {
+            name: sticker.name,
+            ...(stickerUrl && { url: stickerUrl }),
+          },
+        }),
+      }),
+      ...(target.embeds?.length ? { embeds: embedPartsOf(target) } : {}),
+    },
+    images: [
+      ...new Set([
+        ...images,
+        ...(picture ? [picture] : []),
+        ...(stickerUrl ? [stickerUrl] : []),
+      ]),
+    ],
+  };
+}
+
+/**
+ * The follow-up as Prism receives it: the same <discord-message> envelope
+ * the conversation uses (so the model knows who said it and which id to
+ * react to), plus its image attachments for vision, and those of the
+ * message it replies to when the cache has it. No captioning or fetching
+ * round trips — speed is the point.
+ */
+export function buildFoldInput(
+  message: Message,
+  quoted: Message | undefined = cachedQuoteOf(message),
+): {
+  text: string;
+  images: string[];
+  /** The message it quotes, which the channel session now depends on. */
+  quotedId?: string;
+} {
+  const { attachments, images } = attachmentPartsOf(message);
+  const reference = replyToPartOf(message, quoted);
   const sticker =
     message.stickers?.size === 1 ? message.stickers.first() : undefined;
-  const referenceId = message.reference?.messageId;
   const text = buildDiscordMessageEnvelope({
     id: message.id,
     author: displayNameOf(message) || message.author.username,
     authorUsername: message.author.username,
     authorId: message.author.id,
     time: toIsoTime(message.createdTimestamp),
-    ...(referenceId && {
-      replyTo: {
-        id: referenceId,
-        authorId: message.mentions?.repliedUser?.id,
-      },
-    }),
+    ...(reference.replyTo && { replyTo: reference.replyTo }),
     content: message.content || undefined,
     attachments,
     ...(sticker && {
@@ -215,7 +351,11 @@ export function buildFoldInput(message: Message): {
       },
     }),
   });
-  return { text, images };
+  return {
+    text,
+    images: [...images, ...reference.images],
+    ...(reference.replyTo && { quotedId: reference.replyTo.id }),
+  };
 }
 
 /**
@@ -229,15 +369,28 @@ export async function tryFoldIntoRunningTurn(
   replyMode: ReplyMode,
 ): Promise<boolean> {
   if (replyMode === "ambient") return false;
+  // A right-click ask is answered under the message it was right-clicked
+  // on; folded into a running turn, its answer would land under that
+  // turn's trigger instead.
+  if (isContextAsk(message)) return false;
   const turn = activeTurns.get(keyOf(message.channelId, message.author.id));
   if (!turn || turn.closed || !turn.conversationId) return false;
   if (message.id === turn.triggerMessageId) return false;
 
+  // What it replies to: the cache answers at once; only a miss waits on a
+  // fetch, after which the turn may have ended.
+  let quoted = cachedQuoteOf(message);
+  if (!quoted && message.reference?.messageId) {
+    quoted = await quotedMessageOf(message);
+    if (turn.closed) return false;
+  }
+
   let text: string;
   let images: string[];
+  let quotedId: string | undefined;
   let name: string;
   try {
-    ({ text, images } = buildFoldInput(message));
+    ({ text, images, quotedId } = buildFoldInput(message, quoted));
     name = DiscordUtilityService.getUsernameNoSpaces(message);
   } catch (error: unknown) {
     console.warn(
@@ -252,6 +405,7 @@ export async function tryFoldIntoRunningTurn(
   const fold: FoldedMessage = {
     message,
     replyMode,
+    ...(quotedId && { quotedId }),
     turn: { role: "user", name, content: text },
     // postAgentInput never throws — null is "not taken".
     posted: PrismService.postAgentInput(
@@ -279,6 +433,48 @@ export async function tryFoldIntoRunningTurn(
     );
   }
   return true;
+}
+
+/**
+ * Whether a message is a reply its author makes while their own turn is
+ * running in that channel: it points that turn at the message it replies
+ * to, so it joins the turn without naming him.
+ */
+export function pointsIntoRunningTurn(message: Message): boolean {
+  if (message.type !== MessageType.Reply || !message.reference?.messageId) {
+    return false;
+  }
+  // Only a picture is something to point at; a reply under plain chat
+  // stays ordinary chat.
+  const quoted = cachedQuoteOf(message);
+  if (!quoted || !hasPicture(quoted)) return false;
+  const turn = activeTurns.get(keyOf(message.channelId, message.author.id));
+  return !!turn && !turn.closed && !!turn.conversationId;
+}
+
+/**
+ * A message was edited or deleted: every turn in its channel whose folds
+ * quote it holds a stale copy and must not freeze it into the session.
+ */
+export function noteMessageChanged(channelId: string, messageId: string): void {
+  for (const turn of activeTurns.values()) {
+    if (turn.channelId !== channelId) continue;
+    if (
+      turn.folds.some(
+        (fold) => fold.quotedId === messageId || fold.message.id === messageId,
+      )
+    ) {
+      turn.quoteChanged = true;
+    }
+  }
+}
+
+/** Whether a turn is still running in the channel. */
+export function hasRunningTurnIn(channelId: string): boolean {
+  for (const turn of activeTurns.values()) {
+    if (turn.channelId === channelId && !turn.closed) return true;
+  }
+  return false;
 }
 
 /** Test hook. */

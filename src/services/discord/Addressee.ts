@@ -55,6 +55,14 @@ const GREETINGS = [
   "please",
   "pls",
   "plz",
+  // Praise he may answer with a look alone (2026-12-12): "gj lupos".
+  "gj",
+  "good job",
+  "nice job",
+  "nice one",
+  "well done",
+  "good boy",
+  "good wolf",
 ];
 
 // A name that opens a message with no comma is only an address when the
@@ -134,6 +142,20 @@ const IMPERATIVES = [
   "thoughts",
   "verdict",
   "weigh",
+  // A correction turns to him too: "lupos no THIS one", never "lupos no
+  // longer works" (2026-12-12).
+  "no this",
+  "no that",
+  "no the",
+  "no not",
+  "no its",
+  "no it's",
+  "no thats",
+  "no that's",
+  "no i",
+  "no you",
+  "nope",
+  "wrong",
 ];
 // Auxiliaries count only when "you" follows: "lupos can you …" is an
 // address, "lupos can draw" / "lupos will be back" are not.
@@ -156,7 +178,7 @@ function escapeRegex(text: string): string {
 function alternation(words: readonly string[]): string {
   return words
     .map((word) =>
-      escapeRegex(word).replace(/\\?'/g, "['’]").replace(/ /g, "\\s+"),
+      escapeRegex(word).replace(/\\?'/g, "['’]").replace(/ /g, "[\\s,]+"),
     )
     .join("|");
 }

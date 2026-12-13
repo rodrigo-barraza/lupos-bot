@@ -1,3 +1,5 @@
+import { confirmReactionOnly } from "#root/services/discord/ReactionOnlyReply.ts";
+import { NO_PING } from "#root/services/discord/ReplyDelivery.ts";
 import BotSettingsService from "#root/services/BotSettingsService.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 import { Collection, ChannelType, EmbedBuilder } from "discord.js";
@@ -100,6 +102,8 @@ import {
 import {
   openSteerableTurn,
   tryFoldIntoRunningTurn,
+  pointsIntoRunningTurn,
+  noteMessageChanged,
 } from "#root/services/discord/TurnSteering.ts";
 import type { SteerableTurn } from "#root/services/discord/TurnSteering.ts";
 import {
@@ -129,7 +133,6 @@ import LaughOnlyAutoMod from "#root/services/discord/LaughOnlyAutoMod.ts";
 import {
   applyLends,
   findAnsweredAsk,
-  forgetLend,
   forgetLendIfEdited,
   withLentContent,
 } from "#root/services/discord/LentMessages.ts";
@@ -384,6 +387,9 @@ async function replyMessage(
       `🗑️ [DiscordService] Message ${(message as Message).id} was deleted during content extraction, aborting.`,
     );
     DiscordState.cancelledMessageIds.delete((message as Message).id);
+    statusTracker.finishCancelled();
+    stopTypingIfChannelIdle(sessionChannelId);
+    CurrentService.clearTraceId();
     return;
   }
 
@@ -395,6 +401,7 @@ async function replyMessage(
     imageUrl,
     imagePrompt,
     passed,
+    reactionOnly,
   } = await buildAndGenerateReply({
     conversation: conversation as unknown as Record<string, unknown>[],
     memberMentionsCollection,
@@ -461,6 +468,49 @@ async function replyMessage(
   // stop typing unless another reply for this channel is queued. An
   // ambient turn that failed or came back empty is silent too — the
   // "..." fallback below is for people who actually asked him something.
+  // Addressed, and his reaction was the whole answer: no words, but the
+  // reaction must be there for the person who asked (ReactionOnlyReply).
+  if (reactionOnly) {
+    let delivered = false;
+    try {
+      const outcome = await confirmReactionOnly(message as Message);
+      if (outcome !== "reacted") {
+        console.warn(
+          `🫡 [DiscordService] Reaction-only answer to ${(message as Message).id} had no reaction on it: ${outcome}.`,
+        );
+      }
+      // Delivered only when the member can see it: his reaction is
+      // there, or the fallback went out. A deleted message or a check
+      // that could not be made answers no one, so folded follow-ups are
+      // handed back to be answered on their own.
+      delivered = outcome === "reacted" || outcome.startsWith("fallback");
+    } catch (error: unknown) {
+      console.warn(
+        `❌ [DiscordService] Reaction-only answer to ${(message as Message).id} could not be shown: ${String(error)}`,
+      );
+      statusTracker.finishError();
+    }
+    if (delivered) {
+      if (steering) steering.delivered = true;
+      statusTracker.finishSuccess();
+      // No words were posted: the answered message's text is not stored.
+      await recordReplyMetrics(localMongo, message as Message, {
+        withContent: false,
+      }).catch((error: unknown) =>
+        console.warn(
+          `📉 [DiscordService] Reply metrics for ${(message as Message).id} not recorded: ${String(error)}`,
+        ),
+      );
+    } else {
+      statusTracker.finishCancelled();
+    }
+    CurrentService.clearModels();
+    CurrentService.clearModelTypes();
+    stopTypingIfChannelIdle(sessionChannelId);
+    CurrentService.clearTraceId();
+    return;
+  }
+
   if (passed || (replyMode === "ambient" && nothingToPost)) {
     if (!passed) ChannelSessionCache.invalidate(sessionChannelId);
     statusTracker.finishCancelled();
@@ -474,7 +524,7 @@ async function replyMessage(
     // channel — without one, the frozen history would drift from Discord.
     ChannelSessionCache.invalidate(sessionChannelId);
     statusTracker.finishError();
-    await message.reply("...");
+    await message.reply({ content: "...", ...NO_PING });
     DiscordState.lastMessageSentTime = TemporalHelpers.nowISO();
 
     console.error(`❌ [DiscordService:replyMessage] NO RESPONSE GENERATED
@@ -500,6 +550,7 @@ ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.get
       generatedAudioRef,
       generatedVideoUrl,
       generatedImageUrl,
+      { ambient: replyMode === "ambient" },
     );
     recordSessionReplyPosts(sessionChannelId, sentMessages);
     if (steering) steering.delivered = true;
@@ -584,25 +635,7 @@ ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.get
     );
   }
 
-  const models = CurrentService.getModels();
-  const modelTypes = CurrentService.getModelTypes();
-
-  const db = localMongo.db(MONGO_DB_NAME);
-  const collection2 = db.collection("MetricsMessageGeneration");
-  await collection2.insertOne({
-    models: models.join(", "),
-    modelTypes: modelTypes.join(", "),
-    guildId: (message as Message).guild?.id || "DM",
-    guildName: (message as Message).guild?.name || "DM",
-    channel: ((message as Message).channel as TextChannel)?.name || "DM",
-    channelId: (message as Message).channel?.id || "DM",
-    messageId: (message as Message).id,
-    userId: message.author?.id,
-    userName: message.author?.username,
-    content: message.cleanContent,
-  });
-  CurrentService.clearModels();
-  CurrentService.clearModelTypes();
+  await recordReplyMetrics(localMongo, message as Message);
   CurrentService.clearTraceId();
 
   return;
@@ -1028,7 +1061,7 @@ async function rejectIfFlaggedContent(message: Message) {
       `⛔ [DiscordService] Message contains flagged words, ignoring.`,
     );
     try {
-      await message.reply(FLAGGED_REPLY);
+      await message.reply({ content: FLAGGED_REPLY, ...NO_PING });
     } catch (error: unknown) {
       console.log("Error sending flagged words response:", error);
     }
@@ -1051,7 +1084,7 @@ async function rejectIfFlaggedContent(message: Message) {
           `⛔ [DiscordService] Replied message contains flagged words, ignoring.`,
         );
         try {
-          await message.reply(FLAGGED_REPLY);
+          await message.reply({ content: FLAGGED_REPLY, ...NO_PING });
         } catch (error: unknown) {
           console.log("Error sending flagged words response:", error);
         }
@@ -1076,9 +1109,10 @@ async function sendMaintenanceCountdown(message: Message) {
     EXPLOSION_GIFS[Math.floor(Math.random() * EXPLOSION_GIFS.length)];
 
   try {
-    const sentMessage = await message.reply(
-      `I AM CURRENTLY UNDER MAINTENANCE, TRY AGAIN LATER.\nMESSAGE SELF DESTRUCTING IN ${secondsRemaining} SECONDS`,
-    );
+    const sentMessage = await message.reply({
+      content: `I AM CURRENTLY UNDER MAINTENANCE, TRY AGAIN LATER.\nMESSAGE SELF DESTRUCTING IN ${secondsRemaining} SECONDS`,
+      ...NO_PING,
+    });
 
     const interval = setInterval(async () => {
       secondsRemaining--;
@@ -1226,10 +1260,23 @@ async function processMessage(
   // Without the MessageContent intent a reply with its ping off arrives
   // with its content withheld (an @-mention still carries it) — Lupos
   // can't read it, so it doesn't count as talking to him.
+  // A reply its author makes, under a picture, while their own turn is
+  // running ("no, this one") points that turn at it: it counts as a
+  // reply to him, so it folds into the turn (or queues) like one.
+  const pointing =
+    !resolvedAddressing &&
+    actionType === "CREATE" &&
+    !isSelfMessage &&
+    !isMessageFromBot &&
+    !isIgnoredAuthor(message) &&
+    pointsIntoRunningTurn(message as Message);
   const addressing: AddressingMode | null =
-    resolvedAddressing === "reply" && isMessageContentWithheld(message)
+    (resolvedAddressing === "reply" || pointing) &&
+    isMessageContentWithheld(message)
       ? null
-      : resolvedAddressing;
+      : pointing
+        ? "reply"
+        : resolvedAddressing;
 
   // Check for flagged words in message content or replied-to content —
   // on every path that can lead to a reply.
@@ -1380,6 +1427,36 @@ async function considerAmbientInterjection(
     `🌙 [processMessage] Chiming in unaddressed on ${(message as Message).id} in #${((message as Message).channel as TextChannel)?.name} (score ${verdict.score}).`,
   );
   await acceptAndQueueReply(client, localMongo, message, actionType, "ambient");
+}
+
+/**
+ * One answered message in MetricsMessageGeneration, the activity endpoint's
+ * count of Discord replies: a posted reply and a reaction-only answer alike.
+ */
+async function recordReplyMetrics(
+  localMongo: import("mongodb").MongoClient,
+  message: Message,
+  { withContent = true }: { withContent?: boolean } = {},
+): Promise<void> {
+  const models = CurrentService.getModels();
+  const modelTypes = CurrentService.getModelTypes();
+
+  const db = localMongo.db(MONGO_DB_NAME);
+  const collection2 = db.collection("MetricsMessageGeneration");
+  await collection2.insertOne({
+    models: models.join(", "),
+    modelTypes: modelTypes.join(", "),
+    guildId: message.guild?.id || "DM",
+    guildName: message.guild?.name || "DM",
+    channel: (message.channel as TextChannel)?.name || "DM",
+    channelId: message.channel?.id || "DM",
+    messageId: message.id,
+    userId: message.author?.id,
+    userName: message.author?.username,
+    ...(withContent && { content: message.cleanContent }),
+  });
+  CurrentService.clearModels();
+  CurrentService.clearModelTypes();
 }
 
 /**
@@ -1650,6 +1727,8 @@ async function luposOnMessageUpdate(
     newMessage.channel.id,
     newMessage.id,
   );
+  // …and a running turn that quotes it must not freeze its old words.
+  noteMessageChanged(newMessage.channel.id, newMessage.id);
   // An edit makes the copy someone showed him ("Show Lupos") stale.
   forgetLendIfEdited(newMessage.id, newMessage.editedTimestamp ?? null);
 
@@ -1715,10 +1794,8 @@ async function luposOnMessageDelete(
   mongo: import("mongodb").MongoClient,
   message: Message,
 ) {
-  // A deletion inside a frozen piggyback session makes its bytes stale —
-  // drop the session so the next trigger rebuilds from live history.
-  ChannelSessionCache.invalidateIfContains(message.channel.id, message.id);
-  forgetLend(message.id);
+  // handleMessageDelete forgets it in this process first (sessions, turns,
+  // queued replies, right-click asks, lent copies), then archives it.
   return DeletedMessageLogger.handleMessageDelete(client, mongo, message);
 }
 
@@ -2121,6 +2198,10 @@ const DiscordService = {
       ["onEventVoiceStateUpdate", mongo, luposOnVoiceStateUpdate],
     ];
 
+    // The message process holds the reply queue, the running turns and the
+    // channel sessions: it must hear every delete (one message or a purge)
+    // to forget what it holds, while the archive stays the other's.
+    messageEvents.push(["onEventMessageDeleteForget"]);
     const EVENT_REGISTRATIONS: Record<string, [string, ...unknown[]][]> = {
       services: [...cloneEvents, ...guildEvents, ...interactionEvents],
       messages: [...messageEvents],

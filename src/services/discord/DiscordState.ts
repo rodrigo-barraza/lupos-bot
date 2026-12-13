@@ -78,11 +78,14 @@ const DiscordState = {
   },
 
   /**
-   * Mark a message as cancelled with auto-cleanup after 5 minutes.
+   * Mark a message as cancelled with auto-cleanup after an hour.
    */
   markCancelled(messageId: string) {
     this.cancelledMessageIds.add(messageId);
-    setTimeout(() => this.cancelledMessageIds.delete(messageId), 5 * 60 * 1000);
+    setTimeout(
+      () => this.cancelledMessageIds.delete(messageId),
+      60 * 60 * 1000,
+    );
   },
 
   /**

@@ -55,9 +55,12 @@ import {
   buildRespondToDirective,
   conversationHasWithheldContent,
   isPassReply,
+  isReactionOnlyReply,
+  withoutPassToken,
   stripScaffoldingTags,
 } from "#root/services/discord/MessageEnvelope.ts";
 import ChannelSessionCache from "#root/services/discord/ChannelSessionCache.ts";
+import { withoutEmDashes } from "#root/services/discord/ChatVoice.ts";
 import type { ReplyMode } from "#root/services/discord/Addressee.ts";
 import type { SteerableTurn } from "#root/services/discord/TurnSteering.ts";
 import PrepTimings from "#root/services/discord/PrepTimings.ts";
@@ -679,6 +682,43 @@ export interface GeneratedReply {
    * session was not committed.
    */
   passed?: boolean;
+  /**
+   * An addressed turn whose whole answer is the reaction it sent: post no
+   * words, but make sure the reaction is there (ReactionOnlyReply).
+   */
+  reactionOnly?: boolean;
+}
+
+/**
+ * Whether an agent response brought back something to post besides its
+ * words: a drawing, audio, a clip, a display image or a code result. A reaction-only
+ * answer never throws one away (a turn can finish a drawing and answer a
+ * folded "thanks" with a reaction); the media goes out on its own.
+ */
+function carriesMedia(agentResponse: {
+  images?: unknown[];
+  audioRef?: unknown;
+  toolResults?: { result?: unknown }[];
+}): boolean {
+  if ((agentResponse.images?.length ?? 0) > 0) return true;
+  if (agentResponse.audioRef) return true;
+  const results = (agentResponse.toolResults ?? []) as Parameters<
+    typeof extractDisplayMediaUrl
+  >[0];
+  if (
+    (agentResponse.toolResults ?? []).some(
+      (toolResult) =>
+        (toolResult.result as Record<string, unknown> | null)?.audioRef,
+    )
+  ) {
+    return true;
+  }
+  return (
+    !!extractDisplayMediaUrl(results, "video") ||
+    !!extractDisplayMediaUrl(results, "image") ||
+    // A finished code result (a diff, an ASCII banner) is posted verbatim.
+    appendVerbatimCodeResults("", results) !== ""
+  );
 }
 
 export async function buildAndGenerateReply({
@@ -1920,10 +1960,40 @@ export async function buildAndGenerateReply({
     // teaches future turns that it's a valid reply shape. Scrubbed-empty
     // text with media still posts as a media-only reply downstream.
     generatedText = stripScaffoldingTags(generatedText);
+    // …and reads like a regular's: no em-dash tells (ChatVoice).
+    generatedText = withoutEmDashes(generatedText);
 
     // An unaddressed (ambient) turn that chose silence: nothing is posted
     // and nothing is committed to the channel session — the next trigger
     // slices from the old watermark as if this turn never ran.
+    // An addressed turn answered with a reaction and nothing else ("GJ
+    // lupos" gets a look, not a sentence): same as a pass, nothing is
+    // committed, and replyMessage confirms the reaction landed.
+    if (
+      !isAmbientTurn &&
+      isReactionOnlyReply(generatedText) &&
+      !carriesMedia(agentResponse)
+    ) {
+      console.log(
+        `🫡 [DiscordService] Answered ${(message as Message).id} with a reaction alone.`,
+      );
+      return {
+        generatedText: null,
+        image: null,
+        audioRef: null,
+        videoUrl: null,
+        imageUrl: null,
+        imagePrompt: null,
+        passed: true,
+        reactionOnly: true,
+      };
+    }
+    // A pass token beside media or code is stripped from what is posted,
+    // so the frozen session would not match the channel: rebaseline.
+    const strippedPass =
+      !isAmbientTurn && /\[\[pass\]\]/i.test(generatedText ?? "");
+    if (!isAmbientTurn) generatedText = withoutPassToken(generatedText);
+
     if (isAmbientTurn && isPassReply(generatedText)) {
       console.log(
         `🤐 [DiscordService] Stayed silent on unaddressed message ${(message as Message).id} (${generatedText.trim().slice(0, 40)}).`,
@@ -1946,7 +2016,21 @@ export async function buildAndGenerateReply({
     // Follow-ups folded into this turn and answered by it are frozen
     // after the conversation and before the reply, as Discord shows them,
     // so the next trigger doesn't re-read them as unanswered news.
-    if (session) {
+    // A message a fold quoted changed while the turn ran: the frozen
+    // copy would be stale, so the next request rebaselines instead.
+    // Verbatim code appended to the post after this point (a banner, a
+    // diff) would be missing from the frozen copy: rebaseline instead.
+    const appendsVerbatim =
+      appendVerbatimCodeResults(
+        generatedText ?? "",
+        agentResponse.toolResults,
+      ) !== (generatedText ?? "");
+    if (
+      session &&
+      (steering?.quoteChanged || strippedPass || appendsVerbatim)
+    ) {
+      ChannelSessionCache.invalidate(session.channelId);
+    } else if (session) {
       const answeredFolds = steering?.answeredFoldTurns() ?? [];
       ChannelSessionCache.commit({
         channelId: session.channelId,
@@ -1959,6 +2043,11 @@ export async function buildAndGenerateReply({
           ...session.representedMessageIds,
           ...answeredFolds.map((fold) => fold.id),
         ],
+        // A fold quotes what it points at in full: an edit or delete of
+        // that message must retire the frozen copy too.
+        quotedMessageIds: answeredFolds.flatMap((fold) =>
+          fold.quotedId ? [fold.quotedId] : [],
+        ),
         triggerMessageId: (message as Message).id,
         assistantText: generatedText || null,
         assistantName: (bot?.username || "Lupos").replace(/\s+/g, ""),

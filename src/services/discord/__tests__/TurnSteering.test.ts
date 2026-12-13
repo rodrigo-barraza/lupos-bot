@@ -10,20 +10,27 @@ vi.mock("#root/services/PrismService.ts", () => ({
 vi.mock("#root/services/DiscordUtilityService.ts", () => ({
   default: { getUsernameNoSpaces: () => "alice" },
 }));
+vi.mock("#root/services/discord/ContextAsk.ts", () => ({
+  isContextAsk: vi.fn(() => false),
+}));
 
-const { Collection } = await import("discord.js");
+const { Collection, MessageType } = await import("discord.js");
 const PrismService = (await import("#root/services/PrismService.ts")).default;
 const DiscordState = (await import("../DiscordState.ts")).default;
 const {
   FOLDED_REACTION,
   buildFoldInput,
   openSteerableTurn,
+  quotedMessageOf,
+  pointsIntoRunningTurn,
+  noteMessageChanged,
   resetTurnSteering,
   tryFoldIntoRunningTurn,
 } = await import("../TurnSteering.ts");
 
 const ALICE = "800000000000000001";
 const BOB = "800000000000000002";
+const LUPOS = "1198099566088699904";
 const CHANNEL = "600000000000000001";
 const OTHER_CHANNEL = "600000000000000002";
 
@@ -187,9 +194,9 @@ describe("tryFoldIntoRunningTurn — who may fold", () => {
     streamingTurn();
     const followUp = fakeMessage();
     await tryFoldIntoRunningTurn(followUp, "mention");
-    expect(DiscordState.isEditANewMention(followUp.id, true, false, Date.now())).toBe(
-      false,
-    );
+    expect(
+      DiscordState.isEditANewMention(followUp.id, true, false, Date.now()),
+    ).toBe(false);
   });
 
   it("a newer turn by the same author replaces (and closes) the older one", () => {
@@ -274,7 +281,7 @@ describe("SteerableTurn.settle — folds the turn did not answer are handed back
 });
 
 describe("buildFoldInput", () => {
-  it("renders the follow-up as a <discord-message> envelope with its images", () => {
+  it("renders the follow-up as a <discord-message> envelope with its images", async () => {
     const message = fakeMessage({
       content: "and this one?",
       referenceId: "700000000000000001",
@@ -307,5 +314,257 @@ describe("buildFoldInput", () => {
     expect(text).toContain(
       'url="https://media.discordapp.net/attachments/1/3/clip.mp4"',
     );
+  });
+
+  it("carries what the follow-up points at when the channel cache holds it", async () => {
+    const pointedAt = fakeMessage({
+      authorId: BOB,
+      content: "the blue one",
+      attachments: [
+        {
+          url: "https://cdn.discordapp.com/attachments/1/9/blue.png",
+          contentType: "image/png",
+        },
+      ],
+    });
+    const message = Object.assign(
+      fakeMessage({
+        content: `<@${LUPOS}> no, this one`,
+        referenceId: pointedAt.id,
+      }),
+      {
+        channel: {
+          messages: { cache: new Collection([[pointedAt.id, pointedAt]]) },
+        },
+      },
+    );
+    const { text, images } = buildFoldInput(message);
+    expect(text).toContain(`<replying-to id="${pointedAt.id}"`);
+    expect(text).toContain('author="Bob"');
+    expect(text).toContain("the blue one");
+    expect(images).toContain(
+      "https://cdn.discordapp.com/attachments/1/9/blue.png",
+    );
+  });
+
+  it("sends an embedded picture or a sticker it points at to vision", async () => {
+    const embedded = Object.assign(
+      fakeMessage({ authorId: BOB, content: "" }),
+      {
+        embeds: [{ image: { url: "https://cdn.discordapp.com/e/pic.png" } }],
+      },
+    );
+    const stickered = Object.assign(
+      fakeMessage({ authorId: BOB, content: "" }),
+      {
+        stickers: new Collection([
+          [
+            "s",
+            {
+              name: "wolfwave",
+              url: "https://media.discordapp.net/stickers/s.png",
+            },
+          ],
+        ]),
+      },
+    );
+    const cache = new Collection([
+      [embedded.id, embedded],
+      [stickered.id, stickered],
+    ]);
+    for (const [target, url] of [
+      [embedded, "https://cdn.discordapp.com/e/pic.png"],
+      [stickered, "https://media.discordapp.net/stickers/s.png"],
+    ] as const) {
+      const message = Object.assign(
+        fakeMessage({
+          content: `<@${LUPOS}> this one`,
+          referenceId: target.id,
+        }),
+        { channel: { messages: { cache } } },
+      );
+      expect(buildFoldInput(message).images).toEqual([url]);
+    }
+  });
+
+  it("fetches what it points at when the cache does not hold it", async () => {
+    const pointedAt = fakeMessage({ authorId: BOB, content: "the red one" });
+    const message = Object.assign(
+      fakeMessage({ content: `<@${LUPOS}> that`, referenceId: pointedAt.id }),
+      {
+        channel: { messages: { cache: new Collection() } },
+        fetchReference: vi.fn().mockResolvedValue(pointedAt),
+      },
+    );
+    const { text, quotedId } = buildFoldInput(
+      message,
+      await quotedMessageOf(message),
+    );
+    expect(text).toContain("the red one");
+    expect(quotedId).toBe(pointedAt.id);
+  });
+
+  it("reads a message someone showed him when Discord withheld its content", async () => {
+    const { IntentsBitField } = await import("discord.js");
+    const { lendMessage, clearLends } = await import("../LentMessages.ts");
+    const blank = Object.assign(fakeMessage({ authorId: BOB, content: "" }), {
+      embeds: [],
+      client: { options: { intents: new IntentsBitField([]) } },
+    });
+    lendMessage(
+      Object.assign(fakeMessage({ authorId: BOB, content: "shown words" }), {
+        id: blank.id,
+        embeds: [],
+      }),
+    );
+    const message = Object.assign(
+      fakeMessage({ content: `<@${LUPOS}> no, this`, referenceId: blank.id }),
+      { channel: { messages: { cache: new Collection([[blank.id, blank]]) } } },
+    );
+    expect(buildFoldInput(message).text).toContain("shown words");
+    clearLends();
+  });
+
+  it("reads an embed's words when it points at one", () => {
+    const board = Object.assign(fakeMessage({ authorId: BOB, content: "" }), {
+      embeds: [
+        {
+          title: "Leaderboard",
+          fields: [{ name: "#1", value: "kvz" }],
+        },
+      ],
+    });
+    const message = Object.assign(
+      fakeMessage({
+        content: `<@${LUPOS}> who is first`,
+        referenceId: board.id,
+      }),
+      { channel: { messages: { cache: new Collection([[board.id, board]]) } } },
+    );
+    const { text } = buildFoldInput(message);
+    expect(text).toContain('title="Leaderboard"');
+    expect(text).toContain("#1: kvz");
+  });
+
+  it("never quotes words the content gate refuses", async () => {
+    const CensorService = (await import("#root/services/CensorService.ts"))
+      .default;
+    vi.spyOn(CensorService, "containsFlaggedWords").mockImplementation(
+      (text: string) => text.includes("forbidden"),
+    );
+    const flagged = fakeMessage({ authorId: BOB, content: "forbidden words" });
+    const message = Object.assign(
+      fakeMessage({ content: `<@${LUPOS}> this`, referenceId: flagged.id }),
+      {
+        channel: {
+          messages: { cache: new Collection([[flagged.id, flagged]]) },
+        },
+      },
+    );
+    const { text } = buildFoldInput(message);
+    expect(text).toContain(`<replying-to id="${flagged.id}"`);
+    expect(text).not.toContain("forbidden");
+  });
+
+  it("sends one uploaded picture to vision once", () => {
+    const upload = fakeMessage({
+      authorId: BOB,
+      attachments: [
+        {
+          url: "https://cdn.discordapp.com/attachments/1/9/a.png",
+          proxyURL: "https://media.discordapp.net/attachments/1/9/a.png",
+          contentType: "image/png",
+        },
+      ],
+    });
+    const message = Object.assign(
+      fakeMessage({ content: `<@${LUPOS}> this`, referenceId: upload.id }),
+      {
+        channel: { messages: { cache: new Collection([[upload.id, upload]]) } },
+      },
+    );
+    expect(buildFoldInput(message).images).toEqual([
+      "https://cdn.discordapp.com/attachments/1/9/a.png",
+    ]);
+  });
+});
+
+describe("a right-click ask", () => {
+  it("never folds into its author's running turn", async () => {
+    const { isContextAsk } =
+      await import("#root/services/discord/ContextAsk.ts");
+    streamingTurn();
+    vi.mocked(isContextAsk).mockReturnValueOnce(true);
+    expect(await tryFoldIntoRunningTurn(fakeMessage(), "mention")).toBe(false);
+    expect(PrismService.postAgentInput).not.toHaveBeenCalled();
+  });
+});
+
+describe("a reply during its author's running turn", () => {
+  function replyUnder(
+    quoted: ReturnType<typeof fakeMessage>,
+    authorId = ALICE,
+  ) {
+    return Object.assign(
+      fakeMessage({
+        authorId,
+        content: "no, this one",
+        referenceId: quoted.id,
+      }),
+      {
+        type: MessageType.Reply,
+        channel: { messages: { cache: new Collection([[quoted.id, quoted]]) } },
+      },
+    );
+  }
+
+  it("points that turn at a picture it replies to, and only while it runs", () => {
+    const { turn } = streamingTurn();
+    const picture = fakeMessage({
+      authorId: BOB,
+      content: "",
+      attachments: [{ url: "https://cdn/x.png", contentType: "image/png" }],
+    });
+    const reply = replyUnder(picture);
+    expect(pointsIntoRunningTurn(reply)).toBe(true);
+    expect(pointsIntoRunningTurn(fakeMessage({ content: "lol" }))).toBe(false);
+    expect(pointsIntoRunningTurn(replyUnder(picture, BOB))).toBe(false);
+    turn.close();
+    expect(pointsIntoRunningTurn(reply)).toBe(false);
+  });
+
+  it("leaves a reply under plain chat, or not yet seen, as ordinary chat", () => {
+    streamingTurn();
+    const chat = fakeMessage({ authorId: BOB, content: "brb" });
+    expect(pointsIntoRunningTurn(replyUnder(chat))).toBe(false);
+    const unseen = Object.assign(
+      fakeMessage({ content: "no, this one", referenceId: "7" }),
+      { type: MessageType.Reply },
+    );
+    expect(pointsIntoRunningTurn(unseen)).toBe(false);
+  });
+
+  it("marks the turn stale when a folded message itself is edited", async () => {
+    const { turn } = streamingTurn();
+    const folded = fakeMessage({ content: "lupos, make it blue" });
+    expect(await tryFoldIntoRunningTurn(folded, "mention")).toBe(true);
+    noteMessageChanged(CHANNEL, folded.id);
+    expect(turn.quoteChanged).toBe(true);
+  });
+
+  it("marks the turn stale when a message it quotes is edited or deleted", async () => {
+    const { turn } = streamingTurn();
+    const quoted = fakeMessage({ authorId: BOB, content: "the red one" });
+    const message = Object.assign(
+      fakeMessage({ content: "no, this one", referenceId: quoted.id }),
+      {
+        channel: { messages: { cache: new Collection([[quoted.id, quoted]]) } },
+      },
+    );
+    expect(await tryFoldIntoRunningTurn(message, "reply")).toBe(true);
+    noteMessageChanged(CHANNEL, "some-other-message");
+    expect(turn.quoteChanged).toBe(false);
+    noteMessageChanged(CHANNEL, quoted.id);
+    expect(turn.quoteChanged).toBe(true);
   });
 });

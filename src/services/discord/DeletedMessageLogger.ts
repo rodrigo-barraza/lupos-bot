@@ -9,6 +9,16 @@
 // 4. Posting a rich embed in the #deleted-messages audit channel
 // ============================================================
 
+import ChannelSessionCache from "#root/services/discord/ChannelSessionCache.ts";
+import {
+  hasRunningTurnIn,
+  noteMessageChanged,
+} from "#root/services/discord/TurnSteering.ts";
+import { forgetLend } from "#root/services/discord/LentMessages.ts";
+import {
+  askIdsOnTarget,
+  deliveryTargetOf,
+} from "#root/services/discord/ContextAsk.ts";
 import type {
   Client,
   Message,
@@ -26,6 +36,51 @@ import DiscordState from "#root/services/discord/DiscordState.ts";
 import { MONGO_DB_NAME } from "#root/constants.ts";
 
 /**
+ * Forget a deleted message in this process, by its id alone: its queued
+ * and running replies and every right-click ask on it are cancelled (and
+ * taken out of the queue), and any channel session, running turn or lent
+ * copy that holds its words lets them go. Every delete road calls it (one
+ * message, a bulk purge, and the message process, which hears deletes
+ * only for this).
+ */
+export function forgetDeletedMessage(
+  channelId: string,
+  messageId: string,
+): void {
+  const cancelled = new Set([messageId, ...askIdsOnTarget(messageId)]);
+  const before = DiscordState.queuedData.length;
+  for (let i = DiscordState.queuedData.length - 1; i >= 0; i--) {
+    const queued = DiscordState.queuedData[i].message as Message | undefined;
+    // An ask is matched by its target too, however long it has waited.
+    if (
+      queued?.id &&
+      (cancelled.has(queued.id) || deliveryTargetOf(queued).id === messageId)
+    ) {
+      cancelled.add(queued.id);
+      DiscordState.queuedData.splice(i, 1);
+    }
+  }
+  if (DiscordState.queuedData.length < before) {
+    console.log(
+      `🗑️ [DeletedMessageLogger] Removed deleted message ${messageId} (and its asks) from the pending queue.`,
+    );
+    // Nothing left to answer here: the typing indicator goes too.
+    const pending = DiscordState.queuedData.some(
+      (q) => (q.message as Message | undefined)?.channel?.id === channelId,
+    );
+    const interval = DiscordState.typingIntervals[channelId];
+    if (!pending && !hasRunningTurnIn(channelId) && interval) {
+      clearInterval(interval);
+      delete DiscordState.typingIntervals[channelId];
+    }
+  }
+  for (const id of cancelled) DiscordState.markCancelled(id);
+  ChannelSessionCache.invalidateIfContains(channelId, messageId);
+  noteMessageChanged(channelId, messageId);
+  forgetLend(messageId);
+}
+
+/**
  * Handle a message deletion event.
  * - Removes from pending queue
  * - Marks as cancelled for in-flight processing
@@ -37,6 +92,10 @@ async function handleMessageDelete(
   mongo: MongoClient,
   message: Message | PartialMessage,
 ) {
+  // What this process holds of it goes first: the id is all that takes,
+  // and an uncached message arrives partial and may not be fetchable.
+  forgetDeletedMessage(message.channelId, message.id);
+
   // Fetch partial messages
   if (message.partial) {
     try {
@@ -46,23 +105,7 @@ async function handleMessageDelete(
       return;
     }
   }
-
-  // Cancel any pending or in-flight processing for this message
   const deletedMessageId = message.id;
-  // Remove from pending queue
-  const removedCount = DiscordState.queuedData.length;
-  for (let i = DiscordState.queuedData.length - 1; i >= 0; i--) {
-    if (DiscordState.queuedData[i].message?.id === deletedMessageId) {
-      DiscordState.queuedData.splice(i, 1);
-    }
-  }
-  if (DiscordState.queuedData.length < removedCount) {
-    console.log(
-      `🗑️ [DeletedMessageLogger] Removed deleted message ${deletedMessageId} from pending queue.`,
-    );
-  }
-  // Mark as cancelled for in-flight processing
-  DiscordState.markCancelled(deletedMessageId);
 
   // ── Soft-delete in MongoDB ──────────────────────────────────────
   // Tag the message as deleted rather than removing it, so the full
@@ -250,4 +293,4 @@ async function handleMessageDelete(
   }
 }
 
-export default { handleMessageDelete };
+export default { handleMessageDelete, forgetDeletedMessage };

@@ -16,7 +16,13 @@ vi.mock("#root/services/MongoService.ts", () => ({
 }));
 vi.mock("#root/services/DiscordService.ts", () => ({ processMessage }));
 
-const { askFromInteraction, sendAsk } = await import("../ContextAsk.ts");
+const {
+  askFromInteraction,
+  askIdsOnTarget,
+  deliveryTargetOf,
+  isContextAsk,
+  sendAsk,
+} = await import("../ContextAsk.ts");
 const { WOLF_VERDICT_WORDS } =
   await import("#root/commands/context/wolfVerdict.ts");
 
@@ -48,6 +54,7 @@ function interactionOn(guildId = GUILD_ID) {
     channelId: CHANNEL_ID,
     reply: vi.fn(async () => ({ id: "answer" })),
     react: vi.fn(async () => {}),
+    fetch: vi.fn(async () => target),
   };
   return {
     interaction: {
@@ -85,8 +92,46 @@ describe("a right-click ask", () => {
     const ask = askFromInteraction(interaction, "draw this");
     await ask.reply("here");
     await ask.react("⏳");
-    expect(target.reply).toHaveBeenCalledWith("here");
+    expect(target.reply).toHaveBeenCalledWith({
+      content: "here",
+      failIfNotExists: true,
+    });
     expect(target.react).toHaveBeenCalledWith("⏳");
+  });
+
+  it("refreshes as the right-clicked message, never by an id Discord doesn't have", async () => {
+    const { interaction, client, target } = interactionOn();
+    const rest = vi.spyOn(client.rest, "get");
+    const ask = askFromInteraction(interaction, "draw this");
+    expect(await ask.fetch()).toBe(ask);
+    expect(target.fetch).toHaveBeenCalledWith(true);
+    expect(rest).not.toHaveBeenCalled();
+  });
+
+  it("is not answered once the right-clicked message is gone", async () => {
+    const { interaction, target } = interactionOn();
+    target.fetch.mockRejectedValueOnce(new Error("Unknown Message"));
+    const ask = askFromInteraction(interaction, "draw this");
+    await expect(ask.fetch()).rejects.toThrow("Unknown Message");
+    await ask.reply("here");
+    expect(target.reply).toHaveBeenCalledWith({
+      content: "here",
+      failIfNotExists: true,
+    });
+  });
+
+  it("is known as an ask, answered under the right-clicked message", () => {
+    const { interaction, target } = interactionOn();
+    const ask = askFromInteraction(interaction, "draw this");
+    expect(isContextAsk(ask)).toBe(true);
+    expect(deliveryTargetOf(ask)).toBe(target);
+  });
+
+  it("is cancelled with the message it was right-clicked on", async () => {
+    const { interaction } = interactionOn();
+    await sendAsk(interaction, "draw this", "on it");
+    expect(askIdsOnTarget(TARGET_ID)).toEqual([INTERACTION_ID]);
+    expect(askIdsOnTarget(TARGET_ID, Date.now() + 16 * 60_000)).toEqual([]);
   });
 
   it("goes through processMessage as a new message", async () => {

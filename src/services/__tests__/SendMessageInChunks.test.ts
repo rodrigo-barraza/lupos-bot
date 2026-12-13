@@ -222,3 +222,54 @@ describe("sendMessageInChunks", () => {
     expect(file.description).toBe("p".repeat(1000));
   });
 });
+
+describe("replyChunks", () => {
+  it("never cuts a reply inside a spoiler", async () => {
+    const { replyChunks } = await import("../DiscordUtilityService.ts");
+    const chunks = replyChunks(`${"x".repeat(1995)}||Bruce Wayne||`, 2000);
+    expect(chunks).toEqual(["x".repeat(1995), "||Bruce Wayne||"]);
+  });
+
+  it("never splits a delimiter's two bars across the cut", async () => {
+    const { replyChunks } = await import("../DiscordUtilityService.ts");
+    const chunks = replyChunks(`${"x".repeat(1999)}||secret||`, 2000);
+    expect(chunks).toEqual(["x".repeat(1999), "||secret||"]);
+  });
+
+  it("closes and reopens a spoiler longer than a message", async () => {
+    const { replyChunks } = await import("../DiscordUtilityService.ts");
+    const chunks = replyChunks(`||${"s".repeat(2500)}||`, 2000);
+    expect(chunks).toHaveLength(2);
+    for (const chunk of chunks) {
+      expect(chunk.length).toBeLessThanOrEqual(2000);
+      expect(chunk.startsWith("||") && chunk.endsWith("||")).toBe(true);
+    }
+  });
+
+  it("reads bars inside code as code, not a spoiler", async () => {
+    const { replyChunks } = await import("../DiscordUtilityService.ts");
+    const chunks = replyChunks(`\`a || b\` ${"y".repeat(2100)}`, 2000);
+    expect(chunks.map((chunk) => chunk.length)).toEqual([2000, 109]);
+  });
+
+  it("keeps a code fence that spans a cut as code on both sides", async () => {
+    const { replyChunks } = await import("../DiscordUtilityService.ts");
+    const code = "```js\na || b\n" + "x".repeat(2010) + "\n```\n";
+    const chunks = replyChunks(code.padEnd(3995, "y") + "||secret||", 2000);
+    expect(chunks.some((c) => c.includes("||secret||"))).toBe(true);
+    expect(chunks.join("")).toBe(code.padEnd(3995, "y") + "||secret||");
+  });
+
+  it("never splits an emoji's surrogate pair", async () => {
+    const { replyChunks } = await import("../DiscordUtilityService.ts");
+    const chunks = replyChunks(`${"x".repeat(1999)}🐺 tail`, 2000);
+    expect(chunks[0]).toBe("x".repeat(1999));
+    expect(chunks[1].startsWith("🐺")).toBe(true);
+  });
+
+  it("cuts at the limit when no spoiler is open there", async () => {
+    const { replyChunks } = await import("../DiscordUtilityService.ts");
+    const chunks = replyChunks(`||a|| ${"y".repeat(2100)}`, 2000);
+    expect(chunks.map((chunk) => chunk.length)).toEqual([2000, 106]);
+  });
+});

@@ -82,10 +82,74 @@ export function askFromInteraction(
   const ask = new MessageClass(interaction.client, rawAsk(interaction, words));
   const target = interaction.targetMessage;
   Object.assign(ask, {
-    reply: (options: Parameters<Message["reply"]>[0]) => target.reply(options),
+    // Never a detached channel post: if the right-clicked message is gone,
+    // the answer has nothing to stand under and is not sent.
+    reply: (options: Parameters<Message["reply"]>[0]) =>
+      target.reply(
+        typeof options === "string"
+          ? { content: options, failIfNotExists: true }
+          : { ...(options as object), failIfNotExists: true },
+      ),
     react: (emoji: Parameters<Message["react"]>[0]) => target.react(emoji),
+    // The ask was never posted, so Discord has no message with its id: a
+    // refresh (the reply path fetches before sending) would 404 and the
+    // answer would never go out. Refreshing the right-clicked message
+    // instead fails only when it was deleted, which is when the answer
+    // should not go out.
+    fetch: async () => {
+      await target.fetch(true);
+      return ask;
+    },
   });
+  contextTargets.set(ask, target);
   return ask;
+}
+
+/** Each right-click ask's right-clicked message. */
+const contextTargets = new WeakMap<Message, Message>();
+
+/**
+ * Ask ids by the id of the message they were right-clicked on, with when
+ * each was asked. processMessage only queues the ask, so an entry lives as
+ * long as an answer can take, not until processMessage returns.
+ */
+const asksByTarget = new Map<string, Map<string, number>>();
+
+/** How long a right-click ask can still be answered (and so cancelled). */
+const ASK_LIFETIME_MS = 15 * 60_000;
+
+/** Whether a message is a right-click ask (never posted, answered elsewhere). */
+export function isContextAsk(message: Message): boolean {
+  return contextTargets.has(message);
+}
+
+/** Where an answer to this message goes: the right-clicked one for an ask. */
+export function deliveryTargetOf(message: Message): Message {
+  return contextTargets.get(message) ?? message;
+}
+
+/** The asks still running on a right-clicked message (to cancel on delete). */
+export function askIdsOnTarget(
+  targetId: string,
+  nowMs: number = Date.now(),
+): string[] {
+  const asks = asksByTarget.get(targetId);
+  if (!asks) return [];
+  return [...asks]
+    .filter(([, askedAt]) => nowMs - askedAt < ASK_LIFETIME_MS)
+    .map(([askId]) => askId);
+}
+
+function trackAsk(targetId: string, askId: string, nowMs = Date.now()): void {
+  for (const [id, asks] of asksByTarget) {
+    for (const [oldAsk, askedAt] of asks) {
+      if (nowMs - askedAt >= ASK_LIFETIME_MS) asks.delete(oldAsk);
+    }
+    if (asks.size === 0) asksByTarget.delete(id);
+  }
+  const asks = asksByTarget.get(targetId) ?? new Map<string, number>();
+  asks.set(askId, nowMs);
+  asksByTarget.set(targetId, asks);
 }
 
 /** Why Lupos won't take this right-click ask, or null to send it on. */
@@ -119,6 +183,8 @@ export async function sendAsk(
   console.log(
     `🖱️ [ContextAsk] ${interaction.user.username} asked Lupos "${words}" about message ${interaction.targetMessage.id}.`,
   );
+  const targetId = interaction.targetMessage.id;
+  trackAsk(targetId, ask.id);
   void processMessage(
     interaction.client,
     { mongo: localMongo, localMongo },

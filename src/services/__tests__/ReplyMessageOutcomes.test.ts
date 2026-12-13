@@ -117,16 +117,13 @@ const DiscordState = (await import("../discord/DiscordState.ts")).default;
 const DiscordUtilityService = (await import("../DiscordUtilityService.ts"))
   .default;
 const PrismService = (await import("../PrismService.ts")).default;
-const { extractContentFromMessages } = await import(
-  "../discord/ConversationExtractor.ts"
-);
+const { extractContentFromMessages } =
+  await import("../discord/ConversationExtractor.ts");
 const { buildAndGenerateReply } = await import("../discord/PromptBuilder.ts");
-const { agentTurnRateLimiter } = await import(
-  "../discord/AgentTurnRateLimiter.ts"
-);
-const { AMBIENT_LIMITS, resetAmbientState } = await import(
-  "../discord/AmbientInterjection.ts"
-);
+const { agentTurnRateLimiter } =
+  await import("../discord/AgentTurnRateLimiter.ts");
+const { AMBIENT_LIMITS, resetAmbientState } =
+  await import("../discord/AmbientInterjection.ts");
 const config = (await import("#root/config.ts")).default;
 const { resetTurnSteering } = await import("../discord/TurnSteering.ts");
 
@@ -276,7 +273,7 @@ describe("replyMessage — ambient outcomes", () => {
     expect(DiscordState.typingIntervals[CHANNEL_ID]).toBeUndefined();
   });
 
-  it("an ambient turn that came back empty posts nothing — no \"...\"", async () => {
+  it('an ambient turn that came back empty posts nothing — no "..."', async () => {
     resetAmbientState();
     botSettings.CHANNEL_IDS_AMBIENT = [CHANNEL_ID];
     config.LANGUAGE_MODEL_OPENAI_LOW = "gpt-4.1-nano";
@@ -296,13 +293,16 @@ describe("replyMessage — ambient outcomes", () => {
     expect(DiscordState.typingIntervals[CHANNEL_ID]).toBeUndefined();
   });
 
-  it("an addressed turn that came back empty still gets the \"...\" fallback", async () => {
+  it('an addressed turn that came back empty still gets the "..." fallback', async () => {
     vi.mocked(buildAndGenerateReply).mockResolvedValue(
       generated({ generatedText: null }) as never,
     );
     const message = fakeMessage();
     await processMessage(client, mongoClients, message as never, "CREATE");
-    expect(message.reply).toHaveBeenCalledWith("...");
+    expect(message.reply).toHaveBeenCalledWith({
+      content: "...",
+      allowedMentions: { parse: [], repliedUser: false },
+    });
   });
 
   it("drops an ambient turn that waited in the queue past its moment", async () => {
@@ -328,11 +328,20 @@ describe("replyMessage — ambient outcomes", () => {
 describe("replyMessage — memory extraction", () => {
   it("sends participant objects from a public channel", async () => {
     vi.mocked(buildAndGenerateReply).mockResolvedValue(generated() as never);
-    await processMessage(client, mongoClients, fakeMessage() as never, "CREATE");
+    await processMessage(
+      client,
+      mongoClients,
+      fakeMessage() as never,
+      "CREATE",
+    );
     expect(PrismService.extractMemories).toHaveBeenCalledOnce();
-    expect(vi.mocked(PrismService.extractMemories).mock.calls[0][0]).toMatchObject({
+    expect(
+      vi.mocked(PrismService.extractMemories).mock.calls[0][0],
+    ).toMatchObject({
       channelId: CHANNEL_ID,
-      participants: [{ id: AUTHOR_ID, username: "alice", displayName: "Queen Alice" }],
+      participants: [
+        { id: AUTHOR_ID, username: "alice", displayName: "Queen Alice" },
+      ],
     });
   });
 
@@ -377,7 +386,9 @@ describe("replyMessage — follow-ups folded into the turn", () => {
       if (outcome === "abandoned") DiscordState.markCancelled(trigger!.id);
       steering.close();
       return generated(
-        outcome === "replied" ? {} : { generatedText: outcome === "failed" ? "..." : null },
+        outcome === "replied"
+          ? {}
+          : { generatedText: outcome === "failed" ? "..." : null },
       ) as never;
     });
     vi.mocked(buildAndGenerateReply).mockResolvedValue(generated() as never);
@@ -406,7 +417,9 @@ describe("replyMessage — follow-ups folded into the turn", () => {
     const followUp = fakeMessage({ content: "lupos, and also this" });
     turnThatFolds(followUp, "turn_end");
     await processMessage(client, mongoClients, trigger as never, "CREATE");
-    await vi.waitFor(() => expect(buildAndGenerateReply).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() =>
+      expect(buildAndGenerateReply).toHaveBeenCalledTimes(2),
+    );
     const second = vi.mocked(buildAndGenerateReply).mock.calls[1][0] as {
       queuedDatum: { message: { id: string } };
       replyMode: string;
@@ -423,11 +436,15 @@ describe("replyMessage — follow-ups folded into the turn", () => {
       const followUp = fakeMessage({ content: "lupos, and also this" });
       turnThatFolds(followUp, "before_end", outcome, trigger);
       await processMessage(client, mongoClients, trigger as never, "CREATE");
-      await vi.waitFor(() => expect(buildAndGenerateReply).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() =>
+        expect(buildAndGenerateReply).toHaveBeenCalledTimes(2),
+      );
       expect(
-        (vi.mocked(buildAndGenerateReply).mock.calls[1][0] as {
-          queuedDatum: { message: { id: string } };
-        }).queuedDatum.message.id,
+        (
+          vi.mocked(buildAndGenerateReply).mock.calls[1][0] as {
+            queuedDatum: { message: { id: string } };
+          }
+        ).queuedDatum.message.id,
       ).toBe(followUp.id);
     }
   });
@@ -446,7 +463,9 @@ describe("replyMessage — follow-ups folded into the turn", () => {
     await processMessage(
       client,
       mongoClients,
-      fakeMessage({ content: "does anyone know when the raid starts tonight" }) as never,
+      fakeMessage({
+        content: "does anyone know when the raid starts tonight",
+      }) as never,
       "CREATE",
     );
     delete botSettings.CHANNEL_IDS_AMBIENT;

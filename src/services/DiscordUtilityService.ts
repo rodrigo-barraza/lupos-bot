@@ -1,3 +1,8 @@
+import {
+  mentionOptions,
+  type ReplyDelivery,
+} from "#root/services/discord/ReplyDelivery.ts";
+import { forgetDeletedMessage } from "#root/services/discord/DeletedMessageLogger.ts";
 import utilities from "#root/utilities.ts";
 const { consoleLog } = utilities;
 import config from "#root/config.ts";
@@ -51,6 +56,66 @@ async function runEventHandler(
       error,
     );
   }
+}
+
+/**
+ * A reply cut into Discord-sized messages, never inside a ||spoiler||: a
+ * cut never splits the two bars of a delimiter, a cut that would leave a
+ * spoiler open moves back to just before it, and a spoiler longer than a
+ * whole message is closed at the cut and reopened in the next, so every
+ * piece of the punchline stays hidden.
+ */
+export function replyChunks(text: string, limit: number): string[] {
+  const chunks: string[] = [];
+  // Code is found once, across the whole reply, so a fence that spans a
+  // cut stays code on both sides.
+  const prose = maskCode(text);
+  let start = 0;
+  let reopened = false;
+  const piece = (from: number, to: number) =>
+    (reopened ? "||" : "") + text.slice(from, to);
+  while (text.length - start + (reopened ? 2 : 0) > limit) {
+    const room = limit - (reopened ? 2 : 0);
+    const cut = start + safeCut(text.slice(start), room);
+    const before = prose.slice(0, cut);
+    const open = (before.split("||").length - 1) % 2 === 1;
+    if (!open) {
+      chunks.push(piece(start, cut));
+      start = cut;
+      reopened = false;
+      continue;
+    }
+    const opening = before.lastIndexOf("||");
+    if (opening > start) {
+      chunks.push(piece(start, opening));
+      start = opening;
+      reopened = false;
+      continue;
+    }
+    // The spoiler outruns a message: close it here and reopen it.
+    const inner = start + safeCut(text.slice(start), room - 2);
+    chunks.push(`${piece(start, inner)}||`);
+    start = inner;
+    reopened = true;
+  }
+  chunks.push(piece(start, text.length));
+  return chunks;
+}
+
+/** A cut at or below `at` that splits neither a "||" nor a surrogate pair. */
+function safeCut(text: string, at: number): number {
+  let cut = at;
+  if (text[cut - 1] === "|" && text[cut] === "|") cut -= 1;
+  const code = text.charCodeAt(cut - 1);
+  if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+  return cut;
+}
+
+/** Code blocks and spans blanked out, same length, so "||" in code is not a spoiler. */
+function maskCode(text: string): string {
+  return text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, (code) =>
+    " ".repeat(code.length),
+  );
 }
 
 const DiscordUtilityService = {
@@ -349,6 +414,20 @@ const DiscordUtilityService = {
         mongo,
         message,
       );
+    });
+  },
+  /**
+   * Forget deleted messages in this process (DeletedMessageLogger's
+   * forgetDeletedMessage): one message, or every message of a purge.
+   */
+  onEventMessageDeleteForget(client: Client) {
+    client.on(Events.MessageDelete, (message) =>
+      forgetDeletedMessage(message.channelId, message.id),
+    );
+    return client.on(Events.MessageBulkDelete, (messages, channel) => {
+      for (const message of messages.values()) {
+        forgetDeletedMessage(channel.id, message.id);
+      }
     });
   },
   onEventMessageReactionAdd(
@@ -844,8 +923,12 @@ const DiscordUtilityService = {
     audioRef?: string | null,
     videoUrl?: string | null,
     imageUrl?: string | null,
+    delivery?: ReplyDelivery,
   ) {
     const messageChunkSizeLimit = 2000;
+    // Who gets pinged (ReplyDelivery); without one, Discord's defaults.
+    const deliveryOptions = (_content?: string | null) =>
+      delivery ? mentionOptions(delivery) : {};
     let fileName = "lupos.png";
     let imageDescription = "";
     let returnedFirstMessage: Message | null = null;
@@ -991,6 +1074,10 @@ const DiscordUtilityService = {
       if (mediaFallbackUrls.length > 0) {
         mediaOnlyOptions.content = mediaFallbackUrls.join("\n");
       }
+      Object.assign(
+        mediaOnlyOptions,
+        deliveryOptions(mediaOnlyOptions.content as string | undefined),
+      );
       const mediaOnlyMessage =
         sendOrReply === "send"
           ? await (message.channel as TextChannel).send(mediaOnlyOptions)
@@ -999,20 +1086,12 @@ const DiscordUtilityService = {
       return { firstMessage: mediaOnlyMessage, sentMessages };
     }
 
-    for (
-      let i = 0;
-      i < generatedTextResponse!.length;
-      i += messageChunkSizeLimit
-    ) {
-      const chunk = generatedTextResponse!.substring(
-        i,
-        i + messageChunkSizeLimit,
-      );
+    const chunks = replyChunks(generatedTextResponse!, messageChunkSizeLimit);
+    for (const [index, chunk] of chunks.entries()) {
       let messageReplyOptions: Record<string, unknown> = { content: chunk };
       const files: import("discord.js").AttachmentPayload[] = [];
 
-      const isLastChunk =
-        i + messageChunkSizeLimit >= generatedTextResponse!.length;
+      const isLastChunk = index === chunks.length - 1;
 
       if (encodedImageDataBase64 && isLastChunk) {
         files.push({
@@ -1048,7 +1127,11 @@ const DiscordUtilityService = {
           description: imagePrompt ? imageDescription : "Generated image",
         });
       }
-      messageReplyOptions = { ...messageReplyOptions, files: files };
+      messageReplyOptions = {
+        ...messageReplyOptions,
+        files: files,
+        ...deliveryOptions(chunk),
+      };
       if (sendOrReply === "send") {
         const sentMessage = await (message.channel as TextChannel).send(
           messageReplyOptions,
@@ -1071,6 +1154,7 @@ const DiscordUtilityService = {
     if (mediaFallbackUrls.length > 0) {
       const fallbackMessage = await (message.channel as TextChannel).send({
         content: mediaFallbackUrls.join("\n"),
+        ...deliveryOptions(null),
       });
       sentMessages.push(fallbackMessage);
     }
