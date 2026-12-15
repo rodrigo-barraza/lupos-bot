@@ -493,10 +493,7 @@ async function replyMessage(
     if (delivered) {
       if (steering) steering.delivered = true;
       statusTracker.finishSuccess();
-      // No words were posted: the answered message's text is not stored.
-      await recordReplyMetrics(localMongo, message as Message, {
-        withContent: false,
-      }).catch((error: unknown) =>
+      await recordReplyMetrics(localMongo, message as Message).catch((error: unknown) =>
         console.warn(
           `📉 [DiscordService] Reply metrics for ${(message as Message).id} not recorded: ${String(error)}`,
         ),
@@ -993,6 +990,12 @@ async function luposOnReadyCloneMessages(
     localMongo,
     DISCORD_GUILDS.whitemane,
   );
+
+  // Backfill media archive for Lupos messages with Discord CDN URLs
+  await DiscordUtilityService.backfillMediaArchive(client, localMongo, {
+    authorIds: ["1198099566088699904"],
+    guildId: DISCORD_GUILDS.whitemane,
+  });
 }
 
 async function luposOnReadyRescrapeChannels(
@@ -1436,7 +1439,6 @@ async function considerAmbientInterjection(
 async function recordReplyMetrics(
   localMongo: import("mongodb").MongoClient,
   message: Message,
-  { withContent = true }: { withContent?: boolean } = {},
 ): Promise<void> {
   const models = CurrentService.getModels();
   const modelTypes = CurrentService.getModelTypes();
@@ -1453,7 +1455,7 @@ async function recordReplyMetrics(
     messageId: message.id,
     userId: message.author?.id,
     userName: message.author?.username,
-    ...(withContent && { content: message.cleanContent }),
+    content: message.cleanContent,
   });
   CurrentService.clearModels();
   CurrentService.clearModelTypes();

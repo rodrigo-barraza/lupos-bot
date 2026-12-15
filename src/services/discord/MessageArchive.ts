@@ -2,7 +2,7 @@
 // MessageArchive — Bulk scraping/archival + Mongo persistence
 // ============================================================
 // fetchAndSaveAllServerMessages, purgeDeletedMessagesForUsers,
-// deleteDuplicateMessagesByID,
+// backfillMediaArchive, deleteDuplicateMessagesByID,
 // saveMessageToMongo, updateMessageInMongo, syncReactionsToMongo
 // moved verbatim from DiscordUtilityService.ts (R1 split).
 // DiscordUtilityService keeps delegating facade methods, so all
@@ -12,11 +12,13 @@
 import { ChannelType } from "discord.js";
 import type { Client, Message, TextChannel, MessageReaction } from "discord.js";
 import { MONGO_DB_NAME, EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
+import MediaArchivalService from "#root/services/MediaArchivalService.ts";
 import {
   transformMessageRoot,
   transformReaction,
 } from "#root/services/discord/transformers.ts";
 import { errorMessage } from "#root/services/discord/errors.ts";
+import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
 import { DISCORD_USERS } from "@rodrigo-barraza/utilities-library/taxonomy";
 
 /** Resume point for message scraping. */
@@ -44,6 +46,16 @@ interface PurgeOptions {
   concurrencyLimit?: number;
 }
 
+/** Options for backfillMediaArchive */
+interface BackfillOptions {
+  collectionName?: string;
+  authorIds?: string[] | null;
+  guildId?: string | null;
+  channelId?: string | null;
+  forceRetry?: boolean;
+  batchSize?: number;
+}
+
 /** Options for fetchMessages */
 export interface FetchMessagesOptions {
   limit?: number;
@@ -69,8 +81,9 @@ interface ChannelProcessResult {
 }
 
 /**
- * Archive fields that carry what a message says or carries. The archive
- * never writes them: see metadataOf.
+ * Archive fields that carry message content. Discord sends them empty when
+ * it withholds content (no MessageContent intent), so an edit or re-save
+ * must not write those empties over what the archive already holds.
  */
 const CONTENT_FIELDS = [
   "content",
@@ -81,20 +94,6 @@ const CONTENT_FIELDS = [
   "poll",
   "messageSnapshots",
 ];
-
-/**
- * A message as the archive keeps it: who posted, where and when, its
- * reactions, edits and pin, never what it says or carries. Lupos was
- * granted Message Content (2026-12-11) on the answer that he stores no
- * message content off-platform; his replies read Discord's own copy. The
- * archive's older documents keep what they already hold, and nothing here
- * writes over it.
- */
-export function metadataOf(message: Message): Record<string, unknown> {
-  const document = transformMessageRoot(message);
-  for (const key of CONTENT_FIELDS) delete document[key];
-  return document;
-}
 
 const MessageArchive = {
   // Fetches and saves all messages from a Discord server to MongoDB.
@@ -300,7 +299,23 @@ const MessageArchive = {
 
       for (const message of messages) {
         try {
-          const document = metadataOf(message);
+          const document = transformMessageRoot(message);
+
+          // Archive media to MinIO (content-addressable, deduped by SHA-256)
+          if (MediaArchivalService.isAvailable()) {
+            try {
+              const archiveMap =
+                await MediaArchivalService.archiveMessageMedia(message);
+              if (Object.keys(archiveMap).length > 0) {
+                document.mediaArchive = archiveMap;
+                MediaArchivalService.rewriteDocumentUrls(document, archiveMap);
+              }
+            } catch (archiveErr: unknown) {
+              console.warn(
+                `  [ARCHIVE] Media archival failed for ${message.id}: ${errorMessage(archiveErr)}`,
+              );
+            }
+          }
 
           documents.push(document);
         } catch (transformError: unknown) {
@@ -330,9 +345,13 @@ const MessageArchive = {
 
           // Normal mode: only insert new, backfill dynamic fields on existing
           const backfill = {
-            // Reactions, edits and the pin can change after the initial
-            // scrape — always update to latest values.
+            // Reactions, embeds, attachments, and content can all change
+            // after initial scrape — always update to latest values.
             reactions: document.reactions,
+            embeds: document.embeds,
+            attachments: document.attachments,
+            content: document.content,
+            cleanContent: document.cleanContent,
             editedAt: document.editedAt,
             editedTimestamp: document.editedTimestamp,
             pinned: document.pinned,
@@ -359,6 +378,10 @@ const MessageArchive = {
           // Clone for $setOnInsert and strip backfill paths to avoid conflict
           const insertDoc = { ...document };
           delete insertDoc.reactions;
+          delete insertDoc.embeds;
+          delete insertDoc.attachments;
+          delete insertDoc.content;
+          delete insertDoc.cleanContent;
           delete insertDoc.editedAt;
           delete insertDoc.editedTimestamp;
           delete insertDoc.pinned;
@@ -883,6 +906,186 @@ const MessageArchive = {
     };
   },
 
+  /**
+   * Backfill media archive for messages that still have Discord CDN URLs.
+   * Finds messages missing `mediaArchive` that have attachments, downloads
+   * the media to MinIO, and updates the document with permanent URLs.
+   */
+  async backfillMediaArchive(
+    client: Client,
+    mongo: import("mongodb").MongoClient,
+    options: BackfillOptions = {},
+  ) {
+    const {
+      collectionName = "Messages",
+      authorIds = null,
+      guildId = null,
+      channelId = null,
+      forceRetry = false,
+      batchSize = 50,
+    } = options;
+
+    if (!MediaArchivalService.isAvailable()) {
+      console.error("[BACKFILL] MinIO not available — cannot backfill media");
+      return { processed: 0, archived: 0, errors: 0 };
+    }
+
+    const startTime = Date.now();
+    const db = mongo.db(MONGO_DB_NAME);
+    const collection = db.collection(collectionName as string);
+
+    // Build query: messages with media but no/empty mediaArchive
+    const archiveConditions: import("mongodb").Filter<
+      import("mongodb").Document
+    >[] = [{ mediaArchive: { $exists: false } }];
+    // forceRetry: also re-process messages that were previously marked
+    // with empty mediaArchive (e.g. URLs were expired during prior attempts)
+    if (forceRetry) {
+      archiveConditions.push({ mediaArchive: { $eq: {} } });
+    }
+
+    const query: import("mongodb").Filter<import("mongodb").Document> = {
+      ...EXCLUDE_SOFT_DELETED,
+      $and: [
+        { $or: archiveConditions },
+        {
+          $or: [
+            { "attachments.0": { $exists: true } },
+            { "stickers.0": { $exists: true } },
+            { "embeds.0": { $exists: true } },
+          ],
+        },
+      ],
+    };
+    if (authorIds) query["author.id"] = { $in: authorIds };
+    if (guildId) query.guildId = guildId;
+    if (channelId) query.channelId = channelId;
+
+    const totalCount = await collection.countDocuments(query);
+    console.log(
+      `[BACKFILL] Found ${totalCount} message(s) needing media archival`,
+    );
+    if (totalCount === 0) return { processed: 0, archived: 0, errors: 0 };
+
+    // Load all docs, group by channel
+    const docs = await collection.find(query).batchSize(batchSize).toArray();
+    const byChannel = new Map<string, import("mongodb").Document[]>();
+    for (const document of docs) {
+      const chId = document.channelId as string;
+      if (!byChannel.has(chId)) {
+        byChannel.set(chId, []);
+      }
+      byChannel.get(chId)!.push(document);
+    }
+
+    const guild = guildId ? client.guilds.cache.get(guildId as string) : null;
+    let processed = 0;
+    let archived = 0;
+    let errors = 0;
+
+    for (const [channelId, channelDocs] of byChannel) {
+      // Resolve channel from guild cache or client channels
+      const channel = guild
+        ? guild.channels.cache.get(channelId)
+        : client.channels.cache.get(channelId);
+
+      if (!channel) {
+        console.warn(
+          `  [BACKFILL] Channel ${channelId} not in cache — skipping ${channelDocs.length} message(s)`,
+        );
+        // Mark as empty mediaArchive so we don't retry endlessly
+        for (const document of channelDocs) {
+          await collection.updateOne(
+            { _id: document._id },
+            { $set: { mediaArchive: {} } },
+          );
+          processed++;
+        }
+        continue;
+      }
+
+      for (const document of channelDocs) {
+        processed++;
+
+        try {
+          // Fetch the live message from Discord to get fresh CDN URLs
+          let liveMessage: Message | null;
+          try {
+            liveMessage = await (channel as TextChannel).messages.fetch(
+              document.id,
+            );
+          } catch (fetchErr: unknown) {
+            const discordError = fetchErr as Error & { code?: number };
+            if (discordError.code === 10008) {
+              // Message was deleted — mark and skip
+              console.log(
+                `  [BACKFILL] Message ${document.id} deleted from Discord — marking empty`,
+              );
+              await collection.updateOne(
+                { _id: document._id },
+                { $set: { mediaArchive: {} } },
+              );
+              continue;
+            }
+            throw fetchErr;
+          }
+
+          // Use the standard archival pipeline on the live message
+          const archiveMap = await MediaArchivalService.archiveMessageMedia(
+            liveMessage!,
+          );
+
+          if (Object.keys(archiveMap).length > 0) {
+            // Transform fresh doc and rewrite URLs
+            const freshDoc = transformMessageRoot(liveMessage!);
+            MediaArchivalService.rewriteDocumentUrls(freshDoc, archiveMap);
+
+            await collection.updateOne(
+              { _id: document._id },
+              {
+                $set: {
+                  mediaArchive: archiveMap,
+                  attachments: freshDoc.attachments,
+                  stickers: freshDoc.stickers,
+                  embeds: freshDoc.embeds,
+                },
+              },
+            );
+            archived++;
+          } else {
+            // No media found on live message — mark as processed
+            await collection.updateOne(
+              { _id: document._id },
+              { $set: { mediaArchive: {} } },
+            );
+          }
+
+          if (processed % 25 === 0) {
+            console.log(
+              `  [BACKFILL] Progress: ${processed}/${totalCount} processed, ${archived} archived`,
+            );
+          }
+        } catch (error: unknown) {
+          errors++;
+          console.error(
+            `  [BACKFILL] Error processing message ${document.id}: ${errorMessage(error)}`,
+          );
+          // Mark failed so we don't retry on next run (can be cleared manually)
+          await collection.updateOne(
+            { _id: document._id },
+            { $set: { mediaArchive: {} } },
+          );
+        }
+      }
+    }
+
+    const duration = ((Date.now() - startTime) / 1000).toFixed(2);
+    console.log(
+      `[BACKFILL] Complete — processed: ${processed}, archived: ${archived}, errors: ${errors} (${duration}s)`,
+    );
+
+    return { processed, archived, errors };
+  },
   async deleteDuplicateMessagesByID(
     mongo: import("mongodb").MongoClient,
     collectionName: string = "Messages",
@@ -946,23 +1149,52 @@ const MessageArchive = {
   ) {
     const db = mongo.db(MONGO_DB_NAME);
     const collection = db.collection(collectionName);
-    const messageObject = metadataOf(message);
+    const messageObject = transformMessageRoot(message);
+
+    // Archive media to MinIO (content-addressable, deduped by SHA-256)
+    if (MediaArchivalService.isAvailable()) {
+      try {
+        const archiveMap =
+          await MediaArchivalService.archiveMessageMedia(message);
+        if (Object.keys(archiveMap).length > 0) {
+          messageObject.mediaArchive = archiveMap;
+          MediaArchivalService.rewriteDocumentUrls(messageObject, archiveMap);
+        }
+      } catch (error: unknown) {
+        console.warn(
+          `📦 Media archival failed for message ${message.id}: ${errorMessage(error)}`,
+        );
+      }
+    }
 
     // Dynamic fields that can change over a message's lifetime.
     // These use $set so they stay current even if the document already exists.
     const dynamicFields: Record<string, unknown> = {
       reactions: messageObject.reactions,
+      embeds: messageObject.embeds,
+      attachments: messageObject.attachments,
+      content: messageObject.content,
+      cleanContent: messageObject.cleanContent,
       editedAt: messageObject.editedAt,
       editedTimestamp: messageObject.editedTimestamp,
       pinned: messageObject.pinned,
       member: messageObject.member,
     };
 
+    // Withheld content is empty, not edited away: a new document records
+    // it as withheld (a rescrape after access returns can fill it in), an
+    // existing one keeps the content it already has.
+    const contentWithheld = isMessageContentWithheld(message);
+    if (contentWithheld) {
+      for (const key of CONTENT_FIELDS) delete dynamicFields[key];
+    }
+
     // Clone for $setOnInsert and strip dynamic paths to avoid conflict
     const insertDoc = { ...messageObject };
     for (const key of Object.keys(dynamicFields)) {
       delete insertDoc[key];
     }
+    if (contentWithheld) insertDoc.contentWithheld = true;
 
     await collection.updateOne(
       { id: messageObject.id },
@@ -980,7 +1212,28 @@ const MessageArchive = {
   ) {
     const db = mongo.db(MONGO_DB_NAME);
     const collection = db.collection(collectionName);
-    const messageObject = metadataOf(message);
+    const messageObject = transformMessageRoot(message);
+
+    // Archive media to MinIO (content-addressable, deduped by SHA-256)
+    if (MediaArchivalService.isAvailable()) {
+      try {
+        const archiveMap =
+          await MediaArchivalService.archiveMessageMedia(message);
+        if (Object.keys(archiveMap).length > 0) {
+          messageObject.mediaArchive = archiveMap;
+          MediaArchivalService.rewriteDocumentUrls(messageObject, archiveMap);
+        }
+      } catch (error: unknown) {
+        console.warn(
+          `📦 Media archival failed for message ${message.id}: ${errorMessage(error)}`,
+        );
+      }
+    }
+
+    // An edit whose content Discord withheld would blank the archived copy.
+    if (isMessageContentWithheld(message)) {
+      for (const key of CONTENT_FIELDS) delete messageObject[key];
+    }
 
     await collection.updateOne(
       { id: messageObject.id },

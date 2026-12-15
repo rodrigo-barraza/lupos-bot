@@ -758,6 +758,91 @@ router.get("/guild/rescrape/status", (req: Request, res: Response) => {
   res.json(job);
 });
 
+// ─── POST /guild/backfill-media ─────────────────────────────────
+// Triggers media archival backfill for messages with expired Discord
+// CDN URLs. Downloads fresh media from Discord and stores permanently
+// in MinIO, then updates MongoDB documents with the MinIO URLs.
+// Body: { guildId?, channelId?, forceRetry? }
+
+router.post(
+  "/guild/backfill-media",
+  asyncHandler(async (req: Request, res: Response) => {
+    try {
+      const guildId = req.body.guildId || config.GUILD_ID_PRIMARY || "";
+      const { channelId, forceRetry = false } = req.body;
+
+      const client = DiscordWrapper.getClient("lupos");
+      const MongoService = (await import("#root/services/MongoService.ts"))
+        .default;
+      const DiscordUtilityService = (
+        await import("#root/services/DiscordUtilityService.ts")
+      ).default;
+      const localMongo = MongoService.getClient("local");
+      if (!localMongo) {
+        return res.status(500).json({ error: "Database not initialized" });
+      }
+
+      const job = createJob("backfill-media", {
+        guildId,
+        channelId: channelId || "all",
+        forceRetry,
+      });
+
+      // Respond immediately with job ID for status polling
+      res.json({
+        ...job,
+        message: `Media backfill started${channelId ? ` for channel ${channelId}` : ""} (forceRetry: ${forceRetry})`,
+        statusUrl: `/guild/backfill-media/status?jobId=${job.id}`,
+      });
+
+      // Fire and forget
+      DiscordUtilityService.backfillMediaArchive(client, localMongo, {
+        guildId,
+        channelId: channelId || undefined,
+        forceRetry,
+      })
+        .then(
+          (result: { processed: number; archived: number; errors: number }) => {
+            completeJob(job.id, result);
+            console.log(
+              `[guild/backfill-media] Completed — processed: ${result.processed}, archived: ${result.archived}, errors: ${result.errors}`,
+            );
+          },
+        )
+        .catch((error: Error) => {
+          failJob(job.id, error.message);
+          console.error("[guild/backfill-media] Error:", error.message);
+        });
+    } catch (error: unknown) {
+      console.error(
+        "[guild/backfill-media] Error:",
+        (error as Error).message,
+        (error as Error).stack,
+      );
+      res.status(500).json({
+        error: "Failed to start media backfill",
+        detail: (error as Error).message,
+      });
+    }
+  }),
+);
+
+// ─── GET /guild/backfill-media/status ───────────────────────────
+router.get("/guild/backfill-media/status", (req: Request, res: Response) => {
+  const { jobId } = req.query;
+  if (!jobId) {
+    // Return all backfill-media jobs
+    const jobs = [..._jobStatus.values()].filter(
+      (j: JobStatus) => j.type === "backfill-media",
+    );
+    return res.json({ jobs });
+  }
+  const job = _jobStatus.get(jobId as string);
+  if (!job)
+    return res.status(404).json({ error: "Job not found (may have expired)" });
+  res.json(job);
+});
+
 // ─── GET /guild/emojis ──────────────────────────────────────────
 // Returns all custom emojis for a guild (for the emoji picker).
 // Query: ?guildId=...

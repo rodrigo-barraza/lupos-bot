@@ -124,6 +124,7 @@ const DiscordUtilityService = {
   // callers of the DiscordUtilityService facade keep working unchanged.
   fetchAndSaveAllServerMessages: MessageArchive.fetchAndSaveAllServerMessages,
   purgeDeletedMessagesForUsers: MessageArchive.purgeDeletedMessagesForUsers,
+  backfillMediaArchive: MessageArchive.backfillMediaArchive,
   deleteDuplicateMessagesByID: MessageArchive.deleteDuplicateMessagesByID,
   /**
    * Shared username sanitization: replaces spaces with underscores,

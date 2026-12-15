@@ -28,15 +28,6 @@ about 19,800 users across 7 servers, Whitemane Forever alone about 15,100.
   still withheld.
 - **2026-10-15:** the owner decided to request Message Content now. The
   texts are under "The Message Content request" below.
-- **2026-12-11:** Message Content approved. The archive keeps metadata
-  only from now on (who posted where and when, reactions, edits, the pin;
-  no text, attachments, embeds or media copies): the request was answered
-  "No" to storing API Data off-platform. Documents archived before keep
-  what they hold. The media backfill (`/guild/backfill-media` and the
-  clone mode's backfill) is gone, and `clone:messages` /
-  `rescrape:channels` save metadata only. The withheld markers and Show
-  Lupos stay as the fallback should the intent be withheld again; the
-  laugh-only AutoMod rule removes itself while Lupos holds the intent.
 - **Check what is granted:** `GET /applications/@me` with the bot token;
   in `flags`, bits 12/13 = Presence, 14/15 = Server Members, 18/19 =
   Message Content (the plain bit once approved through review, the
