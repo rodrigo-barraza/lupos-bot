@@ -584,17 +584,34 @@ router.post(
   "/guild/rescrape",
   asyncHandler(async (req: Request, res: Response) => {
     try {
-      const guildId = req.body.guildId || config.GUILD_ID_CLOCK_CREW || "";
+      const body = req.body ?? {};
+      const guildId = body.guildId || config.GUILD_ID_CLOCK_CREW || "";
       const {
         channelIds,
         dateLimit = "2025-01-01",
         forceUpdate = false,
-      } = req.body;
+      } = body;
 
-      if (channelIds !== undefined && !Array.isArray(channelIds)) {
+      if (
+        channelIds !== undefined &&
+        (!Array.isArray(channelIds) ||
+          channelIds.length === 0 ||
+          !channelIds.every((id: unknown) => typeof id === "string"))
+      ) {
+        return res.status(400).json({
+          error: "channelIds must be a non-empty array of ids when given",
+        });
+      }
+      if (Number.isNaN(new Date(dateLimit).getTime())) {
+        return res.status(400).json({ error: "dateLimit is not a date" });
+      }
+      if (typeof forceUpdate !== "boolean") {
+        return res.status(400).json({ error: "forceUpdate must be a boolean" });
+      }
+      if (!DiscordWrapper.getClient("lupos")?.guilds.cache.has(guildId)) {
         return res
-          .status(400)
-          .json({ error: "channelIds must be an array when given" });
+          .status(404)
+          .json({ error: `Lupos is not in guild ${guildId}` });
       }
 
       const client = DiscordWrapper.getClient("lupos");

@@ -49,7 +49,10 @@ function buildGuild() {
   const noHistory = makeChannel({
     id: "210000000000000004",
     name: "announcements-no-history",
-    grants: { [GUILD_ID]: [ViewChannel, SendMessages], [REQUESTER_ID]: [ViewChannel] },
+    grants: {
+      [GUILD_ID]: [ViewChannel, SendMessages],
+      [REQUESTER_ID]: [ViewChannel],
+    },
   });
   const voice = makeChannel({
     id: "210000000000000005",
@@ -155,9 +158,9 @@ describe("computeVisibleChannels", () => {
     const member = makeMember({ id: REQUESTER_ID });
     const visible = computeVisibleChannels(asGuild(guild), asMember(member));
     expect(visible.channelIds).not.toContain("210000000000000004");
-    expect(computeVisibleChannels(asGuild(guild), null).channelIds).not.toContain(
-      "210000000000000004",
-    );
+    expect(
+      computeVisibleChannels(asGuild(guild), null).channelIds,
+    ).not.toContain("210000000000000004");
   });
 
   it("never lists categories or threads as channels", () => {
@@ -189,7 +192,9 @@ describe("scopeStatsToRequester", () => {
 
   it("without a requester keeps today's behaviour", async () => {
     const guild = guildWithRequester();
-    expect(await scopeStatsToRequester(asGuild(guild), undefined, undefined)).toEqual({
+    expect(
+      await scopeStatsToRequester(asGuild(guild), undefined, undefined),
+    ).toEqual({
       allowed: true,
       channelFilter: null,
     });
@@ -200,9 +205,14 @@ describe("scopeStatsToRequester", () => {
 
   it("with a requester limits a whole-guild query to what they can read", async () => {
     const guild = guildWithRequester();
-    const scope = await scopeStatsToRequester(asGuild(guild), REQUESTER_ID, undefined);
+    const scope = await scopeStatsToRequester(
+      asGuild(guild),
+      REQUESTER_ID,
+      undefined,
+    );
     expect(scope.allowed).toBe(true);
-    const filter = (scope as { channelFilter: { $in: string[] } }).channelFilter;
+    const filter = (scope as { channelFilter: { $in: string[] } })
+      .channelFilter;
     const expected = computeVisibleChannels(
       asGuild(guild),
       asMember(guild.members.cache.get(REQUESTER_ID)),
@@ -218,20 +228,32 @@ describe("scopeStatsToRequester", () => {
   it("keeps an explicit channel the requester can read, refuses one they cannot", async () => {
     const guild = guildWithRequester();
     expect(
-      await scopeStatsToRequester(asGuild(guild), REQUESTER_ID, "210000000000000001"),
+      await scopeStatsToRequester(
+        asGuild(guild),
+        REQUESTER_ID,
+        "210000000000000001",
+      ),
     ).toEqual({ allowed: true, channelFilter: "210000000000000001" });
     expect(
-      await scopeStatsToRequester(asGuild(guild), REQUESTER_ID, "210000000000000002"),
+      await scopeStatsToRequester(
+        asGuild(guild),
+        REQUESTER_ID,
+        "210000000000000002",
+      ),
     ).toEqual({ allowed: false, status: 403, error: HIDDEN_CHANNEL_ERROR });
   });
 
   it("404s a requester who is not a member, 400s a malformed id", async () => {
     const guild = guildWithRequester();
-    expect(await scopeStatsToRequester(asGuild(guild), STRANGER_ID, undefined)).toMatchObject({
+    expect(
+      await scopeStatsToRequester(asGuild(guild), STRANGER_ID, undefined),
+    ).toMatchObject({
       allowed: false,
       status: 404,
     });
-    expect(await scopeStatsToRequester(asGuild(guild), "someone", undefined)).toMatchObject({
+    expect(
+      await scopeStatsToRequester(asGuild(guild), "someone", undefined),
+    ).toMatchObject({
       allowed: false,
       status: 400,
     });

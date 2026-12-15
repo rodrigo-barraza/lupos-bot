@@ -132,6 +132,18 @@ describe("archiveUpdate", () => {
   });
 });
 
+describe("archiveUpdate and what a fetch does not know", () => {
+  it("never overwrites a stored member with null", () => {
+    const update = archiveUpdate(message, {
+      id: "1",
+      member: null,
+      content: "x",
+    });
+    expect(update.$set).not.toHaveProperty("member");
+    expect(update.$set).toHaveProperty("content", "x");
+  });
+});
+
 describe("updateMessageInMongo with a partial edit", () => {
   it("archives the fetched whole message, and nothing when the fetch fails", async () => {
     const { mongo, updateOne } = fakeMongo();

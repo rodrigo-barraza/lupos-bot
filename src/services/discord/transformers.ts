@@ -311,6 +311,10 @@ export interface TransformedMessageSnapshot {
   editedAt: Date | null;
   flags: Readonly<import("discord.js").MessageFlagsBitField>;
   mentions: TransformedMessageMentions | undefined;
+  attachments: (TransformedAttachment | undefined)[];
+  embeds: TransformedEmbed[];
+  components: import("discord.js").APIMessageTopLevelComponent[];
+  stickers: (TransformedSticker | undefined)[];
 }
 
 export interface TransformedMessageInteraction {
@@ -639,6 +643,17 @@ export const transformMessageSnapshot = (
       editedAt: messageSnapshot.editedAt,
       flags: messageSnapshot.flags,
       mentions: transformMessageMentions(messageSnapshot.mentions),
+      // A forward is the whole message forwarded: its media too.
+      attachments: messageSnapshot.attachments.map((attachment: Attachment) =>
+        transformAttachment(attachment),
+      ),
+      embeds: transformEmbeds(messageSnapshot.embeds),
+      components: messageSnapshot.components.map((component) =>
+        component.toJSON(),
+      ),
+      stickers: messageSnapshot.stickers.map((sticker) =>
+        transformSticker(sticker as Sticker),
+      ),
     };
   }
 };

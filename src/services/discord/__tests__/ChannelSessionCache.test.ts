@@ -31,7 +31,9 @@ function commitBaseline({
   ChannelSessionCache.commit({
     channelId: CHANNEL,
     piggyback: false,
-    sentConversation: [turn("user", "<discord-message id=\"999\">hi</discord-message>")],
+    sentConversation: [
+      turn("user", '<discord-message id="999">hi</discord-message>'),
+    ],
     envelopeMessageIds: envelopeIds,
     triggerMessageId: trigger,
     assistantText,
@@ -118,14 +120,20 @@ describe("ChannelSessionCache", () => {
       recentMessageIds: ["999", "1000", "1001"],
       windowSize: 2,
     });
-    expect(plan).toEqual({ mode: "rebaseline", reason: "provider cache expired" });
+    expect(plan).toEqual({
+      mode: "rebaseline",
+      reason: "provider cache expired",
+    });
     expect(ChannelSessionCache.get(CHANNEL)).toBeUndefined();
   });
 
   it("follows each turn's report: a later turn on a longer-lived cache extends the session", () => {
     commitBaseline({ cacheExpiresAtMs: Date.now() + 5 * MINUTE });
     vi.advanceTimersByTime(3 * MINUTE);
-    commitBaseline({ trigger: "1001", cacheExpiresAtMs: Date.now() + 10 * MINUTE });
+    commitBaseline({
+      trigger: "1001",
+      cacheExpiresAtMs: Date.now() + 10 * MINUTE,
+    });
     vi.advanceTimersByTime(9 * MINUTE);
     expect(planMode()).toBe("piggyback");
   });
@@ -165,7 +173,9 @@ describe("ChannelSessionCache", () => {
 
   it("rebaselines when the session outgrows the size budget", () => {
     (config as Record<string, unknown>).PIGGYBACK_SESSION_MAX_CHARS = "10";
-    commitBaseline({ assistantText: "a very long reply that exceeds ten chars" });
+    commitBaseline({
+      assistantText: "a very long reply that exceeds ten chars",
+    });
     const plan = ChannelSessionCache.planFor({
       channelId: CHANNEL,
       recentMessageIds: ["1000", "1001"],

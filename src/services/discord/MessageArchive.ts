@@ -14,6 +14,7 @@ import type {
   AnyThreadChannel,
   Client,
   Guild,
+  GuildBasedChannel,
   GuildTextBasedChannel,
   Message,
   MessageReaction,
@@ -133,7 +134,9 @@ export function archiveUpdate(
   const refreshed = replaceAll ? Object.keys(document) : REFRESHED_FIELDS;
   const set: Record<string, unknown> = {};
   for (const key of refreshed) {
-    if (!(key in document)) continue;
+    // A REST fetch knows no member for a departed or uncached author:
+    // nothing known never overwrites what the archive holds.
+    if (document[key] === null || document[key] === undefined) continue;
     if (withheld && (CONTENT_FIELDS.includes(key) || key === "mediaArchive")) {
       continue;
     }
@@ -146,7 +149,7 @@ export function archiveUpdate(
   if (withheld) insert.contentWithheld = true;
   return {
     ...(Object.keys(insert).length > 0 && { $setOnInsert: insert }),
-    $set: set,
+    ...(Object.keys(set).length > 0 && { $set: set }),
     ...(!withheld && { $unset: { contentWithheld: "" } }),
   };
 }
@@ -165,47 +168,91 @@ const THREAD_PARENT_TYPES = new Set([
  * and archived. Archived threads are walked newest first and stop at
  * `since`, since a thread archived before it has no message after it.
  */
-async function archivableChannels(
+export async function archivableChannels(
   guild: Guild,
   since: Date | null,
 ): Promise<Collection<string, GuildTextBasedChannel>> {
   const channels = new Collection<string, GuildTextBasedChannel>();
   for (const channel of guild.channels.cache.values()) {
-    if (channel.isTextBased() && !channel.isThread()) {
-      channels.set(channel.id, channel);
-    }
+    // Threads the cache holds count even when the active fetch below fails.
+    if (channel.isTextBased()) channels.set(channel.id, channel);
   }
-  const active = await guild.channels.fetchActiveThreads().catch(() => null);
-  for (const thread of active?.threads.values() ?? []) {
-    channels.set(thread.id, thread);
+  try {
+    const active = await guild.channels.fetchActiveThreads();
+    for (const thread of active.threads.values()) {
+      channels.set(thread.id, thread);
+    }
+  } catch (error: unknown) {
+    console.warn(
+      `[CHANNELS] Active threads of ${guild.name} not listed: ${errorMessage(error)}`,
+    );
   }
   for (const parent of guild.channels.cache.values()) {
     if (!THREAD_PARENT_TYPES.has(parent.type) || !("threads" in parent)) {
       continue;
     }
-    for (const type of ["public", "private"] as const) {
-      let before: AnyThreadChannel | undefined;
-      for (;;) {
-        const page = await parent.threads
-          .fetchArchived({ type, before, limit: 100 })
-          .catch(() => null);
-        if (!page || page.threads.size === 0) break;
-        let reachedSince = false;
-        for (const thread of page.threads.values() as Iterable<AnyThreadChannel>) {
-          const archivedAt = thread.archiveTimestamp ?? 0;
-          if (since && archivedAt < since.getTime()) {
-            reachedSince = true;
-            continue;
-          }
-          channels.set(thread.id, thread);
-        }
-        if (!page.hasMore || reachedSince) break;
-        before = page.threads.last();
-        if (!before) break;
-      }
+    for (const thread of await archivedThreads(parent, since)) {
+      channels.set(thread.id, thread);
     }
   }
   return channels;
+}
+
+/**
+ * A parent's archived threads archived at or after `since`. Public threads,
+ * and private ones listed whole (fetchAll, which needs Manage Threads), come
+ * newest archive first, so the walk stops at `since`. Without Manage
+ * Threads only the joined private threads are listed, ordered by thread id,
+ * so every page is read and each thread filtered alone. Forum and media
+ * channels hold no private threads.
+ */
+async function archivedThreads(
+  parent: Extract<GuildBasedChannel, { threads: unknown }>,
+  since: Date | null,
+): Promise<AnyThreadChannel[]> {
+  const isRecent = (thread: AnyThreadChannel) =>
+    !since || (thread.archiveTimestamp ?? Date.now()) >= since.getTime();
+  const listings: { type: "public" | "private"; fetchAll: boolean }[] = [
+    { type: "public", fetchAll: false },
+  ];
+  if (
+    parent.type === ChannelType.GuildText ||
+    parent.type === ChannelType.GuildAnnouncement
+  ) {
+    listings.push({ type: "private", fetchAll: true });
+  }
+  const found: AnyThreadChannel[] = [];
+  for (let index = 0; index < listings.length; index++) {
+    const { type, fetchAll } = listings[index];
+    const byArchiveTime = type === "public" || fetchAll;
+    let before: AnyThreadChannel | undefined;
+    try {
+      for (;;) {
+        const page = await parent.threads.fetchArchived({
+          type,
+          fetchAll,
+          before,
+          limit: 100,
+        });
+        const threads = [...page.threads.values()] as AnyThreadChannel[];
+        found.push(...threads.filter(isRecent));
+        const reachedSince =
+          byArchiveTime && threads.some((thread) => !isRecent(thread));
+        const last = threads.at(-1);
+        if (!page.hasMore || reachedSince || !last || last === before) break;
+        before = last;
+      }
+    } catch (error: unknown) {
+      if (type === "private" && fetchAll) {
+        listings.push({ type: "private", fetchAll: false });
+        continue;
+      }
+      console.warn(
+        `[CHANNELS] Archived ${type} threads of #${parent.name} not listed: ${errorMessage(error)}`,
+      );
+    }
+  }
+  return found;
 }
 
 const MessageArchive = {
@@ -643,7 +690,10 @@ const MessageArchive = {
           }
 
           // Fire bulkWrite + checkpoint as a pipeline — next fetch starts immediately
-          const messageBatch = Array.from(messages.values());
+          // The page that crosses the date limit is written only down to it.
+          const messageBatch = Array.from(messages.values()).filter(
+            (message) => !limitDate || message.createdAt >= limitDate,
+          );
           const batchDate = lastMessageDate;
           pendingWrite = (async () => {
             const result = await bulkSaveNewMessages(messageBatch);

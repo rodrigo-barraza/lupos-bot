@@ -164,9 +164,7 @@ describe("AgentStatusTracker", () => {
     const tracker = makeTracker();
     vi.advanceTimersByTime(5000);
     tracker.finishSuccess();
-    expect(pushed[pushed.length - 1]).toBe(
-      "💬 Replied to rodrigo — 5s total",
-    );
+    expect(pushed[pushed.length - 1]).toBe("💬 Replied to rodrigo — 5s total");
   });
 
   it("pushes an error status and stops ticking on finishError", () => {

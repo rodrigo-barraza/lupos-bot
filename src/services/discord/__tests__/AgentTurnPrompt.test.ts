@@ -11,7 +11,9 @@ vi.mock("#root/services/PrismService.ts", () => ({
 vi.mock("#root/services/AIService.ts", () => ({
   default: {
     _getTraceParams: vi.fn(() => ({ traceId: "trace-1" })),
-    captionImages: vi.fn().mockResolvedValue({ images: [], imagesMap: new Map() }),
+    captionImages: vi
+      .fn()
+      .mockResolvedValue({ images: [], imagesMap: new Map() }),
   },
 }));
 vi.mock("#root/services/DiscordUtilityService.ts", () => ({
@@ -37,7 +39,8 @@ const ChannelSessionCache = (
   await import("#root/services/discord/ChannelSessionCache.ts")
 ).default;
 const { buildAndGenerateReply } = await import("../PromptBuilder.ts");
-const { openSteerableTurn, resetTurnSteering } = await import("../TurnSteering.ts");
+const { openSteerableTurn, resetTurnSteering } =
+  await import("../TurnSteering.ts");
 
 const AUTHOR_ID = "800000000000000001";
 
@@ -65,7 +68,10 @@ function turnInput(replyMode?: "mention" | "ambient") {
     participantsCollection: new Collection(),
     participantsMembersCollection: new Collection(),
     participantsUsersCollection: new Collection(),
-    queuedDatum: { message, recentMessages: new Collection([[message.id, message]]) },
+    queuedDatum: {
+      message,
+      recentMessages: new Collection([[message.id, message]]),
+    },
     userMentionsCollection: new Collection(),
     localMongo: {},
     session: {
@@ -153,13 +159,17 @@ describe("buildAndGenerateReply — ambient turns", () => {
     expect(ChannelSessionCache.get("500000000000000001")).toBeUndefined();
   });
 
-  it("an ambient turn that fails is silence, not the \"...\" fallback", async () => {
+  it('an ambient turn that fails is silence, not the "..." fallback', async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.mocked(PrismService.generateAgentResponse).mockRejectedValue(
       new Error("Prism API error: 500"),
     );
-    expect((await buildAndGenerateReply(turnInput("ambient"))).generatedText).toBeNull();
-    expect((await buildAndGenerateReply(turnInput("mention"))).generatedText).toBe("...");
+    expect(
+      (await buildAndGenerateReply(turnInput("ambient"))).generatedText,
+    ).toBeNull();
+    expect(
+      (await buildAndGenerateReply(turnInput("mention"))).generatedText,
+    ).toBe("...");
   });
 
   it("a real ambient reply is posted and committed like any other", async () => {
@@ -180,12 +190,18 @@ describe("buildAndGenerateReply — folded follow-ups", () => {
   const FOLLOW_UP_ID = "700000000000000043";
 
   function steeringFor(input: ReturnType<typeof turnInput>) {
-    const { message } = (input as unknown as { queuedDatum: { message: never } }).queuedDatum;
+    const { message } = (
+      input as unknown as { queuedDatum: { message: never } }
+    ).queuedDatum;
     const steering = openSteerableTurn(message);
     steering.folds.push({
       message: { id: FOLLOW_UP_ID } as never,
       replyMode: "name",
-      turn: { role: "user", name: "alice", content: "<discord-message follow-up>" },
+      turn: {
+        role: "user",
+        name: "alice",
+        content: "<discord-message follow-up>",
+      },
       posted: Promise.resolve("input-1"),
       inputId: "input-1",
     });
@@ -197,12 +213,24 @@ describe("buildAndGenerateReply — folded follow-ups", () => {
   it("streams to the steering handle even with no status tracker, then closes it", async () => {
     const input = turnInput("mention");
     const steering = steeringFor(input);
-    vi.mocked(PrismService.generateAgentResponse).mockImplementation(async (params) => {
-      expect(steering.closed).toBe(false);
-      params.onEvent?.({ type: "user_message", conversationId: "conv-1" });
-      params.onEvent?.({ type: "turn_input", id: "input-1", boundary: "before_end" });
-      return { text: "ramen on main. and yes, takeout.", images: [], toolCalls: [], toolResults: [], audioRef: null } as never;
-    });
+    vi.mocked(PrismService.generateAgentResponse).mockImplementation(
+      async (params) => {
+        expect(steering.closed).toBe(false);
+        params.onEvent?.({ type: "user_message", conversationId: "conv-1" });
+        params.onEvent?.({
+          type: "turn_input",
+          id: "input-1",
+          boundary: "before_end",
+        });
+        return {
+          text: "ramen on main. and yes, takeout.",
+          images: [],
+          toolCalls: [],
+          toolResults: [],
+          audioRef: null,
+        } as never;
+      },
+    );
     await buildAndGenerateReply({ ...(input as object), steering } as never);
     expect(sentRequest().signal).toBeInstanceOf(AbortSignal);
     expect(steering.conversationId).toBe("conv-1");
@@ -213,10 +241,22 @@ describe("buildAndGenerateReply — folded follow-ups", () => {
   it("freezes an answered follow-up after the conversation and before the reply", async () => {
     const input = turnInput("mention");
     const steering = steeringFor(input);
-    vi.mocked(PrismService.generateAgentResponse).mockImplementation(async (params) => {
-      params.onEvent?.({ type: "turn_input", id: "input-1", boundary: "before_end" });
-      return { text: "both answered", images: [], toolCalls: [], toolResults: [], audioRef: null } as never;
-    });
+    vi.mocked(PrismService.generateAgentResponse).mockImplementation(
+      async (params) => {
+        params.onEvent?.({
+          type: "turn_input",
+          id: "input-1",
+          boundary: "before_end",
+        });
+        return {
+          text: "both answered",
+          images: [],
+          toolCalls: [],
+          toolResults: [],
+          audioRef: null,
+        } as never;
+      },
+    );
     await buildAndGenerateReply({ ...(input as object), steering } as never);
     const session = ChannelSessionCache.get("500000000000000001")!;
     expect(session.frozenConversation.map((turn) => turn.content)).toEqual([
@@ -230,10 +270,22 @@ describe("buildAndGenerateReply — folded follow-ups", () => {
   it("leaves a follow-up that only joined as the turn ended out of the session", async () => {
     const input = turnInput("mention");
     const steering = steeringFor(input);
-    vi.mocked(PrismService.generateAgentResponse).mockImplementation(async (params) => {
-      params.onEvent?.({ type: "turn_input", id: "input-1", boundary: "turn_end" });
-      return { text: "first only", images: [], toolCalls: [], toolResults: [], audioRef: null } as never;
-    });
+    vi.mocked(PrismService.generateAgentResponse).mockImplementation(
+      async (params) => {
+        params.onEvent?.({
+          type: "turn_input",
+          id: "input-1",
+          boundary: "turn_end",
+        });
+        return {
+          text: "first only",
+          images: [],
+          toolCalls: [],
+          toolResults: [],
+          audioRef: null,
+        } as never;
+      },
+    );
     await buildAndGenerateReply({ ...(input as object), steering } as never);
     const session = ChannelSessionCache.get("500000000000000001")!;
     expect(session.frozenConversation).toHaveLength(2);
@@ -244,8 +296,13 @@ describe("buildAndGenerateReply — folded follow-ups", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const input = turnInput("mention");
     const steering = steeringFor(input);
-    vi.mocked(PrismService.generateAgentResponse).mockRejectedValue(new Error("Prism API error: 500"));
-    const reply = await buildAndGenerateReply({ ...(input as object), steering } as never);
+    vi.mocked(PrismService.generateAgentResponse).mockRejectedValue(
+      new Error("Prism API error: 500"),
+    );
+    const reply = await buildAndGenerateReply({
+      ...(input as object),
+      steering,
+    } as never);
     expect(reply.generatedText).toBe("...");
     expect(steering.closed).toBe(true);
     expect(steering.modelReplied).toBe(false);

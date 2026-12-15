@@ -72,7 +72,10 @@ describe("OnboardingDefaults", () => {
 
   it("skips guilds other than the primary guild", async () => {
     const editOnboarding = vi.fn();
-    const channel = makeChannel({ guildId: "some-other-guild", editOnboarding });
+    const channel = makeChannel({
+      guildId: "some-other-guild",
+      editOnboarding,
+    });
     await luposOnChannelCreate(client, channel);
     expect(editOnboarding).not.toHaveBeenCalled();
   });

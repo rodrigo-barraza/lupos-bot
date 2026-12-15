@@ -97,7 +97,10 @@ describe("assertScope", () => {
 describe("resolveActionContext", () => {
   it("resolves the conversation's guild, channel and requester", async () => {
     const { client, channel, requester } = makeScene();
-    const context = await resolveActionContext(asClient(client), conversationBody());
+    const context = await resolveActionContext(
+      asClient(client),
+      conversationBody(),
+    );
     expect(context.channel).toBe(channel);
     expect(context.requester).toBe(requester);
   });
@@ -105,20 +108,26 @@ describe("resolveActionContext", () => {
   it("defaults guildId to scopeGuildId", async () => {
     const { client } = makeScene();
     const body = conversationBody({ guildId: undefined });
-    await expect(resolveActionContext(asClient(client), body)).resolves.toBeDefined();
+    await expect(
+      resolveActionContext(asClient(client), body),
+    ).resolves.toBeDefined();
   });
 
   it("refuses a guildId outside scopeGuildId before touching Discord", async () => {
     const { client } = makeScene();
     const body = conversationBody({ guildId: OTHER_GUILD_ID });
-    expect(await statusOf(resolveActionContext(asClient(client), body))).toBe(403);
+    expect(await statusOf(resolveActionContext(asClient(client), body))).toBe(
+      403,
+    );
   });
 
   it("requires the conversation context (channel and requester)", async () => {
     const { client } = makeScene();
     for (const missing of ["channelId", "requesterUserId"]) {
       const body = conversationBody({ [missing]: undefined });
-      expect(await statusOf(resolveActionContext(asClient(client), body))).toBe(400);
+      expect(await statusOf(resolveActionContext(asClient(client), body))).toBe(
+        400,
+      );
     }
   });
 
@@ -128,7 +137,10 @@ describe("resolveActionContext", () => {
       await statusOf(
         resolveActionContext(
           asClient(client),
-          conversationBody({ guildId: OTHER_GUILD_ID, scopeGuildId: OTHER_GUILD_ID }),
+          conversationBody({
+            guildId: OTHER_GUILD_ID,
+            scopeGuildId: OTHER_GUILD_ID,
+          }),
         ),
       ),
     ).toBe(404);
@@ -145,7 +157,9 @@ describe("resolveActionContext", () => {
   it("refuses non-members and timed-out members with a 403", async () => {
     const { client } = makeScene();
     const stranger = conversationBody({ requesterUserId: STRANGER_ID });
-    expect(await statusOf(resolveActionContext(asClient(client), stranger))).toBe(403);
+    expect(
+      await statusOf(resolveActionContext(asClient(client), stranger)),
+    ).toBe(403);
 
     const timedOut = makeScene({ requester: { timedOut: true } });
     await expect(
@@ -156,13 +170,20 @@ describe("resolveActionContext", () => {
 
 describe("permission checks", () => {
   it("requires view + send + the action's own permission from the requester", () => {
-    const channel = makeChannel({ grants: { [REQUESTER_ID]: [ViewChannel, SendMessages] } });
+    const channel = makeChannel({
+      grants: { [REQUESTER_ID]: [ViewChannel, SendMessages] },
+    });
     const requester = makeMember();
     expect(() =>
       assertRequesterCan(asChannel(channel), asMember(requester), [], "post"),
     ).not.toThrow();
     expect(() =>
-      assertRequesterCan(asChannel(channel), asMember(requester), [SendPolls], "create polls"),
+      assertRequesterCan(
+        asChannel(channel),
+        asMember(requester),
+        [SendPolls],
+        "create polls",
+      ),
     ).toThrow(/create polls in #general \(missing: Send Polls\)/);
   });
 
@@ -188,8 +209,15 @@ describe("permission checks", () => {
     const channel = makeChannel({ grants: { [BOT_ID]: [ViewChannel] } });
     const bot = makeMember({ id: BOT_ID });
     expect(() =>
-      assertBotCan(asChannel(channel), asMember(bot), [ViewChannel, SendMessages], "post"),
-    ).toThrow(/Lupos doesn't have permission to post in #general \(missing: Send Messages\)/);
+      assertBotCan(
+        asChannel(channel),
+        asMember(bot),
+        [ViewChannel, SendMessages],
+        "post",
+      ),
+    ).toThrow(
+      /Lupos doesn't have permission to post in #general \(missing: Send Messages\)/,
+    );
   });
 });
 
@@ -223,13 +251,33 @@ describe("CooldownWindow", () => {
   it("withCooldown 429s while cooling down and releases when the action throws", async () => {
     const window = new CooldownWindow(60_000);
     await expect(
-      withCooldown(window, "k", () => "busy", async () => {
-        throw new Error("discord down");
-      }),
+      withCooldown(
+        window,
+        "k",
+        () => "busy",
+        async () => {
+          throw new Error("discord down");
+        },
+      ),
     ).rejects.toThrow("discord down");
-    await expect(withCooldown(window, "k", () => "busy", async () => "done")).resolves.toBe("done");
-    const refusal = withCooldown(window, "k", (wait) => `busy for ${wait}`, async () => "again");
-    await expect(refusal).rejects.toMatchObject({ status: 429, message: "busy for about a minute" });
+    await expect(
+      withCooldown(
+        window,
+        "k",
+        () => "busy",
+        async () => "done",
+      ),
+    ).resolves.toBe("done");
+    const refusal = withCooldown(
+      window,
+      "k",
+      (wait) => `busy for ${wait}`,
+      async () => "again",
+    );
+    await expect(refusal).rejects.toMatchObject({
+      status: 429,
+      message: "busy for about a minute",
+    });
   });
 });
 
@@ -240,7 +288,10 @@ describe("error mapping", () => {
     expect(mapDiscordError(discord(50013, 403))?.status).toBe(403);
     expect(mapDiscordError(discord(10008, 404))?.status).toBe(404);
     expect(mapDiscordError(discord(160004, 400))?.status).toBe(409);
-    expect(mapDiscordError(discord(50035, 400, "Invalid Form Body\nname: bad"))?.body).toEqual({
+    expect(
+      mapDiscordError(discord(50035, 400, "Invalid Form Body\nname: bad"))
+        ?.body,
+    ).toEqual({
       ok: false,
       error: "Discord rejected that: Invalid Form Body",
     });
@@ -249,16 +300,20 @@ describe("error mapping", () => {
   });
 
   it("leaves non-Discord errors (e.g. a Mongo duplicate key) alone", () => {
-    expect(mapDiscordError(Object.assign(new Error("dup"), { code: 11000 }))).toBeNull();
+    expect(
+      mapDiscordError(Object.assign(new Error("dup"), { code: 11000 })),
+    ).toBeNull();
     expect(mapDiscordError(new Error("boom"))).toBeNull();
   });
 
   it("runAgentAction wraps results and errors in the contract's shape", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    expect(await runAgentAction("t", async () => ({ messageId: "1" }))).toEqual({
-      status: 200,
-      body: { ok: true, messageId: "1" },
-    });
+    expect(await runAgentAction("t", async () => ({ messageId: "1" }))).toEqual(
+      {
+        status: 200,
+        body: { ok: true, messageId: "1" },
+      },
+    );
     expect(
       await runAgentAction("t", async () => {
         throw new ActionError(403, "nope");

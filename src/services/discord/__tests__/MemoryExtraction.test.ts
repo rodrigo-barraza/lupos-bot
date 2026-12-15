@@ -59,7 +59,10 @@ describe("buildMemoryParticipants", () => {
 });
 
 /** A guild channel whose @everyone permissions allow `viewChannel`. */
-function guildChannel(viewChannel: boolean, overrides: Record<string, unknown> = {}) {
+function guildChannel(
+  viewChannel: boolean,
+  overrides: Record<string, unknown> = {},
+) {
   const everyone = { id: "everyone-role" };
   const channel = {
     isDMBased: () => false,
@@ -76,11 +79,15 @@ function guildChannel(viewChannel: boolean, overrides: Record<string, unknown> =
 
 describe("isVisibleToEveryone", () => {
   it("is true for a channel @everyone can view", () => {
-    expect(isVisibleToEveryone(guildChannel(true) as unknown as Channel)).toBe(true);
+    expect(isVisibleToEveryone(guildChannel(true) as unknown as Channel)).toBe(
+      true,
+    );
   });
 
   it("is false for a private channel", () => {
-    expect(isVisibleToEveryone(guildChannel(false) as unknown as Channel)).toBe(false);
+    expect(isVisibleToEveryone(guildChannel(false) as unknown as Channel)).toBe(
+      false,
+    );
   });
 
   it("answers a thread by its parent", () => {
@@ -89,9 +96,16 @@ describe("isVisibleToEveryone", () => {
       isThread: () => true,
       parent: guildChannel(true),
     };
-    const privateParentThread = { ...publicParentThread, parent: guildChannel(false) };
-    expect(isVisibleToEveryone(publicParentThread as unknown as Channel)).toBe(true);
-    expect(isVisibleToEveryone(privateParentThread as unknown as Channel)).toBe(false);
+    const privateParentThread = {
+      ...publicParentThread,
+      parent: guildChannel(false),
+    };
+    expect(isVisibleToEveryone(publicParentThread as unknown as Channel)).toBe(
+      true,
+    );
+    expect(isVisibleToEveryone(privateParentThread as unknown as Channel)).toBe(
+      false,
+    );
   });
 
   it("never counts a private thread as public, even under a public channel", () => {
@@ -101,12 +115,16 @@ describe("isVisibleToEveryone", () => {
       type: ChannelType.PrivateThread,
       parent: guildChannel(true),
     };
-    expect(isVisibleToEveryone(privateThread as unknown as Channel)).toBe(false);
+    expect(isVisibleToEveryone(privateThread as unknown as Channel)).toBe(
+      false,
+    );
   });
 
   it("is false for DMs, orphaned threads, missing permission data and errors", () => {
     expect(isVisibleToEveryone(null)).toBe(false);
-    expect(isVisibleToEveryone({ isDMBased: () => true } as unknown as Channel)).toBe(false);
+    expect(
+      isVisibleToEveryone({ isDMBased: () => true } as unknown as Channel),
+    ).toBe(false);
     expect(
       isVisibleToEveryone({
         isDMBased: () => false,
@@ -116,7 +134,9 @@ describe("isVisibleToEveryone", () => {
     ).toBe(false);
     expect(
       isVisibleToEveryone(
-        guildChannel(true, { permissionsFor: () => null }) as unknown as Channel,
+        guildChannel(true, {
+          permissionsFor: () => null,
+        }) as unknown as Channel,
       ),
     ).toBe(false);
     expect(
@@ -158,7 +178,9 @@ describe("PrismService.extractMemories", () => {
         guildId: "g1",
         channelId: "c1",
         messages: [{ role: "user", content: "i moved to lisbon" }],
-        participants: [{ id: "111", username: "alice_01", displayName: "Alice" }],
+        participants: [
+          { id: "111", username: "alice_01", displayName: "Alice" },
+        ],
         sourceMessageId: "m1",
       },
     ]);

@@ -26,14 +26,8 @@ interface ArchiveRef {
   size: number;
 }
 
-interface ArchiveDocument {
-  attachments?: { url?: string; proxyURL?: string }[];
-  stickers?: { url?: string }[];
-  embeds?: {
-    image?: { url?: string; proxyURL?: string };
-    thumbnail?: { url?: string; proxyURL?: string };
-    video?: { proxyURL?: string };
-  }[];
+interface ArchiveDocument extends ArchivedMediaHolder {
+  messageSnapshots?: (ArchivedMediaHolder | undefined)[];
   [key: string]: unknown;
 }
 
@@ -88,6 +82,75 @@ function inferExtension(contentType: string | null, url: string) {
 // Prevents redundant MongoDB lookups within the same process lifetime.
 // Maps hash → archiveRef. Safe because hashes are immutable (CAS).
 const hashCache = new Map<string, ArchiveRef>();
+
+/** What carries archivable media: a message or a forwarded snapshot. */
+interface MediaHolder {
+  attachments?: { values(): Iterable<{ url?: string | null }>; size: number };
+  stickers?: { values(): Iterable<{ url?: string | null }>; size: number };
+  embeds?: readonly {
+    image?: { url?: string; proxyURL?: string } | null;
+    thumbnail?: { url?: string; proxyURL?: string } | null;
+    video?: { proxyURL?: string } | null;
+  }[];
+}
+
+function mediaUrlsOf(holder: MediaHolder): string[] {
+  const urls: string[] = [];
+  for (const attachment of holder.attachments?.values() ?? []) {
+    if (attachment.url) urls.push(attachment.url);
+  }
+  for (const sticker of holder.stickers?.values() ?? []) {
+    if (sticker.url) urls.push(sticker.url);
+  }
+  for (const embed of holder.embeds ?? []) {
+    for (const url of [
+      embed.image?.url,
+      embed.image?.proxyURL,
+      embed.thumbnail?.url,
+      embed.thumbnail?.proxyURL,
+      // Video proxy URLs are often playable media
+      embed.video?.proxyURL,
+    ]) {
+      if (url) urls.push(url);
+    }
+  }
+  return urls;
+}
+
+/** The archived document's media fields, a message's or a snapshot's. */
+interface ArchivedMediaHolder {
+  attachments?: { url?: string; proxyURL?: string }[];
+  stickers?: { url?: string }[];
+  embeds?: {
+    image?: { url?: string; proxyURL?: string };
+    thumbnail?: { url?: string; proxyURL?: string };
+    video?: { proxyURL?: string };
+  }[];
+}
+
+function rewriteHolderUrls(
+  holder: ArchivedMediaHolder,
+  rewrite: (url: string) => string,
+) {
+  for (const att of holder.attachments ?? []) {
+    if (att?.url) att.url = rewrite(att.url);
+    if (att?.proxyURL) att.proxyURL = rewrite(att.proxyURL);
+  }
+  for (const sticker of holder.stickers ?? []) {
+    if (sticker?.url) sticker.url = rewrite(sticker.url);
+  }
+  for (const embed of holder.embeds ?? []) {
+    if (embed.image?.url) embed.image.url = rewrite(embed.image.url);
+    if (embed.image?.proxyURL)
+      embed.image.proxyURL = rewrite(embed.image.proxyURL);
+    if (embed.thumbnail?.url)
+      embed.thumbnail.url = rewrite(embed.thumbnail.url);
+    if (embed.thumbnail?.proxyURL)
+      embed.thumbnail.proxyURL = rewrite(embed.thumbnail.proxyURL);
+    if (embed.video?.proxyURL)
+      embed.video.proxyURL = rewrite(embed.video.proxyURL);
+  }
+}
 
 const MediaArchivalService = {
   /**
@@ -274,30 +337,10 @@ const MediaArchivalService = {
     // ── Collect all archivable URLs ────────────────────────────────
     const urlsToArchive = new Set<string>();
 
-    // Attachments (images, GIFs, audio, files)
-    if (message.attachments?.size) {
-      for (const attachment of message.attachments.values()) {
-        if (attachment.url) urlsToArchive.add(attachment.url);
-      }
-    }
-
-    // Stickers
-    if (message.stickers?.size) {
-      for (const sticker of message.stickers.values()) {
-        if (sticker.url) urlsToArchive.add(sticker.url);
-      }
-    }
-
-    // Embeds — image, thumbnail, video
-    if (message.embeds?.length) {
-      for (const embed of message.embeds) {
-        if (embed.image?.url) urlsToArchive.add(embed.image.url);
-        if (embed.image?.proxyURL) urlsToArchive.add(embed.image.proxyURL);
-        if (embed.thumbnail?.url) urlsToArchive.add(embed.thumbnail.url);
-        if (embed.thumbnail?.proxyURL) urlsToArchive.add(embed.thumbnail.proxyURL);
-        // Video proxy URLs are often playable media
-        if (embed.video?.proxyURL) urlsToArchive.add(embed.video.proxyURL);
-      }
+    // Attachments, stickers and embed media, the message's and each
+    // forwarded snapshot's.
+    for (const holder of [message, ...(message.messageSnapshots?.values() ?? [])]) {
+      for (const url of mediaUrlsOf(holder)) urlsToArchive.add(url);
     }
 
     // Tenor GIFs in message content
@@ -368,30 +411,8 @@ const MediaArchivalService = {
 
     const rewrite = (url: string) => archiveMap[url]?.publicUrl || url;
 
-    // Attachments
-    if (document.attachments?.length) {
-      for (const att of document.attachments) {
-        if (att.url) att.url = rewrite(att.url);
-        if (att.proxyURL) att.proxyURL = rewrite(att.proxyURL);
-      }
-    }
-
-    // Stickers
-    if (document.stickers?.length) {
-      for (const sticker of document.stickers) {
-        if (sticker.url) sticker.url = rewrite(sticker.url);
-      }
-    }
-
-    // Embeds
-    if (document.embeds?.length) {
-      for (const embed of document.embeds) {
-        if (embed.image?.url) embed.image.url = rewrite(embed.image.url);
-        if (embed.image?.proxyURL) embed.image.proxyURL = rewrite(embed.image.proxyURL);
-        if (embed.thumbnail?.url) embed.thumbnail.url = rewrite(embed.thumbnail.url);
-        if (embed.thumbnail?.proxyURL) embed.thumbnail.proxyURL = rewrite(embed.thumbnail.proxyURL);
-        if (embed.video?.proxyURL) embed.video.proxyURL = rewrite(embed.video.proxyURL);
-      }
+    for (const holder of [document, ...(document.messageSnapshots ?? [])]) {
+      if (holder) rewriteHolderUrls(holder, rewrite);
     }
   },
 };

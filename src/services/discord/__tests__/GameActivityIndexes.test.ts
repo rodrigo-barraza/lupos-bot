@@ -29,7 +29,10 @@ function fakeCollection(
       toArray: async () => {
         const groups = new Map<string, GameDocument[]>();
         for (const document of [...docs].sort((a, b) => a._id - b._id)) {
-          groups.set(document.name, [...(groups.get(document.name) ?? []), document]);
+          groups.set(document.name, [
+            ...(groups.get(document.name) ?? []),
+            document,
+          ]);
         }
         return [...groups.entries()]
           .filter(([, group]) => group.length > 1)
@@ -40,7 +43,10 @@ function fakeCollection(
           }));
       },
     }),
-    updateOne: async (filter: { _id: number }, update: { $inc: { count: number } }) => {
+    updateOne: async (
+      filter: { _id: number },
+      update: { $inc: { count: number } },
+    ) => {
       const document = docs.find((candidate) => candidate._id === filter._id)!;
       document.count = (document.count ?? 0) + update.$inc.count;
     },
@@ -51,16 +57,25 @@ function fakeCollection(
     },
     indexes: async () => indexes,
     dropIndex: async (name: string) => {
-      indexes.splice(indexes.findIndex((index) => index.name === name), 1);
+      indexes.splice(
+        indexes.findIndex((index) => index.name === name),
+        1,
+      );
     },
-    createIndex: async (spec: Record<string, number>, options: { unique?: boolean } = {}) => {
+    createIndex: async (
+      spec: Record<string, number>,
+      options: { unique?: boolean } = {},
+    ) => {
       const name = `${Object.keys(spec)[0]}_${Object.values(spec)[0]}`;
       if (options.unique) {
         builds++;
-        if (builds === 1 && raceInOnFirstBuild) docs.push({ ...raceInOnFirstBuild });
+        if (builds === 1 && raceInOnFirstBuild)
+          docs.push({ ...raceInOnFirstBuild });
         const names = docs.map((document) => document.name);
         if (new Set(names).size !== names.length) {
-          throw Object.assign(new Error("E11000 duplicate key error"), { code: 11000 });
+          throw Object.assign(new Error("E11000 duplicate key error"), {
+            code: 11000,
+          });
         }
       }
       indexes.push({ name, unique: options.unique });
@@ -97,7 +112,9 @@ describe("ensureGameActivityIndexes", () => {
       { _id: 2, name: "Dota 2", count: 1 },
     ]);
 
-    expect(await ensureGameActivityIndexes(collection)).toEqual({ mergedDocuments: 1 });
+    expect(await ensureGameActivityIndexes(collection)).toEqual({
+      mergedDocuments: 1,
+    });
     expect(indexes).toContainEqual({ name: "name_1", unique: true });
     expect(indexes.map((index) => index.name)).toContain("count_-1");
   });
@@ -113,11 +130,16 @@ describe("ensureGameActivityIndexes", () => {
   });
 
   it("merges again when an upsert races a duplicate in before the build", async () => {
-    const { collection, docs } = fakeCollection([{ _id: 1, name: "Chess", count: 3 }], {
-      raceInOnFirstBuild: { _id: 9, name: "Chess", count: 1 },
-    });
+    const { collection, docs } = fakeCollection(
+      [{ _id: 1, name: "Chess", count: 3 }],
+      {
+        raceInOnFirstBuild: { _id: 9, name: "Chess", count: 1 },
+      },
+    );
 
-    expect(await ensureGameActivityIndexes(collection)).toEqual({ mergedDocuments: 1 });
+    expect(await ensureGameActivityIndexes(collection)).toEqual({
+      mergedDocuments: 1,
+    });
     expect(docs()).toEqual([{ _id: 1, name: "Chess", count: 4 }]);
   });
 });
