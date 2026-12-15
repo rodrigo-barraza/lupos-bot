@@ -577,7 +577,8 @@ function failJob(id: string, error: string) {
 // ─── POST /guild/rescrape ───────────────────────────────────────
 // Triggers a targeted rescrape of specific channels to refresh
 // embed data and other message fields in MongoDB.
-// Body: { guildId?, channelIds: ["..."], dateLimit?, forceUpdate? }
+// Body: { guildId?, channelIds?: ["..."] (every channel and thread when
+// left out), dateLimit?, forceUpdate? }
 
 router.post(
   "/guild/rescrape",
@@ -590,12 +591,10 @@ router.post(
         forceUpdate = false,
       } = req.body;
 
-      if (
-        !channelIds ||
-        !Array.isArray(channelIds) ||
-        channelIds.length === 0
-      ) {
-        return res.status(400).json({ error: "channelIds array is required" });
+      if (channelIds !== undefined && !Array.isArray(channelIds)) {
+        return res
+          .status(400)
+          .json({ error: "channelIds must be an array when given" });
       }
 
       const client = DiscordWrapper.getClient("lupos");
@@ -619,7 +618,7 @@ router.post(
       // Respond immediately with job ID for status polling
       res.json({
         ...job,
-        message: `Rescraping ${channelIds.length} channel(s) in the background${forceUpdate ? " (force update)" : ""}`,
+        message: `Rescraping ${channelIds ? `${channelIds.length} channel(s)` : "every channel and thread"} in the background${forceUpdate ? " (force update)" : ""}`,
         statusUrl: `/guild/rescrape/status?jobId=${job.id}`,
       });
 
@@ -633,7 +632,7 @@ router.post(
         .then((result: unknown) => {
           completeJob(job.id, result);
           console.log(
-            `[guild/rescrape] Completed rescrape of ${channelIds.length} channel(s)`,
+            `[guild/rescrape] Completed rescrape of ${channelIds ? `${channelIds.length} channel(s)` : "every channel and thread"}`,
           );
         })
         .catch((error: Error) => {

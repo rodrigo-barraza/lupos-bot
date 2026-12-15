@@ -31,7 +31,8 @@ vi.mock("#root/services/discord/transformers.ts", () => ({
   transformReaction: vi.fn(),
 }));
 
-const MessageArchive = (await import("../MessageArchive.ts")).default;
+const { default: MessageArchive, archiveUpdate } =
+  await import("../MessageArchive.ts");
 
 const CONTENT_FIELDS = [
   "content",
@@ -91,5 +92,65 @@ describe("saveMessageToMongo", () => {
     expect($set).toHaveProperty("content");
     expect($setOnInsert).not.toHaveProperty("content");
     expect($setOnInsert).not.toHaveProperty("contentWithheld");
+  });
+});
+
+describe("archiveUpdate", () => {
+  const document = {
+    id: "1558177010449129573",
+    content: "a third shooter",
+    components: [],
+    reactions: [],
+    member: { displayName: "Tall" },
+    author: { id: "1" },
+  };
+
+  it("refreshes content, components and member on an existing document, with no path in both operators", () => {
+    const update = archiveUpdate(message, document);
+    expect(update.$set).toMatchObject({
+      content: "a third shooter",
+      components: [],
+      member: { displayName: "Tall" },
+    });
+    expect(update.$setOnInsert).toEqual({
+      id: "1558177010449129573",
+      author: { id: "1" },
+    });
+    expect(update.$unset).toEqual({ contentWithheld: "" });
+  });
+
+  it("never writes withheld content, and marks only a new document", () => {
+    withheld.value = true;
+    const update = archiveUpdate(message, document, { replaceAll: true });
+    expect(update.$set).not.toHaveProperty("content");
+    expect(update.$set).toHaveProperty("author");
+    expect(update.$setOnInsert).toMatchObject({
+      content: "a third shooter",
+      contentWithheld: true,
+    });
+    expect(update).not.toHaveProperty("$unset");
+  });
+});
+
+describe("updateMessageInMongo with a partial edit", () => {
+  it("archives the fetched whole message, and nothing when the fetch fails", async () => {
+    const { mongo, updateOne } = fakeMongo();
+    const fetch = vi.fn(async () => message);
+    await MessageArchive.updateMessageInMongo(
+      { partial: true, fetch } as never,
+      mongo,
+    );
+    expect(fetch).toHaveBeenCalled();
+    expect(updateOne.mock.calls[0][2]).toEqual({ upsert: true });
+
+    const failed = fakeMongo();
+    await MessageArchive.updateMessageInMongo(
+      {
+        partial: true,
+        fetch: vi.fn(async () => Promise.reject(new Error())),
+      } as never,
+      failed.mongo,
+    );
+    expect(failed.updateOne).not.toHaveBeenCalled();
   });
 });

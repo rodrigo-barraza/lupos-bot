@@ -9,8 +9,17 @@
 // existing callers continue to work unchanged.
 // ============================================================
 
-import { ChannelType } from "discord.js";
-import type { Client, Message, TextChannel, MessageReaction } from "discord.js";
+import { ChannelType, Collection } from "discord.js";
+import type {
+  AnyThreadChannel,
+  Client,
+  Guild,
+  GuildTextBasedChannel,
+  Message,
+  MessageReaction,
+  PartialMessage,
+  TextChannel,
+} from "discord.js";
 import { MONGO_DB_NAME, EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
 import MediaArchivalService from "#root/services/MediaArchivalService.ts";
 import {
@@ -94,6 +103,110 @@ const CONTENT_FIELDS = [
   "poll",
   "messageSnapshots",
 ];
+
+/**
+ * Fields that change over a message's life: every write refreshes them,
+ * so a document first archived without its text gets it on the next save.
+ */
+const REFRESHED_FIELDS = [
+  ...CONTENT_FIELDS,
+  "mediaArchive",
+  "reactions",
+  "editedAt",
+  "editedTimestamp",
+  "pinned",
+  "member",
+];
+
+/**
+ * The one update every archive write uses. Refreshed fields go in `$set`
+ * (all fields with `replaceAll`), the rest only on insert, so the two never
+ * overlap. Content Discord withheld is never written over stored content:
+ * a new document is marked `contentWithheld`, and a readable copy clears it.
+ */
+export function archiveUpdate(
+  message: Message,
+  document: Record<string, unknown>,
+  { replaceAll = false }: { replaceAll?: boolean } = {},
+): Record<string, Record<string, unknown>> {
+  const withheld = isMessageContentWithheld(message);
+  const refreshed = replaceAll ? Object.keys(document) : REFRESHED_FIELDS;
+  const set: Record<string, unknown> = {};
+  for (const key of refreshed) {
+    if (!(key in document)) continue;
+    if (withheld && (CONTENT_FIELDS.includes(key) || key === "mediaArchive")) {
+      continue;
+    }
+    set[key] = document[key];
+  }
+  const insert: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(document)) {
+    if (!(key in set)) insert[key] = value;
+  }
+  if (withheld) insert.contentWithheld = true;
+  return {
+    ...(Object.keys(insert).length > 0 && { $setOnInsert: insert }),
+    $set: set,
+    ...(!withheld && { $unset: { contentWithheld: "" } }),
+  };
+}
+
+/** Parents whose threads hold messages: text, announcement, forum, media. */
+const THREAD_PARENT_TYPES = new Set([
+  ChannelType.GuildText,
+  ChannelType.GuildAnnouncement,
+  ChannelType.GuildForum,
+  ChannelType.GuildMedia,
+]);
+
+/**
+ * Every guild channel whose messages the live archive keeps: text-based
+ * channels (text, announcement, voice and stage chat) and threads, active
+ * and archived. Archived threads are walked newest first and stop at
+ * `since`, since a thread archived before it has no message after it.
+ */
+async function archivableChannels(
+  guild: Guild,
+  since: Date | null,
+): Promise<Collection<string, GuildTextBasedChannel>> {
+  const channels = new Collection<string, GuildTextBasedChannel>();
+  for (const channel of guild.channels.cache.values()) {
+    if (channel.isTextBased() && !channel.isThread()) {
+      channels.set(channel.id, channel);
+    }
+  }
+  const active = await guild.channels.fetchActiveThreads().catch(() => null);
+  for (const thread of active?.threads.values() ?? []) {
+    channels.set(thread.id, thread);
+  }
+  for (const parent of guild.channels.cache.values()) {
+    if (!THREAD_PARENT_TYPES.has(parent.type) || !("threads" in parent)) {
+      continue;
+    }
+    for (const type of ["public", "private"] as const) {
+      let before: AnyThreadChannel | undefined;
+      for (;;) {
+        const page = await parent.threads
+          .fetchArchived({ type, before, limit: 100 })
+          .catch(() => null);
+        if (!page || page.threads.size === 0) break;
+        let reachedSince = false;
+        for (const thread of page.threads.values() as Iterable<AnyThreadChannel>) {
+          const archivedAt = thread.archiveTimestamp ?? 0;
+          if (since && archivedAt < since.getTime()) {
+            reachedSince = true;
+            continue;
+          }
+          channels.set(thread.id, thread);
+        }
+        if (!page.hasMore || reachedSince) break;
+        before = page.threads.last();
+        if (!before) break;
+      }
+    }
+  }
+  return channels;
+}
 
 const MessageArchive = {
   // Fetches and saves all messages from a Discord server to MongoDB.
@@ -234,9 +347,7 @@ const MessageArchive = {
     }
 
     // ── Channel filtering ───────────────────────────────────────────
-    let textChannels = guild.channels.cache.filter(
-      (channel) => channel.type === ChannelType.GuildText,
-    );
+    let textChannels = await archivableChannels(guild, limitDate);
 
     // Filter by specific channel IDs if provided (takes precedence)
     if (channelIds && Array.isArray(channelIds) && channelIds.length > 0) {
@@ -253,9 +364,12 @@ const MessageArchive = {
       Array.isArray(categoryIds) &&
       categoryIds.length > 0
     ) {
-      textChannels = textChannels.filter(
-        (channel) => channel.parentId && categoryIds.includes(channel.parentId),
-      );
+      textChannels = textChannels.filter((channel) => {
+        const categoryId = channel.isThread()
+          ? channel.parent?.parentId
+          : channel.parentId;
+        return Boolean(categoryId && categoryIds.includes(categoryId));
+      });
       console.log(
         `[CATEGORIES] Filtering to ${categoryIds.length} category/ies — ${textChannels.size} channel(s) matched`,
       );
@@ -278,7 +392,9 @@ const MessageArchive = {
       );
     }
 
-    console.log(`[CHANNELS] ${textChannels.size} text channel(s) to process`);
+    console.log(
+      `[CHANNELS] ${textChannels.size} channel(s) and thread(s) to process`,
+    );
 
     // ── Statistics ──────────────────────────────────────────────────
     let totalMessagesSaved = 0;
@@ -294,7 +410,10 @@ const MessageArchive = {
         return { saved: 0, duplicates: 0, errors: 0, _lastDate: "" };
       }
 
-      const documents: Record<string, unknown>[] = [];
+      const documents: {
+        message: Message;
+        document: Record<string, unknown>;
+      }[] = [];
       let transformErrorCount = 0;
 
       for (const message of messages) {
@@ -317,7 +436,7 @@ const MessageArchive = {
             }
           }
 
-          documents.push(document);
+          documents.push({ message, document });
         } catch (transformError: unknown) {
           console.error(
             `  [ERROR] Failed to transform message ${message.id}: ${errorMessage(transformError)}`,
@@ -331,83 +450,15 @@ const MessageArchive = {
       }
 
       try {
-        const bulkOps = documents.map((document) => {
-          // Force update mode: overwrite entire document (for rescraping)
-          if (forceUpdate) {
-            return {
-              updateOne: {
-                filter: { id: document.id },
-                update: { $set: document },
-                upsert: true,
-              },
-            };
-          }
-
-          // Normal mode: only insert new, backfill dynamic fields on existing
-          const backfill = {
-            // Reactions, embeds, attachments, and content can all change
-            // after initial scrape — always update to latest values.
-            reactions: document.reactions,
-            embeds: document.embeds,
-            attachments: document.attachments,
-            content: document.content,
-            cleanContent: document.cleanContent,
-            editedAt: document.editedAt,
-            editedTimestamp: document.editedTimestamp,
-            pinned: document.pinned,
-            "member.displayHexColor":
-              (document.member as Record<string, unknown> | undefined)
-                ?.displayHexColor || null,
-            "member.displayName":
-              (document.member as Record<string, unknown> | undefined)
-                ?.displayName || null,
-            "member.avatar":
-              (document.member as Record<string, unknown> | undefined)
-                ?.avatar || null,
-            // Enhanced Role Styles (gradient/holographic) — always update to latest
-            ...((document.member as Record<string, unknown> | undefined)
-              ?.roleColors
-              ? {
-                  "member.roleColors": (
-                    document.member as Record<string, unknown>
-                  ).roleColors,
-                }
-              : { "member.roleColors": null }),
-          };
-
-          // Clone for $setOnInsert and strip backfill paths to avoid conflict
-          const insertDoc = { ...document };
-          delete insertDoc.reactions;
-          delete insertDoc.embeds;
-          delete insertDoc.attachments;
-          delete insertDoc.content;
-          delete insertDoc.cleanContent;
-          delete insertDoc.editedAt;
-          delete insertDoc.editedTimestamp;
-          delete insertDoc.pinned;
-          if (insertDoc.member) {
-            const memberObj = insertDoc.member as Record<string, unknown>;
-            const {
-              displayHexColor: _dhc,
-              displayName: _dn,
-              avatar: _av,
-              roleColors: _rc,
-              ...restMember
-            } = memberObj;
-            insertDoc.member = restMember;
-          }
-
-          return {
-            updateOne: {
-              filter: { id: document.id },
-              update: {
-                $setOnInsert: insertDoc,
-                $set: backfill,
-              },
-              upsert: true,
-            },
-          };
-        });
+        const bulkOps = documents.map(({ message, document }) => ({
+          updateOne: {
+            filter: { id: document.id },
+            update: archiveUpdate(message, document, {
+              replaceAll: forceUpdate,
+            }),
+            upsert: true,
+          },
+        }));
 
         const result = await collection.bulkWrite(bulkOps, { ordered: false });
 
@@ -485,7 +536,6 @@ const MessageArchive = {
 
       // Use checkpoint (auto or explicit) if available
       let lastId = resumeMap.get(channel.id) || null;
-      const startedFromCheckpoint = Boolean(lastId);
 
       // Bounds (unix ms) of the window actually scanned this run — used to
       // restrict the orphan-cleanup query below so messages outside the
@@ -663,7 +713,9 @@ const MessageArchive = {
       // dateLimit or resume checkpoint restricted the scan, messages outside
       // the window were never fetched and must not be treated as orphans.
       const needsLowerBound = !reachedHistoryStart;
-      const needsUpperBound = startedFromCheckpoint;
+      // Always bounded above: a message posted after the newest page was
+      // fetched is in the archive but was never seen on this scan.
+      const needsUpperBound = true;
       const scannedNothing =
         newestScannedTimestamp === null || oldestScannedTimestamp === null;
       if ((needsLowerBound || needsUpperBound) && scannedNothing) {
@@ -1167,49 +1219,22 @@ const MessageArchive = {
       }
     }
 
-    // Dynamic fields that can change over a message's lifetime.
-    // These use $set so they stay current even if the document already exists.
-    const dynamicFields: Record<string, unknown> = {
-      reactions: messageObject.reactions,
-      embeds: messageObject.embeds,
-      attachments: messageObject.attachments,
-      content: messageObject.content,
-      cleanContent: messageObject.cleanContent,
-      editedAt: messageObject.editedAt,
-      editedTimestamp: messageObject.editedTimestamp,
-      pinned: messageObject.pinned,
-      member: messageObject.member,
-    };
-
-    // Withheld content is empty, not edited away: a new document records
-    // it as withheld (a rescrape after access returns can fill it in), an
-    // existing one keeps the content it already has.
-    const contentWithheld = isMessageContentWithheld(message);
-    if (contentWithheld) {
-      for (const key of CONTENT_FIELDS) delete dynamicFields[key];
-    }
-
-    // Clone for $setOnInsert and strip dynamic paths to avoid conflict
-    const insertDoc = { ...messageObject };
-    for (const key of Object.keys(dynamicFields)) {
-      delete insertDoc[key];
-    }
-    if (contentWithheld) insertDoc.contentWithheld = true;
-
     await collection.updateOne(
       { id: messageObject.id },
-      {
-        $setOnInsert: insertDoc,
-        $set: dynamicFields,
-      },
+      archiveUpdate(message, messageObject),
       { upsert: true },
     );
   },
   async updateMessageInMongo(
-    message: Message,
+    edited: Message | PartialMessage,
     mongo: import("mongodb").MongoClient,
     collectionName: string = "Messages",
   ) {
+    // An uncached edit arrives partial: archive the whole message or nothing.
+    const message = edited.partial
+      ? await edited.fetch().catch(() => null)
+      : edited;
+    if (!message) return;
     const db = mongo.db(MONGO_DB_NAME);
     const collection = db.collection(collectionName);
     const messageObject = transformMessageRoot(message);
@@ -1230,15 +1255,11 @@ const MessageArchive = {
       }
     }
 
-    // An edit whose content Discord withheld would blank the archived copy.
-    if (isMessageContentWithheld(message)) {
-      for (const key of CONTENT_FIELDS) delete messageObject[key];
-    }
-
+    // An edit whose create was missed is archived whole.
     await collection.updateOne(
       { id: messageObject.id },
-      { $set: messageObject },
-      { upsert: false },
+      archiveUpdate(message, messageObject, { replaceAll: true }),
+      { upsert: true },
     );
   },
   /**

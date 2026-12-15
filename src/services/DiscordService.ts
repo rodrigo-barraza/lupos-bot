@@ -493,10 +493,11 @@ async function replyMessage(
     if (delivered) {
       if (steering) steering.delivered = true;
       statusTracker.finishSuccess();
-      await recordReplyMetrics(localMongo, message as Message).catch((error: unknown) =>
-        console.warn(
-          `📉 [DiscordService] Reply metrics for ${(message as Message).id} not recorded: ${String(error)}`,
-        ),
+      await recordReplyMetrics(localMongo, message as Message).catch(
+        (error: unknown) =>
+          console.warn(
+            `📉 [DiscordService] Reply metrics for ${(message as Message).id} not recorded: ${String(error)}`,
+          ),
       );
     } else {
       statusTracker.finishCancelled();
@@ -1012,7 +1013,7 @@ async function luposOnReadyRescrapeChannels(
     dateLimit?: string;
   },
 ) {
-  const guilds = guildIds || [DISCORD_GUILDS.whitemane];
+  const guilds = guildIds || [...client.guilds.cache.keys()];
   const limit = dateLimit || "2025-01-01";
 
   for (const guildId of guilds) {
@@ -1705,10 +1706,7 @@ async function luposOnMessageUpdateCloneMessage(
   oldMessage: Message | PartialMessage,
   newMessage: Message | PartialMessage,
 ) {
-  await DiscordUtilityService.updateMessageInMongo(
-    newMessage as Message,
-    localMongo,
-  );
+  await DiscordUtilityService.updateMessageInMongo(newMessage, localMongo);
 }
 
 async function luposOnMessageUpdate(
