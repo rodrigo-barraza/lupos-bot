@@ -119,12 +119,12 @@ function mediaUrlsOf(holder: MediaHolder): string[] {
 
 /** The archived document's media fields, a message's or a snapshot's. */
 interface ArchivedMediaHolder {
-  attachments?: { url?: string; proxyURL?: string }[];
-  stickers?: { url?: string }[];
+  attachments?: ({ url?: string; proxyURL?: string } | undefined)[];
+  stickers?: ({ url?: string } | undefined)[];
   embeds?: {
-    image?: { url?: string; proxyURL?: string };
-    thumbnail?: { url?: string; proxyURL?: string };
-    video?: { proxyURL?: string };
+    image?: { url?: string; proxyURL?: string } | null;
+    thumbnail?: { url?: string; proxyURL?: string } | null;
+    video?: { proxyURL?: string } | null;
   }[];
 }
 

@@ -602,7 +602,10 @@ router.post(
           error: "channelIds must be a non-empty array of ids when given",
         });
       }
-      if (Number.isNaN(new Date(dateLimit).getTime())) {
+      if (
+        typeof dateLimit !== "string" ||
+        Number.isNaN(new Date(dateLimit).getTime())
+      ) {
         return res.status(400).json({ error: "dateLimit is not a date" });
       }
       if (typeof forceUpdate !== "boolean") {

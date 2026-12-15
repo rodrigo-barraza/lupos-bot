@@ -239,11 +239,17 @@ async function archivedThreads(
         const reachedSince =
           byArchiveTime && threads.some((thread) => !isRecent(thread));
         const last = threads.at(-1);
-        if (!page.hasMore || reachedSince || !last || last === before) break;
+        if (!page.hasMore || reachedSince || !last || last.id === before?.id) {
+          break;
+        }
         before = last;
       }
     } catch (error: unknown) {
       if (type === "private" && fetchAll) {
+        // Without Manage Threads only joined private threads can be listed.
+        console.warn(
+          `[CHANNELS] Private threads of #${parent.name} not listed whole (${errorMessage(error)}): listing joined ones`,
+        );
         listings.push({ type: "private", fetchAll: false });
         continue;
       }
@@ -781,6 +787,14 @@ const MessageArchive = {
           if (needsLowerBound && oldestScannedTimestamp !== null) {
             createdTimestampRange.$gte = oldestScannedTimestamp;
           }
+          // Nothing before the date limit was written, so nothing before it
+          // is judged either.
+          if (limitDate) {
+            createdTimestampRange.$gte = Math.max(
+              createdTimestampRange.$gte ?? 0,
+              limitDate.getTime(),
+            );
+          }
           if (needsUpperBound && newestScannedTimestamp !== null) {
             createdTimestampRange.$lte = newestScannedTimestamp;
           }
@@ -1055,6 +1069,9 @@ const MessageArchive = {
             { "attachments.0": { $exists: true } },
             { "stickers.0": { $exists: true } },
             { "embeds.0": { $exists: true } },
+            { "messageSnapshots.attachments.0": { $exists: true } },
+            { "messageSnapshots.stickers.0": { $exists: true } },
+            { "messageSnapshots.embeds.0": { $exists: true } },
           ],
         },
       ],
@@ -1150,6 +1167,7 @@ const MessageArchive = {
                   attachments: freshDoc.attachments,
                   stickers: freshDoc.stickers,
                   embeds: freshDoc.embeds,
+                  messageSnapshots: freshDoc.messageSnapshots,
                 },
               },
             );
