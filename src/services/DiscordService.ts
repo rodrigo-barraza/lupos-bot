@@ -1,4 +1,8 @@
 import { confirmReactionOnly } from "#root/services/discord/ReactionOnlyReply.ts";
+import {
+  type ImageRules,
+  recordImageRules,
+} from "#root/services/discord/ImageRules.ts";
 import { NO_PING } from "#root/services/discord/ReplyDelivery.ts";
 import BotSettingsService from "#root/services/BotSettingsService.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
@@ -162,6 +166,33 @@ const mode = args.find((arg: string) => arg.startsWith("mode="))?.split("=")[1];
  * any posted media so its URL handles stay reachable for follow-up
  * tool chains (rotate/trim/remix) without re-processing the message.
  */
+/**
+ * Keep the in-world rules of the picture this reply posted, keyed to the
+ * message that carries it. Fire-and-forget: a failed write loses the
+ * rules of one picture, never the reply.
+ */
+function keepPostedImageRules(
+  mongo: import("mongodb").MongoClient,
+  sentMessages: Message[],
+  rules: ImageRules | null,
+  imageBytes: Buffer | null,
+  parentMessageIds: string[],
+): void {
+  if (!rules) return;
+  const carrier = sentMessages.find((sentMessage) =>
+    sentMessage.attachments?.some((attachment) =>
+      Boolean(attachment.contentType?.startsWith("image/")),
+    ),
+  );
+  if (!carrier) return;
+  recordImageRules(mongo, carrier, rules, imageBytes, parentMessageIds).catch(
+    (error: unknown) =>
+      console.warn(
+        `⚠️ [DiscordService] Could not keep image rules for ${carrier.id}: ${(error as Error)?.message ?? error}`,
+      ),
+  );
+}
+
 function recordSessionReplyPosts(
   channelId: string,
   sentMessages: Message[],
@@ -400,6 +431,8 @@ async function replyMessage(
     videoUrl,
     imageUrl,
     imagePrompt,
+    imageRules,
+    imageRuleParentIds,
     passed,
     reactionOnly,
   } = await buildAndGenerateReply({
@@ -551,6 +584,13 @@ ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.get
       { ambient: replyMode === "ambient" },
     );
     recordSessionReplyPosts(sessionChannelId, sentMessages);
+    keepPostedImageRules(
+      localMongo,
+      sentMessages,
+      imageRules ?? null,
+      generatedImage as Buffer | null,
+      imageRuleParentIds ?? [],
+    );
     if (steering) steering.delivered = true;
     // Reply landed — replace the live status with the persistent recap.
     statusTracker.finishSuccess();

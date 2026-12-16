@@ -46,6 +46,14 @@ import {
   hasBotSelfPortraitRegex,
 } from "#root/services/discord/ImageIntent.ts";
 import {
+  type ImageRules,
+  type ImageRulesRecord,
+  imageRulesContext,
+  rulesForMessages,
+  rulesForUploads,
+  rulesFromToolResults,
+} from "#root/services/discord/ImageRules.ts";
+import {
   displayNameOf,
   extractEmojisFromAllMessage,
   splitEmojiNameAndId,
@@ -677,6 +685,10 @@ export interface GeneratedReply {
   videoUrl: string | null;
   imageUrl: string | null;
   imagePrompt: string | null;
+  /** The in-world rules the posted picture keeps (ImageRules). */
+  imageRules?: ImageRules | null;
+  /** The ruled pictures' messages this turn's picture was drawn from. */
+  imageRuleParentIds?: string[];
   /**
    * An ambient turn chose silence ([[pass]]): post nothing. The channel
    * session was not committed.
@@ -828,6 +840,10 @@ export async function buildAndGenerateReply({
   let videoUrl: string | null = null;
   let imageUrl: string | null = null;
   let imagePrompt: string | null = null;
+  // Messages whose ruled pictures this turn draws on (replied-to, chain,
+  // re-uploaded files), and the rules its new picture keeps.
+  let imageRuleRecords: ImageRulesRecord[] = [];
+  let imageRules: ImageRules | null = null;
   // The trigger's custom emojis ride as reference images with SMALL
   // captions. Started now, awaited where they are added below — the
   // captions don't depend on anything in between.
@@ -1534,16 +1550,35 @@ export async function buildAndGenerateReply({
 
     // Remix chains: the pictures further up the reply chain ride along
     // too, so a remix of a remix can combine every image of the gag.
+    const ruledSourceIds: string[] = message.reference?.messageId
+      ? [message.reference.messageId]
+      : [];
     if (cachedMessageReference) {
       for (const chainImage of await earlierChainImages(
         cachedMessageReference as Message,
         bot.id,
         recentMessages,
       )) {
+        ruledSourceIds.push(chainImage.messageId);
         if (imageUrls.includes(chainImage.url)) continue;
         imageLabels.push(chainImage.label);
         imageUrls.push(chainImage.url);
       }
+    }
+
+    // A picture with in-world rules keeps them through every edit: found
+    // by the message that carried it, or by its exact file uploaded again.
+    try {
+      imageRuleRecords = [
+        ...(await rulesForMessages(localMongo, ruledSourceIds)),
+        ...(hasImageAttachments
+          ? await rulesForUploads(localMongo, message as Message)
+          : []),
+      ];
+    } catch (error: unknown) {
+      console.warn(
+        `⚠️ [PromptBuilder] Image rules lookup failed: ${(error as Error)?.message ?? error}`,
+      );
     }
 
     // Caption attached/replied images and add descriptions to the message
@@ -1768,6 +1803,8 @@ export async function buildAndGenerateReply({
       aprilFoolsMode: APRIL_FOOLS_MODE,
       platformContext,
     };
+    const turnImageRules = imageRulesContext(imageRuleRecords, messageText);
+    if (turnImageRules) agentContext.imageRules = turnImageRules;
 
     // Clock Crew context — if this is the Clock Crew guild, build the
     // clocks list for injection into the persona. The persona identity
@@ -2082,6 +2119,7 @@ export async function buildAndGenerateReply({
       imagePrompt = extractGenerateImagePrompt(
         agentResponse.toolCalls as unknown[] | undefined,
       );
+      imageRules = rulesFromToolResults(agentResponse.toolResults);
     }
 
     // Extract any generated audio from the agent response
@@ -2172,5 +2210,9 @@ export async function buildAndGenerateReply({
     videoUrl: videoUrl ?? null,
     imageUrl: imageUrl ?? null,
     imagePrompt,
+    imageRules,
+    imageRuleParentIds: [
+      ...new Set(imageRuleRecords.map((record) => record.messageId)),
+    ],
   };
 }

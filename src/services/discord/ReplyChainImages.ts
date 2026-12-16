@@ -17,6 +17,8 @@ import { REPLY_CHAIN_DEPTH } from "#root/services/discord/ConversationExtractor.
 export interface ChainImage {
   url: string;
   label: string;
+  /** The message that carried the picture, so its rules can be found. */
+  messageId: string;
 }
 
 /** A message's first still picture: an image attachment, else an embed's. */
@@ -83,6 +85,7 @@ export async function earlierChainImages(
         : `posted by ${link.member?.displayName ?? link.author?.username ?? "someone"}`;
     images.push({
       url,
+      messageId: link.id,
       label: `EARLIER IN THE REPLY CHAIN (${step} ${step === 1 ? "link" : "links"} above the replied-to message, ${whose})`,
     });
   }
