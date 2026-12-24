@@ -25,7 +25,11 @@ import type {
   User,
 } from "discord.js";
 import { replyChunks } from "#root/services/DiscordUtilityService.ts";
-import { mayBeRepeated } from "#root/services/discord/ChannelVisibility.ts";
+import {
+  mayBeRepeated,
+  threadParentId,
+} from "#root/services/discord/ChannelVisibility.ts";
+import { isGone } from "#root/services/discord/ReadErrors.ts";
 
 // Discord's limits on embeds.
 const FIELD_LIMIT = 1024;
@@ -205,7 +209,11 @@ export interface HighlightQuote extends MediaSource {
   content: string | null;
   url: string;
   /** The message quoted; null for a forward, which holds its own copy. */
-  source: { messageId: string; channelId: string } | null;
+  source: {
+    messageId: string;
+    channelId: string;
+    parentChannelId: string | null;
+  } | null;
 }
 
 /**
@@ -237,13 +245,19 @@ export async function readQuote(
     );
     if (parent.system) return null;
     const { content, attachments, stickers, url } = parent;
-    const source = { messageId: parent.id, channelId: reference.channelId };
+    const source = {
+      messageId: parent.id,
+      channelId: channel.id,
+      parentChannelId: threadParentId(channel),
+    };
     const label = "Replying To";
     return { label, content, attachments, stickers, url, source };
   } catch (error: unknown) {
-    console.warn(
-      `[HighlightCard] Posting ${message.id} without the message it answers: ${(error as Error).message}`,
-    );
+    if (!isGone(error)) {
+      console.warn(
+        `[HighlightCard] Posting ${message.id} without the message it answers: ${(error as Error).message}`,
+      );
+    }
     return null;
   }
 }

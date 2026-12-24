@@ -7,33 +7,57 @@
 // twice.
 // ============================================================
 
+import { Constants, MessageReferenceType } from "discord.js";
 import type { Collection } from "mongodb";
 import MongoService from "#root/services/MongoService.ts";
 
-export interface HighlightPost {
+/** Where the quoted message stands; all null when a card quotes nothing. */
+export interface QuotePlace {
+  quotedMessageId: string | null;
+  quotedChannelId: string | null;
+  quotedParentChannelId: string | null;
+}
+
+export interface HighlightPost extends QuotePlace {
   /** The highlighted message, and the card about it. */
   messageId: string;
   highlightMessageId: string;
   guildId: string;
   channelId: string;
-  /** The message the card quotes, and where that stands. */
-  quotedMessageId: string | null;
-  quotedChannelId: string | null;
+  /** The channel a thread hangs under; null when the message is in none. */
+  parentChannelId: string | null;
+  /** It shows something deleted, and waits to be drawn again or removed. */
+  outdated?: boolean;
 }
 
-/** What a deletion names, and where a card holds its id. */
+/** Cards older than this memory of places have none of it. */
+export type StoredPost = Omit<
+  HighlightPost,
+  keyof QuotePlace | "parentChannelId"
+> &
+  Partial<HighlightPost>;
+
+/**
+ * Where a card holds the id a deletion names. A thread and the message it
+ * began with share one, so the two kinds are never mixed.
+ */
 const FIELDS = {
-  message: { shown: "messageId", quoted: "quotedMessageId" },
-  channel: { shown: "channelId", quoted: "quotedChannelId" },
+  message: ["messageId", "quotedMessageId"],
+  channel: [
+    "channelId",
+    "parentChannelId",
+    "quotedChannelId",
+    "quotedParentChannelId",
+  ],
 } as const;
 export type DeletedKind = keyof typeof FIELDS;
 
 /** Cards Mongo did not take: without these they would be posted again. */
 const unsaved = new Map<string, HighlightPost>();
 
-function collection(): Collection<HighlightPost> {
+function collection(): Collection<StoredPost> {
   const db = MongoService.getDb("local");
-  return db.collection<HighlightPost>("HighlightPosts");
+  return db.collection<StoredPost>("HighlightPosts");
 }
 
 /** Every reaction and every deletion on the server asks by these two. */
@@ -44,31 +68,19 @@ export async function ensureHighlightIndexes(): Promise<void> {
 
 export async function findHighlight(
   messageId: string,
-): Promise<HighlightPost | null> {
+): Promise<StoredPost | null> {
   return unsaved.get(messageId) ?? collection().findOne({ messageId });
-}
-
-/** The cards that show, or quote, any of these messages or channels. */
-export async function findHighlightsAbout(
-  kind: DeletedKind,
-  how: "shown" | "quoted",
-  ids: string[],
-): Promise<HighlightPost[]> {
-  const field = FIELDS[kind][how];
-  const stored = await collection()
-    .find({ [field]: { $in: ids } })
-    .toArray();
-  const kept = [...unsaved.values()].filter((post) =>
-    ids.includes(post[field] ?? ""),
-  );
-  return [...stored, ...kept];
 }
 
 export async function saveHighlight(post: HighlightPost): Promise<void> {
   try {
     await collection().updateOne(
       { messageId: post.messageId },
-      { $set: post, $setOnInsert: { createdAt: new Date() } },
+      {
+        $set: post,
+        $unset: { outdated: "" },
+        $setOnInsert: { createdAt: new Date() },
+      },
       { upsert: true },
     );
     unsaved.delete(post.messageId);
@@ -83,4 +95,89 @@ export async function saveHighlight(post: HighlightPost): Promise<void> {
 export async function forgetHighlight(messageId: string): Promise<void> {
   unsaved.delete(messageId);
   await collection().deleteOne({ messageId });
+}
+
+export async function listHighlights(): Promise<StoredPost[]> {
+  return collection().find().toArray();
+}
+
+// ─── What was deleted ───────────────────────────────────────────
+
+/**
+ * Marks the cards that show or quote any of these messages, or anything
+ * from these channels and the threads under them. The mark outlasts a
+ * restart. Returns whether there are any.
+ */
+export async function markOutdated(
+  kind: DeletedKind,
+  ids: string[],
+): Promise<boolean> {
+  const fields = FIELDS[kind];
+  const { matchedCount } = await collection().updateMany(
+    { $or: fields.map((field) => ({ [field]: { $in: ids } })) },
+    { $set: { outdated: true } },
+  );
+  const kept = [...unsaved.values()].filter((post) =>
+    fields.some((field) => ids.includes(post[field] ?? "")),
+  );
+  for (const post of kept) post.outdated = true;
+  return matchedCount + kept.length > 0;
+}
+
+export async function findOutdated(): Promise<StoredPost[]> {
+  const stored = await collection().find({ outdated: true }).toArray();
+  return [...stored, ...[...unsaved.values()].filter((post) => post.outdated)];
+}
+
+// ─── Cards older than this memory of places ─────────────────────
+
+/** Where the archive says the highlighted message and its quote stand. */
+export async function readArchivedPlaces({
+  messageId,
+  channelId,
+}: StoredPost): Promise<QuotePlace & Pick<HighlightPost, "parentChannelId">> {
+  const message = await MongoService.getDb("local")
+    .collection("Messages")
+    .findOne(
+      { id: messageId },
+      { projection: { _id: 0, channel: 1, reference: 1 } },
+    );
+  // Any other channel's parent is its category.
+  const parentChannelId: string | null = Constants.ThreadChannelTypes.includes(
+    message?.channel?.type,
+  )
+    ? message!.channel.parentId
+    : null;
+  const reference = message?.reference;
+  // A forward holds its own copy of what it shows.
+  const isReply =
+    reference?.messageId && reference.type !== MessageReferenceType.Forward;
+  const quotedChannelId: string | null = isReply ? reference.channelId : null;
+  return {
+    parentChannelId,
+    quotedMessageId: isReply ? reference.messageId : null,
+    quotedChannelId,
+    quotedParentChannelId:
+      quotedChannelId === channelId ? parentChannelId : null,
+  };
+}
+
+/**
+ * Fills the places in where a card has none, so that deletions find old
+ * cards, too. Each is looked up once, whatever the archive says about it.
+ */
+export async function rememberArchivedPlaces(): Promise<void> {
+  const unknown = { quotedMessageId: { $exists: false } };
+  const posts = await collection().find(unknown).toArray();
+  for (const post of posts) {
+    await collection().updateOne(
+      { messageId: post.messageId, ...unknown },
+      { $set: await readArchivedPlaces(post) },
+    );
+  }
+  if (posts.length > 0) {
+    console.log(
+      `[HighlightPosts] Looked up what ${posts.length} older card(s) quote`,
+    );
+  }
 }
