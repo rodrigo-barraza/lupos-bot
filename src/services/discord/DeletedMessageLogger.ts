@@ -96,7 +96,7 @@ async function markDeleted(
     const marked = await markMessagesDeleted(mongo, messageIds);
     if (marked > 0) {
       console.log(
-        `🗑️ [DeletedMessageLogger] Soft-deleted ${marked === 1 ? `message ${messageIds[0]}` : `${marked} messages`} in MongoDB`,
+        `🗑️ [DeletedMessageLogger] Soft-deleted ${messageIds.length === 1 ? `message ${messageIds[0]}` : `${marked} of ${messageIds.length} messages`} in MongoDB`,
       );
     }
   } catch (dbError: unknown) {

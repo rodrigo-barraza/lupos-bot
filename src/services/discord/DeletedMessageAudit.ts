@@ -7,7 +7,7 @@
 // counted and posted as one summary.
 // ============================================================
 
-import { EmbedBuilder } from "discord.js";
+import { EmbedBuilder, embedLength } from "discord.js";
 import type { Client, Message, TextChannel } from "discord.js";
 import type { Document, MongoClient } from "mongodb";
 import config from "#root/config.ts";
@@ -17,6 +17,9 @@ import { errorMessage } from "#root/services/discord/errors.ts";
 import utilities from "#root/utilities.ts";
 
 const DELETED_COLOR = 0xed4245; // Discord red color
+
+/** What Discord takes of text in the embeds of one message together. */
+const MESSAGE_EMBED_TEXT_LIMIT = 6000;
 
 /** Deletions shown in full before a burst is summarised... */
 export const ENTRY_ALLOWANCE = 10;
@@ -252,6 +255,18 @@ function addStickers(embed: EmbedBuilder, stickers: DeletedSticker[]): void {
   if (!embed.data.image && stickers[0].url) embed.setImage(stickers[0].url);
 }
 
+/**
+ * Shorten the message's own words by what the whole entry is too long: the
+ * other parts are bounded far below the limit.
+ */
+function fitToMessage(embed: EmbedBuilder): void {
+  const { description = "" } = embed.data;
+  const excess = embedLength(embed.data) - MESSAGE_EMBED_TEXT_LIMIT;
+  if (excess > 0) {
+    embed.setDescription(clip(description, description.length - excess));
+  }
+}
+
 async function post(client: Client, embeds: EmbedBuilder[]): Promise<void> {
   const channel = DiscordUtilityService.getChannelById(
     client,
@@ -328,6 +343,7 @@ const DeletedMessageAudit = {
     }
     const images = addAttachments(embed, deleted.attachments, messageURL);
     addStickers(embed, deleted.stickers);
+    fitToMessage(embed);
     await post(client, [embed, ...images]);
   },
 };

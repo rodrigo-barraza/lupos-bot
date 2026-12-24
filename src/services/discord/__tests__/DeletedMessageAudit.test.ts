@@ -2,6 +2,7 @@
 // copy when this process no longer holds the message. A purge is a number,
 // not a flood of posts.
 
+import { embedLength } from "discord.js";
 import { fakeArchive } from "#root/services/__tests__/support/fakeArchive.ts";
 
 vi.mock("#root/config.ts", () => ({
@@ -12,11 +13,12 @@ vi.mock("#root/config.ts", () => ({
   },
 }));
 const send = vi.hoisted(() => vi.fn(async (_post: unknown) => ({})));
+const channels = vi.hoisted(() => new Map<string, unknown>());
 vi.mock("#root/services/DiscordUtilityService.ts", () => ({
   default: {
     getChannelName: (_client: unknown, id: string) => id,
     getChannelById: (_client: unknown, id: string) =>
-      id === "audit" ? { send } : undefined,
+      id === "audit" ? { send } : channels.get(id),
     getDisplayNameFromUserOrMember: ({
       user,
     }: {
@@ -135,6 +137,34 @@ describe("a deleted message this process does not hold", () => {
     expect(JSON.stringify(posts()[0])).not.toContain("minio.internal");
   });
 
+  it("is shown however long it, its reply and its files are together", async () => {
+    const answered = { author: { tag: "other" }, content: "r".repeat(2_000) };
+    channels.set("general", { messages: { fetch: async () => answered } });
+    const file = {
+      name: `${"f".repeat(200)}.txt`,
+      url: "https://cdn.discordapp.com/f.txt",
+      size: 1024,
+      contentType: "text/plain",
+    };
+    const archive = archiveOf(
+      archived("1", {
+        content: "w".repeat(4_000),
+        attachments: Array.from({ length: 10 }, () => file),
+        reference: { channelId: "general", messageId: "0" },
+      }),
+    );
+    await DeletedMessageLogger.handleMessageDelete(
+      client,
+      archive.mongo,
+      uncached("1") as never,
+    );
+    channels.clear();
+    const [entry] = posts();
+    expect(entry.fields).toHaveLength(2);
+    expect(embedLength(entry as never)).toBe(6_000);
+    expect(entry.description).toMatch(/^w{3000,}\.\.\.$/);
+  });
+
   it("is only marked when it is nobody's to see: another server, a bot, no copy", async () => {
     const archive = archiveOf(
       archived("1", { guildId: "elsewhere" }),
@@ -219,6 +249,22 @@ describe("a purge", () => {
     await vi.advanceTimersByTimeAsync(SUMMARY_DELAY_MS);
     expect(posts()).toHaveLength(1);
     expect(posts()[0].title).toBe("🗑️ 2 more deleted messages");
+  });
+
+  it("is logged as a number when only a part of it was still live", async () => {
+    const archive = archiveOf(
+      archived("1", { isDeleted: true }),
+      archived("2"),
+    );
+    await DeletedMessageLogger.handleMessageBulkDelete(
+      client,
+      archive.mongo,
+      purge(["1", "2"]),
+      channel,
+    );
+    expect(console.log).toHaveBeenCalledWith(
+      expect.stringContaining("Soft-deleted 1 of 2 messages"),
+    );
   });
 
   it("is heard wherever single deletions are archived", async () => {
