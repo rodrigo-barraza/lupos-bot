@@ -181,7 +181,6 @@ The `TrendsService` can be removed from the reply flow entirely. It can remain a
 | `MongoService` (metrics logging) | Still logs to MongoDB |
 | Emoji reactions | Cheap Claude Haiku call, can stay separate or become a tool |
 | Memory extraction (fire-and-forget) | Already async, stays post-reply |
-| `LightsService` cycling | Ambient feedback, unrelated to AI flow |
 
 ---
 

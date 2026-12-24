@@ -154,8 +154,7 @@ cleared **and resets its own value every 30 s, making the metric garbage** — d
 25. **Not-ready guard throws instead of 503** (`GuildRoutes.ts:96-103`):
     `DiscordWrapper.getClient` throws when absent (`DiscordWrapper.ts:120`), so `client?.` never
     null-guards.
-26. **LightsService `||` clobbers falsy values** (`LightsService.ts:58-70`): `fast` is always
-    `true`; `brightness`/`saturation` `0` becomes `1`. Use `??`.
+26. **LightsService**: removed, nothing left to fix.
 27. **PM2 config is stale** (`ecosystem.config.cjs:6,16`): points at nonexistent `lupos.js`;
     both apps bind the same port. Fix or delete (Docker is the real deploy).
 28. **Job overlap**: `ActivityRoleAssignmentJob` (60 s interval, potentially >60 s of rate-limited
@@ -430,7 +429,7 @@ Also note vitest 4 removed the `basic` reporter; any tooling/scripts passing
 | Phase | Content                                                                                              | Risk                  |
 | ----- | ---------------------------------------------------------------------------------------------------- | --------------------- |
 | 1     | P0.1–P0.7 + safety-net tests (this PR)                                                               | Low — small, surgical |
-| 2     | P1 one-liners (LightsService, ReactJob, day-of-week, deathroll `:1537`, ephemeral flags, `??` fixes) | Low                   |
+| 2     | P1 one-liners (ReactJob, day-of-week, deathroll `:1537`, ephemeral flags, `??` fixes)                | Low                   |
 | 3     | P2 security batch (auth middleware, CORS allowlist, config validation, boot-sweep flags)             | Low-medium            |
 | 4     | R2 command framework + R4 shared helpers, migrating commands one at a time                           | Medium                |
 | 5     | R1/R3 god-object and deathroll splits (mechanical moves, suite after each)                           | Medium                |
