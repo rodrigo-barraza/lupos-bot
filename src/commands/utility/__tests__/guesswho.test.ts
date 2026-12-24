@@ -5,6 +5,7 @@ import {
   click,
   collection,
   discordDelays,
+  discordFailures,
   failCommit,
   ledger,
   posted,
@@ -176,12 +177,12 @@ describe("a round", () => {
   });
 
   describe("whose last guess is still unknown at the reveal", () => {
-    /** Mongo answers again at the second time it is asked afterwards. */
-    async function endInOutage(commit: "before" | "after") {
+    /** Mongo answers again when it is asked for the first time afterwards. */
+    async function endInOutage(commit: "before" | "after", missedEdits = 0) {
       const message = await round();
       await vi.advanceTimersByTimeAsync(59_000);
       failCommit(commit);
-      collection("GoldReceipts").fail("insertOne", 3, "before", 1);
+      collection("GoldReceipts").fail("insertOne", 2, "before", 1);
       click(bob, message, AUTHOR);
       await vi.advanceTimersByTimeAsync(1_000);
       expect(embed(message).title).toContain("ENDED");
@@ -189,7 +190,12 @@ describe("a round", () => {
       expect(field(message, "Pending")).toBe(
         "Couldn't tell yet whether <@12>'s guess was saved",
       );
+      discordFailures.edit = missedEdits;
       await vi.advanceTimersByTimeAsync(5_000);
+      if (missedEdits > 0) {
+        expect(field(message, "Pending")).toBeDefined();
+        await vi.advanceTimersByTimeAsync(10_000);
+      }
       expect(field(message, "Pending")).toBeUndefined();
       return message;
     }
@@ -201,12 +207,32 @@ describe("a round", () => {
       expect(ledger("guesswho_correct")).toHaveLength(1);
     });
 
+    it("names the winner although Discord missed the first correction", async () => {
+      const message = await endInOutage("after", 1);
+      expect(field(message, "Winner")).toBe("<@12> (+1 → **1** points)");
+      expect(posted).toEqual([message]);
+    });
+
     it("drops the guess once it is known that it never was", async () => {
       const message = await endInOutage("before");
       expect(field(message, "Time's Up")).toContain(`user-${AUTHOR}`);
       expect(field(message, "Winner")).toBeUndefined();
       expect(score("12")).toBeUndefined();
     });
+  });
+
+  it("reveals the answer anew once its message takes no more edits", async () => {
+    const message = await round();
+    const expired = Object.assign(new Error("Invalid Webhook Token"), {
+      code: 50027,
+      status: 401,
+    });
+    vi.spyOn(message, "edit").mockRejectedValue(expired);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(posted).toHaveLength(2);
+    expect(embed(posted[1]).title).toContain("ENDED");
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(posted).toHaveLength(2);
   });
 
   it("goes by the guess that was saved when the next click asks for it", async () => {
