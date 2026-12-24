@@ -19,7 +19,7 @@
 // ============================================================
 
 import { randomBytes, randomUUID } from "node:crypto";
-import { PermissionFlagsBits } from "discord.js";
+import { PermissionFlagsBits, RESTJSONErrorCodes } from "discord.js";
 import type { Client, Guild, GuildMember, GuildTextBasedChannel } from "discord.js";
 import type { Collection } from "mongodb";
 import MongoService from "#root/services/MongoService.ts";
@@ -75,6 +75,7 @@ export interface ReminderDocument {
   /** Set while a delivery tick owns the reminder. */
   claimedAt: Date | null;
   claimToken: string | null;
+  /** Deliveries begun, counted when claimed: one that died mid-send counts. */
   attempts: number;
   lastError: string | null;
 }
@@ -407,8 +408,19 @@ export async function listReminders(
   return { reminders: pending.map(toPublicReminder) };
 }
 
+/** Matches reminders no delivery tick owns, a claim that died included. */
+function unclaimed(nowMs: number) {
+  return {
+    $or: [
+      { claimedAt: null },
+      { claimedAt: { $lt: new Date(nowMs - REMINDER_CLAIM_TTL_MS) } },
+    ],
+  };
+}
+
 const FINISHED_PHRASES: Record<ReminderStatus, string> = {
-  pending: "is still pending",
+  // Only a claimed one is ever refused while pending.
+  pending: "is being delivered right now, so it is too late to cancel",
   sent: "already went off",
   cancelled: "was already cancelled",
   failed: "already failed to deliver",
@@ -427,8 +439,20 @@ export async function cancelReminder(
 
   const reminders = collection();
   const cancelled = await reminders.findOneAndUpdate(
-    { id: reminderId, guildId, status: "pending", ...mineOrAimedAtMe(userId) },
-    { $set: { status: "cancelled", cancelledAt: new Date(nowMs) } },
+    {
+      id: reminderId,
+      guildId,
+      status: "pending",
+      $and: [mineOrAimedAtMe(userId), unclaimed(nowMs)],
+    },
+    {
+      $set: {
+        status: "cancelled",
+        cancelledAt: new Date(nowMs),
+        claimedAt: null,
+        claimToken: null,
+      },
+    },
     { returnDocument: "after" },
   );
   if (!cancelled) {
@@ -479,7 +503,9 @@ export function formatReminderMessage(
 
 /**
  * Atomically takes the most overdue unclaimed reminder (or a stale
- * claim), skipping `excludeIds` (already tried this tick).
+ * claim), skipping `excludeIds` (already tried this tick) and those out of
+ * attempts. Taking it counts as an attempt, so a reminder whose delivery
+ * never gets recorded still runs out of them.
  */
 async function claimNextDue(
   nowMs: number,
@@ -489,29 +515,81 @@ async function claimNextDue(
     {
       status: "pending",
       dueAt: { $lte: new Date(nowMs) },
+      attempts: { $lt: REMINDER_MAX_DELIVERY_ATTEMPTS },
       ...(excludeIds.length > 0 ? { id: { $nin: [...excludeIds] } } : {}),
-      $or: [
-        { claimedAt: null },
-        { claimedAt: { $lt: new Date(nowMs - REMINDER_CLAIM_TTL_MS) } },
-      ],
+      ...unclaimed(nowMs),
     },
-    { $set: { claimedAt: new Date(nowMs), claimToken: randomUUID() } },
+    {
+      $set: { claimedAt: new Date(nowMs), claimToken: randomUUID() },
+      $inc: { attempts: 1 },
+    },
     { sort: { dueAt: 1 }, returnDocument: "after" },
   );
 }
 
-// Discord answers that retrying cannot fix: unknown channel/guild, no
-// access, no permission.
-const PERMANENT_SEND_CODES = new Set([10003, 10004, 50001, 50013]);
-
-function isPermanentSendError(error: unknown): boolean {
-  const code = (error as { code?: unknown })?.code;
-  const status = (error as { status?: unknown })?.status;
-  return (
-    (typeof code === "number" && PERMANENT_SEND_CODES.has(code)) ||
-    status === 403 ||
-    status === 404
+/**
+ * Close the reminders whose every attempt died before it was recorded:
+ * nothing claims them any more, and they would stay pending for good.
+ */
+async function failExhausted(nowMs: number): Promise<number> {
+  const { modifiedCount } = await collection().updateMany(
+    {
+      status: "pending",
+      attempts: { $gte: REMINDER_MAX_DELIVERY_ATTEMPTS },
+      ...unclaimed(nowMs),
+    },
+    {
+      $set: {
+        status: "failed",
+        failedAt: new Date(nowMs),
+        lastError: "Every delivery attempt was cut short.",
+        claimedAt: null,
+        claimToken: null,
+      },
+    },
   );
+  return modifiedCount;
+}
+
+/**
+ * Reminders that are in the channel but not yet stored as sent, by id.
+ * While the database refuses that write, this keeps them from going out
+ * again when their claim expires.
+ */
+const postedUnrecorded = new Map<
+  string,
+  { claimToken: string | null; sentAt: Date }
+>();
+
+async function recordSent(id: string): Promise<void> {
+  const posted = postedUnrecorded.get(id);
+  if (!posted) return;
+  await collection().updateOne(
+    { id, claimToken: posted.claimToken },
+    {
+      $set: {
+        status: "sent",
+        sentAt: posted.sentAt,
+        claimedAt: null,
+        claimToken: null,
+      },
+    },
+  );
+  postedUnrecorded.delete(id);
+}
+
+// Discord's own answers that retrying cannot fix. A bare 403 or 404 is not
+// one: a proxy or an outage page answers with those too.
+const PERMANENT_SEND_CODES = new Set<unknown>([
+  RESTJSONErrorCodes.UnknownChannel,
+  RESTJSONErrorCodes.UnknownGuild,
+  RESTJSONErrorCodes.UnknownUser,
+  RESTJSONErrorCodes.MissingAccess,
+  RESTJSONErrorCodes.MissingPermissions,
+]);
+
+function errorCode(error: unknown): unknown {
+  return (error as { code?: unknown })?.code;
 }
 
 async function markFailed(
@@ -529,7 +607,6 @@ async function markFailed(
         claimedAt: null,
         claimToken: null,
       },
-      $inc: { attempts: 1 },
     },
   );
   console.warn(
@@ -538,6 +615,20 @@ async function markFailed(
   return "failed";
 }
 
+/** The channel, or null when Discord says there is no such channel. */
+async function fetchChannel(guild: Guild, channelId: string) {
+  try {
+    return await guild.channels.fetch(channelId);
+  } catch (error: unknown) {
+    if (errorCode(error) === RESTJSONErrorCodes.UnknownChannel) return null;
+    throw error;
+  }
+}
+
+/**
+ * Where to post, or why this reminder can never be delivered. Throws when
+ * Discord could not be asked: that says nothing about the channel.
+ */
 async function resolveDeliveryChannel(
   client: Client,
   reminder: ReminderDocument,
@@ -546,15 +637,13 @@ async function resolveDeliveryChannel(
   if (!guild) return "Lupos is no longer in that server.";
   const channel =
     guild.channels.cache.get(reminder.channelId) ??
-    (await guild.channels.fetch(reminder.channelId).catch(() => null));
+    (await fetchChannel(guild, reminder.channelId));
   if (!channel || !channel.isTextBased() || !channel.isSendable()) {
     return "The channel no longer exists.";
   }
-  const me =
-    guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
-  const permissions = me ? channel.permissionsFor(me) : null;
+  const me = guild.members.me ?? (await guild.members.fetchMe());
   if (
-    !permissions?.has([
+    !channel.permissionsFor(me)?.has([
       PermissionFlagsBits.ViewChannel,
       sendPermissionFor(channel),
     ])
@@ -569,46 +658,40 @@ async function deliverReminder(
   reminder: ReminderDocument,
   nowMs: number,
 ): Promise<keyof DeliverySummary> {
-  const target = await resolveDeliveryChannel(client, reminder);
-  if (typeof target === "string") return markFailed(reminder, target, nowMs);
-
+  let undeliverable: string | null = null;
   try {
-    await target.send({
+    const target = await resolveDeliveryChannel(client, reminder);
+    if (typeof target === "string") undeliverable = target;
+    else await target.send({
       content: formatReminderMessage(reminder, nowMs),
       allowedMentions: { users: [pingedUserId(reminder)] },
     });
   } catch (error: unknown) {
     const reason = (error as Error)?.message ?? String(error);
-    const attempts = (reminder.attempts ?? 0) + 1;
-    if (isPermanentSendError(error) || attempts >= REMINDER_MAX_DELIVERY_ATTEMPTS) {
+    const { attempts } = reminder;
+    if (
+      PERMANENT_SEND_CODES.has(errorCode(error)) ||
+      attempts >= REMINDER_MAX_DELIVERY_ATTEMPTS
+    ) {
       return markFailed(reminder, reason, nowMs);
     }
     // Transient — release the claim; the next tick tries again.
     await collection().updateOne(
       { id: reminder.id, claimToken: reminder.claimToken },
-      {
-        $set: { claimedAt: null, claimToken: null, lastError: reason },
-        $inc: { attempts: 1 },
-      },
+      { $set: { claimedAt: null, claimToken: null, lastError: reason } },
     );
     console.warn(
       `⏰ [RemindersService] Reminder ${reminder.id} send failed (attempt ${attempts}/${REMINDER_MAX_DELIVERY_ATTEMPTS}), retrying: ${reason}`,
     );
     return "retrying";
   }
+  if (undeliverable) return markFailed(reminder, undeliverable, nowMs);
 
-  await collection().updateOne(
-    { id: reminder.id, claimToken: reminder.claimToken },
-    {
-      $set: {
-        status: "sent",
-        sentAt: new Date(nowMs),
-        claimedAt: null,
-        claimToken: null,
-      },
-      $inc: { attempts: 1 },
-    },
-  );
+  postedUnrecorded.set(reminder.id, {
+    claimToken: reminder.claimToken,
+    sentAt: new Date(nowMs),
+  });
+  await recordSent(reminder.id);
   return "sent";
 }
 
@@ -622,6 +705,10 @@ export async function deliverDueReminders(
   nowMs = Date.now(),
 ): Promise<DeliverySummary> {
   const summary: DeliverySummary = { sent: 0, failed: 0, retrying: 0 };
+  // Before anything is claimed: if the database is still refusing, nothing
+  // more is posted that could not be recorded either.
+  for (const id of postedUnrecorded.keys()) await recordSent(id);
+  summary.failed += await failExhausted(nowMs);
   // A transient failure releases its claim; don't re-take it this tick.
   const retrying: string[] = [];
   for (let index = 0; index < REMINDER_DELIVERIES_PER_TICK; index++) {

@@ -610,6 +610,101 @@ describe("deliverDueReminders", () => {
     expect(scene.channel.send).not.toHaveBeenCalled();
   });
 
+  it("retries when the channel or Lupos itself could not be looked up", async () => {
+    const offline = () => Object.assign(new Error("getaddrinfo EAI_AGAIN"), { code: "EAI_AGAIN" });
+    const scene = makeScene();
+    const id = await scheduleDue(scene);
+    const { channels, members } = scene.guild;
+    const channel = channels.cache.get(CHANNEL_ID)!;
+    channels.cache.delete(CHANNEL_ID);
+    channels.fetch.mockRejectedValueOnce(offline()).mockResolvedValue(channel);
+    const { me } = members;
+    members.me = null;
+    members.fetchMe.mockRejectedValueOnce(offline()).mockResolvedValue(me);
+
+    for (const minutes of [2, 3]) {
+      expect(
+        await deliverDueReminders(asClient(scene.client), NOW + minutes * MINUTE),
+      ).toEqual({ sent: 0, failed: 0, retrying: 1 });
+    }
+    expect(
+      await deliverDueReminders(asClient(scene.client), NOW + 4 * MINUTE),
+    ).toEqual({ sent: 1, failed: 0, retrying: 0 });
+    expect(reminders().documents.find((doc) => doc.id === id)?.attempts).toBe(3);
+  });
+
+  it("retries a 403 that is not Discord's own answer", async () => {
+    const scene = makeScene();
+    await scheduleDue(scene);
+    scene.channel.send.mockRejectedValueOnce(
+      Object.assign(new Error("blocked by a proxy"), { status: 403 }),
+    );
+    expect(
+      await deliverDueReminders(asClient(scene.client), NOW + 2 * MINUTE),
+    ).toMatchObject({ retrying: 1 });
+  });
+
+  it("posts once when it cannot be stored as sent, and stores that later", async () => {
+    const scene = makeScene();
+    const id = await scheduleDue(scene);
+    const write = vi
+      .spyOn(reminders(), "updateOne")
+      .mockRejectedValue(new Error("mongo down"));
+    for (const minutes of [2, 8, 14, 20]) {
+      await deliverDueReminders(
+        asClient(scene.client),
+        NOW + minutes * MINUTE,
+      ).catch(() => {});
+    }
+    write.mockRestore();
+    await deliverDueReminders(asClient(scene.client), NOW + 26 * MINUTE);
+
+    expect(scene.channel.send).toHaveBeenCalledTimes(1);
+    expect(reminders().documents.find((doc) => doc.id === id)).toMatchObject({
+      status: "sent",
+      sentAt: new Date(NOW + 2 * MINUTE),
+      attempts: 1,
+    });
+  });
+
+  it("gives up on one whose every delivery died before it was recorded", async () => {
+    const scene = makeScene();
+    const id = await scheduleDue(scene);
+    const stored = reminders().documents.find((doc) => doc.id === id)!;
+    Object.assign(stored, {
+      attempts: 5,
+      claimedAt: new Date(NOW + 2 * MINUTE),
+      claimToken: "dead-process",
+    });
+    expect(
+      await deliverDueReminders(asClient(scene.client), NOW + 3 * MINUTE),
+    ).toMatchObject({ failed: 0 });
+    expect(
+      await deliverDueReminders(asClient(scene.client), NOW + 8 * MINUTE),
+    ).toEqual({ sent: 0, failed: 1, retrying: 0 });
+    expect(scene.channel.send).not.toHaveBeenCalled();
+    expect(stored.status).toBe("failed");
+  });
+
+  it("refuses to cancel one that is being delivered", async () => {
+    const scene = makeScene();
+    const id = await scheduleDue(scene);
+    let post!: () => void;
+    scene.channel.send.mockImplementation(
+      () => new Promise((resolve) => (post = () => resolve({ id: "1", url: "u" }))),
+    );
+    const delivery = deliverDueReminders(asClient(scene.client), NOW + 2 * MINUTE);
+    await vi.waitFor(() => expect(scene.channel.send).toHaveBeenCalled());
+
+    const refused = await runAgentAction("cancel", () =>
+      cancelReminder(conversationBody({ reminderId: id }), NOW + 2 * MINUTE),
+    );
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toMatch(/too late to cancel/);
+    post();
+    expect(await delivery).toMatchObject({ sent: 1 });
+  });
+
   it("ignores legacy documents from the retired reminders job", async () => {
     const scene = makeScene();
     reminders().documents.push({ reminderAt: "2020-01-01T00:00:00Z", message: "old" });
