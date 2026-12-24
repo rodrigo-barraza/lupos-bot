@@ -5,7 +5,7 @@
 // and their pictures out as embeds. Posting is ReactionHighlights' job.
 // ============================================================
 
-import { WOLF_PURPLE } from "#root/constants.ts";
+import { EMBED_DESCRIPTION_LIMIT, WOLF_PURPLE } from "#root/constants.ts";
 import {
   ActionRowBuilder,
   AttachmentFlags,
@@ -38,7 +38,6 @@ import { clipped } from "#root/services/discord/ReplyChunks.ts";
 
 // Discord's limits on embeds.
 const FIELD_LIMIT = 1024;
-const DESCRIPTION_LIMIT = 4096;
 const MESSAGE_EMBEDS_LIMIT = 6000;
 /** Embeds with one url are shown as one, their pictures as a gallery. */
 const GALLERY_LIMIT = 4;
@@ -305,6 +304,25 @@ function describeQuote(quote: HighlightQuote | null, room: number): string {
   return `${line}${clipped(content.replace(/\s+/g, " ").trim(), space)}\n`;
 }
 
+/** A poll's question, and its answers below it; empty without a poll. */
+function describePoll({ poll }: Message): string {
+  if (!poll) return "";
+  const answers = poll.answers.map(
+    ({ emoji, text }) =>
+      `- ${[emoji?.toString(), escapeMarkdown(text ?? "")].filter(Boolean).join(" ")}`,
+  );
+  return [`**${escapeMarkdown(poll.question.text ?? "")}**`, ...answers].join(
+    "\n",
+  );
+}
+
+/** Whether a card has anything of the message's own to show. */
+export function showsSomething(message: Message): boolean {
+  const { content, attachments, stickers, messageSnapshots, poll } = message;
+  const media = attachments.size + stickers.size + messageSnapshots.size;
+  return Boolean(content || poll) || media > 0;
+}
+
 /** The message's own media, or, when it has none, the quoted message's. */
 function cardMedia(parts: HighlightCardParts): CardMedia {
   const { message, quote, tenorImage } = parts;
@@ -335,10 +353,13 @@ function buildEmbeds(parts: HighlightCardParts): EmbedBuilder[] {
   card.addFields(describeTally(tally));
 
   const room = Math.min(
-    DESCRIPTION_LIMIT,
+    EMBED_DESCRIPTION_LIMIT,
     MESSAGE_EMBEDS_LIMIT - embedLength(card.data),
   );
-  const content = clipped(message.content, room);
+  const text = [message.content, describePoll(message)]
+    .filter(Boolean)
+    .join("\n");
+  const content = clipped(text, room);
   const quoted = describeQuote(quote, room - content.length);
   card.setDescription(`${quoted}${content}`.trim() || null);
 

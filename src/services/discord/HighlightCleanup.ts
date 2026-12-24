@@ -46,18 +46,52 @@ export interface CleanupCounts {
   failed: number;
 }
 
+export interface MaintenanceOptions {
+  /** Change the cards; otherwise they are only counted. */
+  apply: boolean;
+  /** Reads anew who may see which channel. */
+  refresh: () => Promise<void>;
+}
+
 /**
  * Loads what a client that only sends requests lacks: the channels, and
- * itself, without which it cannot read a message it reacted to.
+ * itself, without which it cannot read a message it reacted to. Hands back
+ * how to load the channels again: no event tells it that one was closed.
  */
 export async function loadWithoutGateway(
   client: Client,
   guildId: string,
-): Promise<void> {
+): Promise<MaintenanceOptions["refresh"]> {
   const { id } = (await client.rest.get(Routes.user())) as APIUser;
   client.user = (await client.users.fetch(id)) as ClientUser;
   const guild = await client.guilds.fetch(guildId);
-  await guild.channels.fetch();
+  const refresh = async () => {
+    await Promise.all([guild.channels.fetch(), guild.roles.fetch()]);
+  };
+  await refresh();
+  return refresh;
+}
+
+/**
+ * Settles the cards one by one, each by the permissions as they are at that
+ * moment: hundreds take minutes. Resolves with how many could not be.
+ */
+export async function settleCards(
+  posts: StoredPost[],
+  refresh: MaintenanceOptions["refresh"],
+  settle: (post: StoredPost) => Promise<void>,
+): Promise<number> {
+  let failed = 0;
+  for (const post of posts) {
+    try {
+      await refresh();
+      await settle(post);
+    } catch {
+      // Counted, and the next run asks again.
+      failed++;
+    }
+  }
+  return failed;
 }
 
 /** The message, when it may stand in #highlights, or why it may not. */
@@ -119,7 +153,7 @@ async function cleanCard(
  */
 export async function cleanHighlights(
   client: Client,
-  { apply }: { apply: boolean },
+  { apply, refresh }: MaintenanceOptions,
 ): Promise<CleanupCounts> {
   const none = { deleted: 0, private: 0, ageRestricted: 0, notice: 0 };
   const posts = await listHighlights();
@@ -129,9 +163,8 @@ export async function cleanHighlights(
     redrawn: { ...none },
     failed: 0,
   };
-  for (const post of posts) {
-    // Counted, and the next run asks again.
-    await cleanCard(client, post, apply, counts).catch(() => counts.failed++);
-  }
+  counts.failed = await settleCards(posts, refresh, (post) =>
+    cleanCard(client, post, apply, counts),
+  );
   return counts;
 }

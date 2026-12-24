@@ -1,3 +1,4 @@
+import { EMBED_DESCRIPTION_LIMIT } from "#root/constants.ts";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   computeStartDate,
@@ -9,7 +10,6 @@ import {
   truncateAtLineBoundary,
   buildLeaderboardEmbed,
   tryTimeoutMember,
-  EMBED_DESCRIPTION_LIMIT,
   MAX_TIMEOUT_DURATION_MS,
 } from "../commandUtils.ts";
 import { startOver } from "./support/gameHarness.ts";

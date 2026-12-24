@@ -205,6 +205,13 @@ function largest(counts: number[]): { index: number; count: number } {
   return { index: counts.indexOf(count), count };
 }
 
+/** The largest cell of a grid (the first one on a tie). */
+export function gridPeak(grid: number[][]) {
+  const { index, count } = largest(grid.flat());
+  const columns = grid[0].length;
+  return { row: Math.floor(index / columns), column: index % columns, count };
+}
+
 export function summariseActivity(cells: ActivityCell[]) {
   const hourlyMessages = sumCells(cells, ({ day, block }) => ({ day, block }));
   const monthlyMessages = sumCells(cells, ({ year, month }) => ({
@@ -222,7 +229,7 @@ export function summariseActivity(cells: ActivityCell[]) {
   const blockCounts = heatmapData[0].map((_, block) =>
     heatmapData.reduce((sum, blocks) => sum + blocks[block], 0),
   );
-  const peak = largest(heatmapData.flat());
+  const peak = gridPeak(heatmapData);
 
   return {
     totalMessages: dayCounts.reduce((sum, count) => sum + count, 0),
@@ -235,8 +242,8 @@ export function summariseActivity(cells: ActivityCell[]) {
     /** 7 days × 48 half hours. */
     heatmapData,
     peak: {
-      day: Math.floor(peak.index / 48),
-      block: peak.index % 48,
+      day: peak.row,
+      block: peak.column,
       count: peak.count,
     },
     mostActiveDay: largest(dayCounts),

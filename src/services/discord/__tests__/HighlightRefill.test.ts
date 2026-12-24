@@ -3,6 +3,7 @@
 // ============================================================
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Collection } from "discord.js";
 import type { APIEmbed, Client, Message } from "discord.js";
 import {
   PUBLIC_ID,
@@ -25,8 +26,9 @@ const { refillHighlights } = await import("../HighlightRefill.ts");
 
 useHighlightScene();
 
+const refresh = vi.fn(async () => {});
 const refill = (apply: boolean) =>
-  refillHighlights(client as unknown as Client, { apply });
+  refillHighlights(client as unknown as Client, { apply, refresh });
 
 /** The card in the channel, as an embed was received. */
 const shows = (embed: Partial<APIEmbed>) =>
@@ -78,6 +80,40 @@ describe("refilling #highlights", () => {
     holding({ content: "", attachments: media(["1.png", "image/png"]) });
     expect(await refill(true)).toMatchObject({ refilled: 1 });
     expect(edited()[0].image?.url).toBe("https://cdn.test/1.png");
+  });
+
+  it("shows a poll's question and answers", async () => {
+    const poll = {
+      question: { text: "Which boss?" },
+      answers: new Collection([
+        [1, { text: "Ragnaros", emoji: null }],
+        [2, { text: "Onyxia", emoji: { toString: () => "🐉" } }],
+      ]),
+    };
+    holding({ content: "", poll });
+    expect(await refill(false)).toMatchObject({ refilled: 1 });
+    expect(await refill(true)).toMatchObject({ refilled: 1 });
+    expect(edited()[0].description).toBe(
+      "**Which boss?**\n- Ragnaros\n- 🐉 Onyxia",
+    );
+  });
+
+  it("goes by who may read the channel at that moment", async () => {
+    holding();
+    refresh.mockImplementationOnce(async () => holding({}, STAFF_ID));
+    refresh.mockImplementationOnce(async () => {
+      knows(channel(PUBLIC_ID, { isPublic: false }));
+    });
+    expect(await refill(true)).toMatchObject({ refilled: 1 });
+    expect(await refill(true)).toMatchObject({ refilled: 0 });
+  });
+
+  it("takes no card away, and does not count one it could not edit", async () => {
+    holding();
+    highlights.edit.mockRejectedValueOnce(refusal("UnknownMessage"));
+    expect(await refill(true)).toMatchObject({ blank: 1, refilled: 0 });
+    expect(highlights.delete).not.toHaveBeenCalled();
+    expect(highlights.send).not.toHaveBeenCalled();
   });
 
   it("shows nothing from a channel not everyone can read", async () => {

@@ -91,11 +91,15 @@ export function formatTurnMessage(
 
 /**
  * Who won, and how much. The loser's timeout is not mentioned: it comes only
- * once a rematch is off the table.
+ * once a rematch is off the table. A forfeit is lost by not rolling in time.
  */
 export function formatGameOverMessage(
   game: GameState,
-  { winnerId, loserId }: { winnerId: string; loserId: string },
+  {
+    winnerId,
+    loserId,
+    isForfeit = false,
+  }: { winnerId: string; loserId: string; isForfeit?: boolean },
   stats: EndGameDisplayStats | null,
 ) {
   const won = (stats?.winnerGold ?? 0) + (stats?.winnerPot ?? 0);
@@ -108,7 +112,9 @@ export function formatGameOverMessage(
     `${rank} <@${userId}>${change}${streak ? ` · ${formatStreak(streak)}` : ""}`.trim();
   return [
     `## 🏆 <@${winnerId}> wins${won > 0 ? ` ${formatGold(won)}` : "!"}`,
-    `<@${loserId}> rolled **0** and loses.`,
+    isForfeit
+      ? `<@${loserId}> took too long to roll and loses.`
+      : `<@${loserId}> rolled **0** and loses.`,
     describeRolls(game),
     ...(stats
       ? [

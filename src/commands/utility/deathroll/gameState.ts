@@ -613,17 +613,22 @@ async function forfeitGame(
   activeCollectors.delete(gameId);
   const winnerId = otherPlayer(game, loserId);
   const minutes = (game.timeoutMultiplier || 1) * BASE_TIMEOUT_MINUTES;
+  const [result, endGameData] = await Promise.all([
+    describeResult(guild, winnerId, loserId, "timeout"),
+    buildEndGameData(guild.id, game, winnerId, loserId),
+  ]);
+  const ending = { winnerId, loserId, isForfeit: true };
+  const content = formatGameOverMessage(game, ending, endGameData);
   await concludeGame(
     message,
     guild,
     gameId,
     game,
-    await describeResult(guild, winnerId, loserId, "timeout"),
+    result,
     (timedOut) =>
-      message.content +
-      `\n\n⏱️ Game timed out! <@${loserId}> took too long to roll.\n` +
-      `💀 <@${loserId}> loses${timedOut ? ` and has been timed out for ${minutes} minutes` : ""}!\n` +
-      `🎉 <@${winnerId}> wins!`,
+      timedOut
+        ? `${content}\n-# <@${loserId}> has been timed out for ${minutes} minutes.${RANSOM_HINT}`
+        : content,
     " on timeout",
   );
 }

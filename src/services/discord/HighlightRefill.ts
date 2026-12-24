@@ -8,11 +8,14 @@
 
 import type { Client, Message } from "discord.js";
 import {
+  draw,
   highlightsChannel,
   isHighlightable,
   readSource,
-  redrawCard,
 } from "#root/services/discord/HighlightBoard.ts";
+import { showsSomething } from "#root/services/discord/HighlightCard.ts";
+import { settleCards } from "#root/services/discord/HighlightCleanup.ts";
+import type { MaintenanceOptions } from "#root/services/discord/HighlightCleanup.ts";
 import { listHighlights } from "#root/services/discord/HighlightPosts.ts";
 import type { StoredPost } from "#root/services/discord/HighlightPosts.ts";
 import { isGone } from "#root/services/discord/ReadErrors.ts";
@@ -59,23 +62,23 @@ async function refillCard(
   const source = await readSource(client, post);
   // What may not be shown any more is HighlightCleanup's to remove.
   if (!source || !(await isHighlightable(source))) return;
-  const { content, attachments, stickers, messageSnapshots } = source;
-  const size = attachments.size + stickers.size + messageSnapshots.size;
-  if (!content && size === 0) return;
-  if (apply) await redrawCard(client, post);
-  counts.refilled++;
+  if (!showsSomething(source)) return;
+  // Never `redrawCard`, which takes away a card whose message is gone.
+  const isRefilled =
+    !apply ||
+    (await draw(client, source, { existing: post, isContender: false }));
+  if (isRefilled) counts.refilled++;
 }
 
 /** Counts the blank cards and, where `apply`, draws them again. */
 export async function refillHighlights(
   client: Client,
-  { apply }: { apply: boolean },
+  { apply, refresh }: MaintenanceOptions,
 ): Promise<RefillCounts> {
   const posts = await listHighlights();
   const counts = { cards: posts.length, blank: 0, refilled: 0, failed: 0 };
-  for (const post of posts) {
-    // Counted, and the next run asks again.
-    await refillCard(client, post, apply, counts).catch(() => counts.failed++);
-  }
+  counts.failed = await settleCards(posts, refresh, (post) =>
+    refillCard(client, post, apply, counts),
+  );
   return counts;
 }

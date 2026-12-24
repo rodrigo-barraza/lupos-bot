@@ -311,7 +311,13 @@ describe("a turn that is not taken", () => {
     await accept(await challenge(), 40);
     await vi.advanceTimersByTimeAsync(5 * MINUTE);
     expect(balance("12")).toBe(50 + POT + winGold());
-    expect(lastPosted().content).toContain("<@12> wins!");
+    const { content, components } = lastPosted();
+    expect(content).toMatch(
+      /^## 🏆 <@12> wins 🪙 \d+g\n<@11> took too long to roll and loses\./,
+    );
+    expect(content).not.toContain("your turn");
+    expect(content).toContain("<@11> has been timed out for 5 minutes.");
+    expect(components).toEqual([]);
     expect(history()[0].endReason).toBe("timeout");
     expect(alice.timeouts).toEqual([5 * MINUTE]);
   });

@@ -19,6 +19,7 @@ import {
   ButtonBuilder,
   ButtonStyle,
   GuildMemberFlags,
+  PermissionFlagsBits,
   StringSelectMenuBuilder,
 } from "discord.js";
 import type {
@@ -143,10 +144,17 @@ async function claimWelcome(userId: string): Promise<boolean> {
   }
 }
 
-/** Where a newcomer can say hello: the channel Discord greets them in. */
+/**
+ * Where a newcomer can say hello: the channel Discord greets them in, unless
+ * it is one where they cannot write; then the server.
+ */
 function helloUrl(guild: Guild | undefined): string {
   const server = `https://discord.com/channels/${guild?.id ?? config.GUILD_ID_PRIMARY}`;
-  return guild?.systemChannelId ? `${server}/${guild.systemChannelId}` : server;
+  const greeting = guild?.systemChannel;
+  const isOpen = greeting
+    ?.permissionsFor(guild!.roles.everyone)
+    ?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages]);
+  return greeting && isOpen ? `${server}/${greeting.id}` : server;
 }
 
 type Answer = { monthNumber: number } | "declined" | null;

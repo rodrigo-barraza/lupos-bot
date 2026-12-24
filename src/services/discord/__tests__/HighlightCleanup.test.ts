@@ -41,7 +41,10 @@ useHighlightScene();
 
 const ADULT_ID = "31";
 const clean = (apply: boolean) =>
-  cleanHighlights(client as unknown as Client, { apply });
+  cleanHighlights(client as unknown as Client, {
+    apply,
+    refresh: async () => {},
+  });
 
 const none = { deleted: 0, private: 0, ageRestricted: 0, notice: 0 };
 const fine = { cards: 1, removed: none, redrawn: none, failed: 0 };
@@ -199,6 +202,7 @@ it("reads a message that Lupos himself reacted to", async () => {
     [Routes.user(BOT_ID)]: lupos,
     [Routes.guild(GUILD_ID)]: { id: GUILD_ID, name: "Test Guild", roles },
     [Routes.guildChannels(GUILD_ID)]: [general],
+    [Routes.guildRoles(GUILD_ID)]: roles,
     [Routes.channelMessage(PUBLIC_ID, "4")]: {
       id: "4",
       channel_id: PUBLIC_ID,
@@ -227,11 +231,21 @@ it("reads a message that Lupos himself reacted to", async () => {
     if (!(route in answers)) throw refusal("UnknownMessage");
     return answers[route];
   });
-  await loadWithoutGateway(real, GUILD_ID);
+  const refresh = await loadWithoutGateway(real, GUILD_ID);
   posted({ ...quoting(PUBLIC_ID), messageId: "4" });
 
-  expect(await cleanHighlights(real, { apply: true })).toEqual(
+  expect(await cleanHighlights(real, { apply: true, refresh })).toEqual(
     toRedraw("deleted"),
   );
   expect(reactionsOf(edited()[0])).toBe("🔥 5\n5 people reacted");
+
+  // Closed while the script runs, which no event tells it.
+  const deny = String(ViewChannel);
+  const overwrite = { id: GUILD_ID, type: 0, allow: "0", deny };
+  answers[Routes.guildChannels(GUILD_ID)] = [
+    { ...general, permission_overwrites: [overwrite] },
+  ];
+  expect(await cleanHighlights(real, { apply: true, refresh })).toEqual(
+    toRemove("private"),
+  );
 });

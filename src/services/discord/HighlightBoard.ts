@@ -139,31 +139,32 @@ async function editCard(
 
 /**
  * Edits the message's card, or posts one when there is none, or it was
- * deleted from the channel, and `isContender` allows it.
+ * deleted from the channel, and `isContender` allows it. Resolves with
+ * whether #highlights now shows the message as it is.
  */
-async function draw(
+export async function draw(
   client: Client,
   message: Message,
   {
     existing,
     isContender,
   }: { existing: StoredPost | null; isContender: boolean },
-): Promise<void> {
+): Promise<boolean> {
   const tally = await readTally(message);
-  if (!tally) return;
+  if (!tally) return false;
   const isHighlight = isContender && tally.people >= REACTORS_FOR_HIGHLIGHT;
-  if (!existing && !isHighlight) return;
+  if (!existing && !isHighlight) return false;
 
   const { author, guild, channel } = message;
   const authorName = DiscordUtilityService.getDisplayNameFromUserOrMember({
     member: message.member ?? undefined,
     user: author,
   });
-  if (!authorName) return;
+  if (!authorName) return false;
   const quote = await readQuote(client, message);
   const tenorImage = await findTenorImage(message.content);
   // Deleted while it waited or was being read: its deletion is next in line.
-  if (isDeleted(message)) return;
+  if (isDeleted(message)) return false;
   const card = buildHighlightCard({
     message,
     authorName,
@@ -174,9 +175,10 @@ async function draw(
   });
 
   let highlightMessageId = existing?.highlightMessageId;
-  const isShown = existing && (await editCard(client, existing, card));
+  let isShown = existing !== null && (await editCard(client, existing, card));
   if (!isShown && isHighlight) {
     highlightMessageId = (await highlightsChannel(client).send(card)).id;
+    isShown = true;
   }
   await saveHighlight({
     messageId: message.id,
@@ -190,6 +192,7 @@ async function draw(
   });
   // First time this message reaches #highlights — silent author bonus.
   if (!existing) void ActivityGold.grantHighlightBonus(message);
+  return isShown;
 }
 
 /**

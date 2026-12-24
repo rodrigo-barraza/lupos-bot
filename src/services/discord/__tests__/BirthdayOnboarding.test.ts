@@ -7,7 +7,13 @@
 // ============================================================
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { Client, Events, GuildMemberFlags, Partials } from "discord.js";
+import {
+  Client,
+  Events,
+  GuildMemberFlags,
+  Partials,
+  PermissionsBitField,
+} from "discord.js";
 import type { ButtonInteraction, GuildMember } from "discord.js";
 import { createFakeDb } from "#root/services/__tests__/support/fakeMongo.ts";
 
@@ -169,10 +175,13 @@ describe("sendBirthdayPrompt", () => {
 
 describe("the welcome message", () => {
   const roles = { add: vi.fn(), remove: vi.fn(), cache: new Map() };
+  const OPEN = new PermissionsBitField(["ViewChannel", "SendMessages"]);
+  let greeting = OPEN;
   const guild = {
     id: "1",
     name: "Test Guild",
-    systemChannelId: "5",
+    roles: { everyone: { id: "1" } },
+    systemChannel: { id: "5", permissionsFor: () => greeting },
     iconURL: () => "https://cdn.test/icon.png",
     members: { fetch: async () => ({ user: { username: "member" }, roles }) },
   };
@@ -211,6 +220,13 @@ describe("the welcome message", () => {
       "No thanks",
     ]);
     expect(buttons[0].url).toBe("https://discord.com/channels/1/5");
+  });
+
+  it("leads to the server where newcomers cannot write in that channel", () => {
+    greeting = new PermissionsBitField("ViewChannel");
+    const { buttons } = read(buildWelcome(guild as never));
+    greeting = OPEN;
+    expect(buttons[0].url).toBe("https://discord.com/channels/1");
   });
 
   it.each([

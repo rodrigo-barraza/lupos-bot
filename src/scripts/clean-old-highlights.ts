@@ -15,19 +15,13 @@
 // hundreds. The bot may keep running, and running this again is safe.
 // ============================================================
 
-import { bootstrapEnvironment } from "@rodrigo-barraza/utilities-library/vault";
-import { Client } from "discord.js";
 import type {
   Fault,
   FaultCounts,
 } from "#root/services/discord/HighlightCleanup.ts";
+import { maintainHighlights } from "./highlightMaintenance.ts";
 
-// Before the imports below, which read the environment.
-await bootstrapEnvironment();
-const { default: config } = await import("#root/config.ts");
-const { default: MongoService } =
-  await import("#root/services/MongoService.ts");
-const { cleanHighlights, loadWithoutGateway } =
+const { cleanHighlights } =
   await import("#root/services/discord/HighlightCleanup.ts");
 
 const REASONS: Record<Fault, string> = {
@@ -44,16 +38,12 @@ function print(title: string, counts: FaultCounts): void {
   }
 }
 
-const apply = process.argv.includes("--apply");
-// Requests only: a second gateway session would answer members twice.
-const client = new Client({ intents: [] });
-client.rest.setToken(config.LUPOS_TOKEN!);
-const mongo = await MongoService.createClient("local", config.DATABASE_URL!);
-try {
-  await loadWithoutGateway(client, config.GUILD_ID_PRIMARY!);
-  const { cards, removed, redrawn, failed } = await cleanHighlights(client, {
-    apply,
-  });
+await maintainHighlights(async (client, options) => {
+  const { cards, removed, redrawn, failed } = await cleanHighlights(
+    client,
+    options,
+  );
+  const { apply } = options;
   console.log(`${cards} card(s) looked at`);
   print(`${apply ? "Removed" : "To remove"}, for the message is`, removed);
   print(
@@ -61,8 +51,4 @@ try {
     redrawn,
   );
   console.log(`${failed} not settled: run this again`);
-  if (!apply) console.log("Nothing was changed. Add --apply to do it.");
-} finally {
-  await client.destroy();
-  await mongo.close();
-}
+});

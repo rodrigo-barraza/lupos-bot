@@ -5,7 +5,7 @@
  */
 
 import MongoService from "#root/services/MongoService.ts";
-import { MONGO_DB_NAME } from "#root/constants.ts";
+import { EMBED_DESCRIPTION_LIMIT, MONGO_DB_NAME } from "#root/constants.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 import { EmbedBuilder, Guild } from "discord.js";
 import type {
@@ -211,9 +211,6 @@ export function serverAvatarOf(
   const member = guild?.members.cache.get(user.id);
   return (member ?? user).displayAvatarURL({ size: 128 });
 }
-
-/** Discord's maximum embed description length. */
-export const EMBED_DESCRIPTION_LIMIT = 4096;
 
 /**
  * Truncates text to `max` characters at a line boundary, appending "…"

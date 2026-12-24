@@ -19,6 +19,7 @@ import {
   DAYS,
   countMessages,
   formatSince,
+  gridPeak,
   readActivity,
   summariseActivity,
 } from "#root/services/discord/MessageStats.ts";
@@ -80,7 +81,7 @@ export default {
     const member = await fetchMember(interaction.guild!, user.id);
     const name = member?.displayName ?? user.displayName;
     const week = hoursOf(activity);
-    const peak = busiest(week);
+    const peak = gridPeak(week);
 
     const { html, ...size } = drawHeatmap(week, activity.monthlyMessages);
     const image = await tryRenderHtmlToPng(html, {
@@ -90,7 +91,7 @@ export default {
     const imageName = "heatmap.png";
 
     const lines = [
-      `**${countMessages(activity.totalMessages)}**, most on ${DAYS[peak.day]}s around ${formatHour(peak.hour)}`,
+      `**${countMessages(activity.totalMessages)}**, most on ${DAYS[peak.row]}s around ${formatHour(peak.column)}`,
     ];
     if (!image) {
       lines.push(
@@ -126,20 +127,15 @@ function hoursOf({ heatmapData }: ActivitySummary): number[][] {
   );
 }
 
-function busiest(week: number[][]): { day: number; hour: number } {
-  const index = week.flat().indexOf(Math.max(...week.flat()));
-  return { day: Math.floor(index / 24), hour: index % 24 };
-}
-
 /** "9 pm" */
 function formatHour(hour: number): string {
   return `${hour % 12 || 12} ${hour >= 12 ? "pm" : "am"}`;
 }
 
-/** Two digits that count: 1,234 as 1,200. */
+/** Two digits that count, 1,234 as 1,200; never more than there were. */
 function rounded(count: number): number {
   const step = 10 ** Math.max(0, Math.floor(Math.log10(count)) - 1);
-  return Math.max(1, Math.round(count / step) * step);
+  return Math.max(1, Math.floor(count / step) * step);
 }
 
 /**
@@ -219,7 +215,7 @@ function drawWeek(week: number[][], steps: number[]): string {
     count === 0
       ? EMPTY_COLOR
       : colors[steps.findLastIndex((start) => count >= start)];
-  const peak = busiest(week);
+  const peak = gridPeak(week);
   return [
     ...[0, 6, 12, 18].map((hour) =>
       drawText(
@@ -243,8 +239,8 @@ function drawWeek(week: number[][], steps: number[]): string {
       ),
     ),
     drawBox(
-      left(peak.hour) - 0.5,
-      top(peak.day) - 0.5,
+      left(peak.column) - 0.5,
+      top(peak.row) - 0.5,
       CELL_WIDTH + 1,
       CELL_HEIGHT + 1,
       'rx="4" fill="none" stroke="#FFFFFF" stroke-width="1.6"',
@@ -272,6 +268,24 @@ function drawLegend(steps: number[], top: number): string {
   return parts.join("");
 }
 
+/** How wide a year is written. */
+const YEAR_WIDTH = 28;
+
+/** Where the years go: below their January, the newest first to get a place. */
+function placeYears(januaries: number[], left: (index: number) => number) {
+  const placed: { index: number; x: number }[] = [];
+  let limit = WIDTH - RIGHT;
+  for (const index of januaries.toReversed()) {
+    const fits = left(index) + YEAR_WIDTH <= limit;
+    // Only the newest may stand left of its month, at the edge.
+    if (!fits && placed.length > 0) continue;
+    const x = Math.min(left(index), limit - YEAR_WIDTH);
+    placed.push({ index, x });
+    limit = x - 4;
+  }
+  return placed;
+}
+
 /** A bar per month from the first one on, the busiest named in the title. */
 function drawMonths(months: MonthlyCount[], top: number): string {
   const indexOf = ({ year, month }: { year: number; month: number }) =>
@@ -295,7 +309,7 @@ function drawMonths(months: MonthlyCount[], top: number): string {
   const base = top + 22 + BAR_HEIGHT;
   const isNewYear = (index: number) => index % 12 === 0;
   const all = Array.from({ length: last - first + 1 }, (_, i) => first + i);
-  const years = all.filter(isNewYear);
+  const years = placeYears(all.filter(isNewYear), left);
   const cutAt = left(indexOf(peak));
   return [
     drawText("By month", LEFT, top + 10, {
@@ -326,11 +340,7 @@ function drawMonths(months: MonthlyCount[], top: number): string {
       : "",
     drawBox(LEFT, base, INNER, 1, 'fill="#4E5058"'),
     ...(years.length > 0
-      ? years.map((index) =>
-          drawText(String(index / 12), left(index), base + 15, {
-            anchor: left(index) > WIDTH - RIGHT - 28 ? "end" : "start",
-          }),
-        )
+      ? years.map(({ index, x }) => drawText(String(index / 12), x, base + 15))
       : [drawText(nameOf(first), LEFT, base + 15)]),
   ].join("");
 }

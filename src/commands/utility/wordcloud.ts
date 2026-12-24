@@ -27,8 +27,10 @@ import type { WordFrequency } from "#root/utilities/WordCounter.ts";
 
 const WIDTH = 1200;
 const HEIGHT = 780;
-// Discord shows it a third as wide: the smallest word is still 14 px there.
+// Discord shows it a third as wide: 42 is 14 px there.
 const SMALLEST_WORD = 42;
+/** With many long words all are drawn smaller, and below this, fewer. */
+const SMALLEST_READABLE = 36;
 const LARGEST_WORD = 180;
 /** Few enough to be read at a glance, and to be drawn large. */
 const DRAWN_WORDS = 40;
@@ -157,7 +159,8 @@ function widthOf(text: string): number {
  * A font size per word, by the square root of its count: the area of a word
  * says how often it was used. Words used equally often share one middle
  * size. d3-cloud leaves out what does not fit, so a long word is kept
- * narrower than the picture, and all are shrunk where they would fill it.
+ * narrower than the picture, and all are shrunk where they would fill it;
+ * the least used are left out where that would make them hard to read.
  */
 export function sizeWords(
   words: WordFrequency[],
@@ -169,14 +172,21 @@ export function sizeWords(
     const share = range === 0 ? 0.5 : (roots[index] - least) / range;
     const size = SMALLEST_WORD + (LARGEST_WORD - SMALLEST_WORD) * share;
     const widest = (WIDTH * 0.85) / widthOf(word.text);
-    return { ...word, size: Math.min(size, widest) };
+    return { ...word, size: Math.min(size, widest), wanted: size };
   });
   const area = sized.reduce(
     (sum, { text, size }) => sum + widthOf(text) * size * size,
     0,
   );
   const shrink = Math.min(1, Math.sqrt((WIDTH * HEIGHT * COVERED) / area));
-  return sized.map((word) => ({ ...word, size: word.size * shrink }));
+  const smallest = Math.min(...sized.map(({ wanted }) => wanted)) * shrink;
+  if (smallest < SMALLEST_READABLE && words.length > MIN_PICTURE_WORDS) {
+    return sizeWords(words.slice(0, -1));
+  }
+  return sized.map(({ wanted: _, size, ...word }) => ({
+    ...word,
+    size: size * shrink,
+  }));
 }
 
 // Generate HTML with word cloud using d3-cloud

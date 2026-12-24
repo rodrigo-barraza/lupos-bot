@@ -17,11 +17,10 @@ import type { Client, Guild, Message, TextChannel } from "discord.js";
 import config from "#root/config.ts";
 import MongoService from "#root/services/MongoService.ts";
 import utilities from "#root/utilities.ts";
-import { MONGO_DB_NAME } from "#root/constants.ts";
+import { EMBED_DESCRIPTION_LIMIT, MONGO_DB_NAME } from "#root/constants.ts";
 import { CAMPAIGN_ID } from "#root/services/DmCampaignService.ts";
 
 const INBOX_CHANNEL_NAME = "dm-inbox";
-const EMBED_DESCRIPTION_LIMIT = 4096;
 const EMBED_FIELD_LIMIT = 1024;
 const EMBED_COLOR = 0x5865f2;
 

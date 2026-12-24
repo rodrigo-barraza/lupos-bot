@@ -371,6 +371,21 @@ describe("/heatmap", () => {
       }
     });
 
+    it("writes no year over another when one has just begun", async () => {
+      archive.rows = [];
+      for (let year = 2019; year <= 2027; year++) {
+        archive.rows.push(cell({ year, month: 1 }), cell({ year, month: 2 }));
+      }
+      const { texts } = await readPicture();
+      const years = texts.filter(({ text }) => /^20\d\d$/.test(text));
+      const at = years.map(({ x }) => Number(x)).sort((a, b) => a - b);
+      expect(years.map(({ text }) => text)).toContain("2027");
+      expect(Math.max(...at) + 28).toBeLessThanOrEqual(400);
+      for (const [index, x] of at.slice(1).entries()) {
+        expect(x - at[index]).toBeGreaterThanOrEqual(28);
+      }
+    });
+
     it("keeps one busy month from flattening the others", async () => {
       archive.rows = [
         cell({ month: 1, count: 100 }),
@@ -472,5 +487,18 @@ describe("sizeWords", () => {
       { text: "short", value: 1 },
     ]);
     expect(size * 34 * 0.6).toBeLessThan(1200);
+  });
+
+  it("leaves words out before they get too small to read", () => {
+    const long = Array.from({ length: 40 }, (_, index) => ({
+      text: "incomprehensible".padEnd(18, String.fromCharCode(97 + index)),
+      value: 400 - index * 10,
+    }));
+    const drawn = sizeWords(long);
+    expect(drawn.length).toBeLessThan(40);
+    expect(drawn.length).toBeGreaterThanOrEqual(10);
+    expect(drawn[0].text).toBe(long[0].text);
+    const least = Math.min(...drawn.map(({ size }) => size));
+    expect(least).toBeGreaterThanOrEqual(36);
   });
 });
