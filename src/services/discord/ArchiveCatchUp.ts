@@ -14,7 +14,8 @@
 // stretch and never the rest.
 //
 // What cannot be read does not hold the mark up: a channel closed to the
-// bot, a server that is down on Discord's side. It has a mark of its own
+// bot, a server that is down on Discord's side, a list of threads that is
+// refused although the bot should see it. It has a mark of its own
 // instead, left where it was last read, and is read on from there once
 // that works again.
 //
@@ -36,6 +37,7 @@ import {
   archivableChannels,
   canReadHistory,
   closedChannelIds,
+  GUILD_PREFIX,
   isAccessRefused,
 } from "#root/services/discord/ArchivableChannels.ts";
 import {
@@ -68,7 +70,7 @@ interface ArchiveState {
   _id: string;
   /** The mark: everything said before it is archived... */
   at: Date;
-  /** ...but in these channels and servers, closed to the bot, only up to their own. */
+  /** ...but in what was closed to the bot, by its key, only up to its own. */
   closedSince?: Record<string, Date>;
 }
 
@@ -92,8 +94,10 @@ interface Reading {
 
 const STATE_ID = "archiveMark";
 
-/** A server's oldest channel can have the id of the server itself. */
-const GUILD_PREFIX = "guild-";
+// A mark's key is the id of a channel, or that of a server after
+// GUILD_PREFIX. With this in front it stands for the threads of that
+// channel, or the active ones of that server, that could not be listed.
+const THREADS_PREFIX = "threads-";
 
 const states = (mongo: MongoClient) =>
   mongo.db(MONGO_DB_NAME).collection<ArchiveState>("BotState");
@@ -144,7 +148,7 @@ async function loadState(mongo: MongoClient): Promise<ArchiveState> {
 }
 
 /** Leave a mark for each closed one; one that stands already stays. */
-function closedMarks(closedIds: Set<string>, ms: number) {
+function closedMarks(closedIds: Iterable<string>, ms: number) {
   const marks = [...closedIds].map((id) => [`closedSince.${id}`, new Date(ms)]);
   return marks.length > 0 ? { $min: Object.fromEntries(marks) } : {};
 }
@@ -257,12 +261,16 @@ async function readFromMark(
   const closed = findClosed(client);
   closedBefore = closed;
   const listing: Listing = new Map();
+  const refused = new Set<string>();
   let unlisted = 0;
   for (const guild of client.guilds.cache.values()) {
     if (closed.has(GUILD_PREFIX + guild.id)) continue;
     listing.set(
       guild.id,
-      await archivableChannels(guild, new Date(fromMs), () => unlisted++),
+      await archivableChannels(guild, new Date(fromMs), (refusedPlace) => {
+        if (refusedPlace) refused.add(THREADS_PREFIX + refusedPlace);
+        else unlisted++;
+      }),
     );
   }
   const outcome = await readOn(client, mongo, {
@@ -273,7 +281,7 @@ async function readFromMark(
     moveTo: async (toMs, sinceMs, closedIds) => {
       await updateState(mongo, {
         $set: { at: new Date(toMs) },
-        ...closedMarks(new Set([...closed, ...closedIds]), sinceMs),
+        ...closedMarks([...closed, ...refused, ...closedIds], sinceMs),
       });
     },
   });
@@ -313,7 +321,7 @@ function openGuild(client: Client, guildId: string): Guild | "deleted" | null {
   return guild.available === false ? null : guild;
 }
 
-/** Read a server, or a channel and its threads, on from its own mark. */
+/** Read what a mark stands for on from it: a server, a channel, or threads. */
 async function readReopened(
   client: Client,
   mongo: MongoClient,
@@ -321,23 +329,33 @@ async function readReopened(
   since: Date,
 ): Promise<"whole" | "failed" | "closed"> {
   const mark = `closedSince.${id}`;
-  const place = id.startsWith(GUILD_PREFIX)
-    ? openGuild(client, id.slice(GUILD_PREFIX.length))
-    : await openChannel(client, id);
+  const isThreadList = id.startsWith(THREADS_PREFIX);
+  const placeId = isThreadList ? id.slice(THREADS_PREFIX.length) : id;
+  const place = placeId.startsWith(GUILD_PREFIX)
+    ? openGuild(client, placeId.slice(GUILD_PREFIX.length))
+    : await openChannel(client, placeId);
   if (!place) return "closed";
   if (place !== "deleted") {
     const fromMs = since.getTime() - OVERLAP_MS;
+    const refused = new Set<string>();
     let unlisted = 0;
     const [guild, channel] = "guild" in place ? [place.guild, place] : [place];
-    const onlyId = channel?.id ?? null;
-    const channels = channel?.isThread()
+    const onlyId = channel || isThreadList ? placeId : null;
+    const listed = channel?.isThread()
       ? new Collection([[channel.id, channel as GuildTextBasedChannel]])
       : await archivableChannels(
           guild,
           new Date(fromMs),
-          () => unlisted++,
+          (refusedPlace) => {
+            if (refusedPlace) refused.add(THREADS_PREFIX + refusedPlace);
+            else unlisted++;
+          },
           onlyId,
         );
+    if (refused.has(id)) return "closed";
+    const channels = isThreadList
+      ? listed.filter((entry) => entry.isThread())
+      : listed;
     const outcome = await readOn(client, mongo, {
       listing: new Map([[guild.id, channels]]),
       unlisted,
@@ -346,7 +364,7 @@ async function readReopened(
       moveTo: async (toMs, sinceMs, closedIds) => {
         await updateState(mongo, {
           $set: { [mark]: new Date(toMs) },
-          ...closedMarks(closedIds, sinceMs),
+          ...closedMarks([...refused, ...closedIds], sinceMs),
         });
       },
     });

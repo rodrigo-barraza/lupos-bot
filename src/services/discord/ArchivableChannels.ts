@@ -23,6 +23,16 @@ const THREAD_PARENT_TYPES = new Set([
   ChannelType.GuildMedia,
 ]);
 
+/** A server's oldest channel can have the id of the server itself. */
+export const GUILD_PREFIX = "guild-";
+
+/**
+ * Hears of a list of threads that could not be read but may be later. When
+ * Discord refused it although the bot should see it, `refusedPlace` is the
+ * id of its channel, or GUILD_PREFIX and the id of its server.
+ */
+type OnUnlisted = (refusedPlace: string | null) => void;
+
 /** Whether Discord refused access; asking again at once gets the same answer. */
 export function isAccessRefused(error: unknown): boolean {
   return (error as { status?: number } | null)?.status === 403;
@@ -70,13 +80,13 @@ export function closedChannelIds(guild: Guild): string[] {
  * channels (text, announcement, voice and stage chat) and threads, active
  * and archived. Archived threads are walked newest first and stop at
  * `since`, since a thread archived before it has no message after it.
- * `onUnlisted` hears of a list that could not be read but may be later.
- * `onlyId` limits it to one channel and its threads.
+ * `onlyId` limits it to one channel and its threads, or with GUILD_PREFIX
+ * to what is known without asking for archived threads.
  */
 export async function archivableChannels(
   guild: Guild,
   since: Date | null,
-  onUnlisted: () => void = () => {},
+  onUnlisted: OnUnlisted = () => {},
   onlyId: string | null = null,
 ): Promise<Collection<string, GuildTextBasedChannel>> {
   const channels = new Collection<string, GuildTextBasedChannel>();
@@ -93,7 +103,7 @@ export async function archivableChannels(
     console.warn(
       `[CHANNELS] Active threads of ${guild.name} not listed: ${errorMessage(error)}`,
     );
-    if (!isAccessRefused(error)) onUnlisted();
+    onUnlisted(isAccessRefused(error) ? GUILD_PREFIX + guild.id : null);
   }
   for (const parent of guild.channels.cache.values()) {
     if (!THREAD_PARENT_TYPES.has(parent.type) || !("threads" in parent)) {
@@ -104,7 +114,7 @@ export async function archivableChannels(
       channels.set(thread.id, thread);
     }
   }
-  if (!onlyId) return channels;
+  if (!onlyId || onlyId.startsWith(GUILD_PREFIX)) return channels;
   return channels.filter(
     ({ id, parentId }) => id === onlyId || parentId === onlyId,
   );
@@ -121,7 +131,7 @@ export async function archivableChannels(
 async function archivedThreads(
   parent: Extract<GuildBasedChannel, { threads: unknown }>,
   since: Date | null,
-  onUnlisted: () => void,
+  onUnlisted: OnUnlisted,
 ): Promise<AnyThreadChannel[]> {
   const isRecent = (thread: AnyThreadChannel) =>
     !since || (thread.archiveTimestamp ?? Date.now()) >= since.getTime();
@@ -158,7 +168,12 @@ async function archivedThreads(
         before = last;
       }
     } catch (error: unknown) {
-      if (!isAccessRefused(error)) onUnlisted();
+      if (!isAccessRefused(error)) onUnlisted(null);
+      // Private lists are refused without Manage Threads, and every list of
+      // a closed channel is.
+      else if (type === "public" && canReadHistory(parent)) {
+        onUnlisted(parent.id);
+      }
       if (type === "private" && fetchAll) {
         // Without Manage Threads only joined private threads can be listed.
         console.warn(

@@ -42,6 +42,9 @@ interface Said {
   author: { id: string };
 }
 
+const refusal = () =>
+  Object.assign(new Error("Missing Access"), { status: 403 });
+
 /** A channel with its history, which only an open one hands out. */
 function fakeChannel(name: string) {
   const said: Said[] = [];
@@ -66,7 +69,7 @@ function fakeChannel(name: string) {
     messages: {
       fetch: async ({ limit, before }: { limit: number; before?: string }) => {
         if (state.refuses) {
-          throw Object.assign(new Error("Missing Access"), { status: 403 });
+          throw refusal();
         }
         const page = said
           .filter(({ id }) => !before || BigInt(id) < BigInt(before))
@@ -94,6 +97,39 @@ function fakeChannel(name: string) {
   return { channel, state, say, refresh };
 }
 
+/**
+ * A channel with an archived thread, which only the public list names. The
+ * bot has no Manage Threads: private lists are always refused.
+ */
+function fakeParent(type: ChannelType.GuildText | ChannelType.GuildForum) {
+  const parent = fakeChannel("parent");
+  const thread = fakeChannel("thread");
+  const list = { isRefused: false, isEmpty: false, asked: 0 };
+  thread.channel.id = String(idAt(START - 200 * DAY));
+  Object.assign(thread.channel, {
+    isThread: () => true,
+    parentId: parent.channel.id,
+    permissionsFor: parent.channel.permissionsFor,
+  });
+  Object.assign(parent.channel, {
+    type,
+    isTextBased: () => type === ChannelType.GuildText,
+    threads: {
+      fetchArchived: async (options: { type: string }) => {
+        if (options.type !== "public") throw refusal();
+        list.asked++;
+        if (list.isRefused || !parent.state.isOpen) throw refusal();
+        const named = list.isEmpty ? [] : [thread.channel];
+        return {
+          threads: new Map(named.map((entry) => [entry.id, entry])),
+          hasMore: false,
+        };
+      },
+    },
+  });
+  return { parent, thread, list };
+}
+
 function fakeDiscord(...fakes: ReturnType<typeof fakeChannel>[]) {
   const channels = new Collection(
     fakes.map(({ channel }) => [channel.id, channel]),
@@ -104,7 +140,9 @@ function fakeDiscord(...fakes: ReturnType<typeof fakeChannel>[]) {
     available: true,
     channels: {
       cache: channels,
-      fetchActiveThreads: async () => ({ threads: new Map() }),
+      fetchActiveThreads: async () => ({
+        threads: new Map<string, unknown>(),
+      }),
     },
   };
   for (const { channel } of fakes) Object.assign(channel, { guild });
@@ -248,9 +286,7 @@ describe("a channel closed to the bot", () => {
     await catchUp(discord as never, archive.mongo);
     const ask = vi
       .spyOn(discord.channels, "fetch")
-      .mockRejectedValue(
-        Object.assign(new Error("Missing Access"), { status: 403 }),
-      );
+      .mockRejectedValue(refusal());
     const triedAt = new Set<number>();
     for (let minute = 1; minute <= 200; minute++) {
       vi.setSystemTime(START + minute * MINUTE);
@@ -278,6 +314,62 @@ describe("a channel closed to the bot", () => {
     expect(state().closedSince).toHaveProperty(mods.channel.id);
     discord.channels.cache.delete(mods.channel.id);
     await moveMark(discord as never, archive.mongo);
+    expect(state().closedSince).toEqual({});
+  });
+});
+
+describe("a list of threads refused to a bot that should see it", () => {
+  it("is asked for again by the periodic step, and what it names is read", async () => {
+    const { parent, thread, list } = fakeParent(ChannelType.GuildText);
+    const discord = fakeDiscord(parent) as never;
+    const { archive, contents, state } = archiveMarkedAt(START - MINUTE);
+    parent.say("in the channel", START - 2);
+    thread.say("in the thread", START - 1);
+    list.isRefused = true;
+    await catchUp(discord, archive.mongo);
+    for (let minute = 1; minute < 15; minute++) {
+      vi.setSystemTime(START + minute * MINUTE);
+      await moveMark(discord, archive.mongo);
+    }
+    expect(contents()).toEqual(["in the channel"]);
+    expect(Object.keys(state().closedSince ?? {})).toEqual([
+      `threads-${parent.channel.id}`,
+    ]);
+    // By the catch-up, then after 1, 3 and 7 minutes.
+    expect(list.asked).toBe(4);
+
+    list.isRefused = false;
+    vi.setSystemTime(START + 15 * MINUTE);
+    await moveMark(discord, archive.mongo);
+    expect(contents()).toEqual(["in the channel", "in the thread"]);
+    expect(state().closedSince).toEqual({});
+  });
+
+  it("is asked for again also when it is the server's list of active ones", async () => {
+    const { parent, thread, list } = fakeParent(ChannelType.GuildForum);
+    const discord = fakeDiscord(parent);
+    const { channels } = discord.guilds.cache.get("guild")!;
+    const { archive, contents, state } = archiveMarkedAt(START - MINUTE);
+    list.isEmpty = true;
+    thread.say("in the thread", START - 1);
+    const listActive = vi
+      .spyOn(channels, "fetchActiveThreads")
+      .mockRejectedValue(refusal());
+    await catchUp(discord as never, archive.mongo);
+    await moveMark(discord as never, archive.mongo);
+    expect(contents()).toEqual([]);
+    expect(Object.keys(state().closedSince ?? {})).toEqual([
+      "threads-guild-guild",
+    ]);
+    // Asking again does not go through the archived threads of every channel.
+    expect(list.asked).toBe(1);
+
+    listActive.mockResolvedValue({
+      threads: new Map([[thread.channel.id, thread.channel]]),
+    });
+    vi.setSystemTime(START + 2 * MINUTE);
+    await moveMark(discord as never, archive.mongo);
+    expect(contents()).toEqual(["in the thread"]);
     expect(state().closedSince).toEqual({});
   });
 });

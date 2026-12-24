@@ -121,7 +121,9 @@ export function fakeArchive() {
       createIndex: vi.fn(async () => answer()),
       findOne: vi.fn(async (filter: Doc) => {
         answer();
-        return docs.find((doc) => matches(doc, filter)) ?? null;
+        return structuredClone(
+          docs.find((doc) => matches(doc, filter)) ?? null,
+        );
       }),
       find: vi.fn((filter: Doc) => {
         let order: Doc = {};
