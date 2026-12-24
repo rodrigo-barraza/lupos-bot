@@ -96,6 +96,21 @@ function formatAbsoluteAndRelative(ms: number) {
 }
 
 /**
+ * When a member's newest message was sent, or null when they have none.
+ * `messages` runs oldest to newest; `exceptId` is a message not to count.
+ */
+function lastMessageDates(
+  messages: Message[],
+  userId: string,
+  exceptId?: string,
+) {
+  const last = messages.findLast(
+    (message) => message.author.id === userId && message.id !== exceptId,
+  );
+  return last ? formatAbsoluteAndRelative(last.createdTimestamp) : null;
+}
+
+/**
  * Resolve a userId into memberMentionsCollection or userMentionsCollection.
  * Checks cache first, then falls back to guild API fetch.
  * Deduplicates logic previously repeated in name-match and group-reference blocks.
@@ -337,25 +352,12 @@ export async function generateDescription(
     return systemPrompt;
   }
 
-  let messageSentAt: string | null = null;
-  let messageSentAtRelative: string | null = null;
   const combinedNames = utilities.getCombinedNamesFromUserOrMember({
     member,
     user,
   });
-
-  if (messages?.length) {
-    const lastMessageSentByUser = messages.find(
-      (message: Message) => message.author.id === user.id,
-    );
-    if (lastMessageSentByUser) {
-      const { absolute, relative } = formatAbsoluteAndRelative(
-        lastMessageSentByUser.createdTimestamp,
-      );
-      messageSentAt = absolute;
-      messageSentAtRelative = relative;
-    }
-  }
+  // The message being answered says nothing about when they last spoke.
+  const lastSent = lastMessageDates(messages, user.id, message.id);
 
   systemPrompt += `\n\n# About me: ${combinedNames}`;
   systemPrompt += `\n- PRIMARY TARGET: You're replying to me only (aware of others but ignore them)`;
@@ -439,8 +441,8 @@ export async function generateDescription(
       formatAbsoluteAndRelative(user.createdTimestamp);
     systemPrompt += `\n- Account creation date: ${accountCreatedAt} (${accountCreatedAtRelative})`;
   }
-  if (messageSentAt && messageSentAtRelative) {
-    systemPrompt += `\n- Last message sent on: ${messageSentAt} (${messageSentAtRelative})`;
+  if (lastSent) {
+    systemPrompt += `\n- Last message sent on: ${lastSent.absolute} (${lastSent.relative})`;
   }
 
   // is timed out
@@ -588,16 +590,9 @@ function buildParticipantRosterLine(
   const totalMessages = messages.filter(
     (message: Message) => message.author.id === id,
   ).length;
-  if (totalMessages) {
-    const lastMessageSentByUser = messages.find(
-      (message: Message) => message.author.id === id,
-    );
-    if (lastMessageSentByUser) {
-      const { relative } = formatAbsoluteAndRelative(
-        lastMessageSentByUser.createdTimestamp,
-      );
-      line += ` — ${totalMessages} of the last ${messages.length} messages, last one ${relative}`;
-    }
+  const lastSent = lastMessageDates(messages, id);
+  if (lastSent) {
+    line += ` — ${totalMessages} of the last ${messages.length} messages, last one ${lastSent.relative}`;
   }
   if (user?.bot) {
     line += ` — bot`;
@@ -1311,7 +1306,7 @@ export async function buildAndGenerateReply({
 
     if (messagesEmojisCollection?.size) {
       systemPrompt += `\n\n# A list of custom emoji names and their descriptions in this conversation (${messagesEmojisCollection.size})`;
-      systemPrompt += `\nTo use these emojis, simply type the name of the emoji. Good examples: <a:emoji_name:1065508812565528596>, <emoji_name:1065508812565528596>. Bad example: :emoji_name:`;
+      systemPrompt += `\nTo use these emojis, type them exactly as listed. Good examples: <a:emoji_name:1065508812565528596> (animated), <:emoji_name:1065508812565528596>. Bad example: :emoji_name:`;
 
       for (const [emoji, emojiObj] of messagesEmojisCollection.entries()) {
         const emojiObject = emojiObj as { caption?: string };

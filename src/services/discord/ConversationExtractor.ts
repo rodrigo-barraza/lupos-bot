@@ -52,9 +52,11 @@ interface MessageProcessingData {
   sequentialUserMessages: number;
   repliedMessage?: Message;
 }
-// function to split emoji name and id, example: <:monkaHmm:722280797025075271>
+// One custom emoji token: <:monkaHmm:722280797025075271>, <a:party:…>
+const CUSTOM_EMOJI = /<(a)?:(\w+):(\d+)>/;
+
 export async function splitEmojiNameAndId(emoji: string) {
-  const match = emoji.match(/<(a)?:(.+):(\d+)>/);
+  const match = emoji.match(CUSTOM_EMOJI);
   if (match) {
     return {
       animated: !!match[1],
@@ -72,27 +74,18 @@ export async function extractEmojisFromAllMessage(
 ) {
   // Returns a Collection of emojis with their captions
   const messageEmojisCollection = new Collection<string, unknown>();
-  const messageEmojis =
-    (message as Message).content
-      .split(" ")
-      .filter((part: string) => /<(a)?:.+:\d+>/g.test(part)) || [];
+  // Emojis may touch each other or the words around them.
+  const messageEmojis = ((message as Message).content ?? "").matchAll(
+    new RegExp(CUSTOM_EMOJI, "g"),
+  );
+  // Map URL to original emoji string
+  const emojiMapping = new Map<string, string>();
+  for (const [emoji, , , emojiId] of messageEmojis) {
+    emojiMapping.set(`https://cdn.discordapp.com/emojis/${emojiId}.png`, emoji);
+  }
 
-  if (messageEmojis.length > 0) {
-    // Prepare all emoji URLs and create a mapping
-    const emojiUrls: string[] = [];
-    const emojiMapping = new Map(); // Map URL to original emoji string
-
-    for (const emoji of messageEmojis) {
-      const parsedEmoji = emoji.replace(/[\n#]/g, "");
-      const parts = parsedEmoji.split(":");
-      const lastPart = parts[parts.length - 1] || "";
-      const emojiId = lastPart.slice(0, -1);
-      const emojiUrl = `https://cdn.discordapp.com/emojis/${emojiId}.png`;
-
-      emojiUrls.push(emojiUrl);
-      emojiMapping.set(emojiUrl, emoji);
-    }
-
+  if (emojiMapping.size > 0) {
+    const emojiUrls = [...emojiMapping.keys()];
     // Caption all images at once
     const { imagesMap } = await AIService.captionImages(
       emojiUrls,
@@ -133,6 +126,19 @@ export function prefetchMessageCaptions(
   });
   prefetch(() => extractEmojisFromAllMessage(message, localMongo));
   prefetch(() => collectStickerPart(message, localMongo));
+}
+
+/** A participant's picture: their avatar for this server, else their own. */
+function avatarUrlOf(user: User, member: GuildMember | null) {
+  if (!user.avatar && !member?.avatar) return null;
+  return utilities.getDiscordAvatarUrl(
+    user.id,
+    user.avatar,
+    512,
+    member?.avatar
+      ? { guildId: member.guild.id, avatarHash: member.avatar }
+      : null,
+  );
 }
 
 export interface ExtractContentOptions {
@@ -427,16 +433,7 @@ export async function extractContentFromMessages(
 
           // Store avatar URLs — the agent calls describe_image on-demand
           // instead of pre-captioning every avatar on every message.
-          let avatarUrl: string | null = null;
-          if (user) {
-            avatarUrl = user.avatar
-              ? utilities.getDiscordAvatarUrl(user.id, user.avatar)
-              : null;
-          }
-          if (member?.avatar) {
-            avatarUrl = utilities.getDiscordAvatarUrl(member.id, member.avatar);
-          }
-
+          const avatarUrl = avatarUrlOf(user, member);
           if (avatarUrl) {
             participantsAvatarsCollection.set(user.id, avatarUrl);
           }

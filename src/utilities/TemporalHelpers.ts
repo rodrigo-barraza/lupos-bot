@@ -27,6 +27,21 @@ const RELATIVE_UNITS: Array<{ unit: Intl.RelativeTimeFormatUnit; divisor: number
   { unit: "second", divisor: 1 },
 ];
 
+/** "January 05, 2026" */
+function longDate(zdt: Temporal.ZonedDateTime): string {
+  return zdt.toLocaleString("en-US", {
+    year: "numeric", month: "long", day: "2-digit",
+  });
+}
+
+/** "03:04:05 PM" */
+function clockTime(zdt: Temporal.ZonedDateTime): string {
+  return zdt.toLocaleString("en-US", {
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+    hour12: true,
+  });
+}
+
 const TemporalHelpers = {
   // ─── Construction ─────────────────────────────────────────────
 
@@ -73,18 +88,10 @@ const TemporalHelpers = {
   format(zdt: Temporal.ZonedDateTime, pattern: string): string {
     switch (pattern) {
       case "yyyy-MM-dd HH:mm:ss a":
-        return zdt.toLocaleString("en-US", {
-          year: "numeric", month: "2-digit", day: "2-digit",
-          hour: "2-digit", minute: "2-digit", second: "2-digit",
-          hour12: true,
-        }).replace(/(\d{2})\/(\d{2})\/(\d{4})/, "$3-$1-$2");
+        return `${zdt.toPlainDate().toString()} ${clockTime(zdt)}`;
 
       case "LLLL dd, yyyy 'at' hh:mm:ss a":
-        return zdt.toLocaleString("en-US", {
-          year: "numeric", month: "long", day: "2-digit",
-          hour: "2-digit", minute: "2-digit", second: "2-digit",
-          hour12: true,
-        }).replace(",", " at").replace(/,/, "");
+        return `${longDate(zdt)} at ${clockTime(zdt)}`;
 
       case "h:mm:ss a":
         return zdt.toLocaleString("en-US", {
@@ -93,22 +100,21 @@ const TemporalHelpers = {
         });
 
       case "hh:mm:ss a":
-        return zdt.toLocaleString("en-US", {
-          hour: "2-digit", minute: "2-digit", second: "2-digit",
-          hour12: true,
-        });
+        return clockTime(zdt);
 
       case "LLLL dd, yyyy":
-        return zdt.toLocaleString("en-US", {
-          year: "numeric", month: "long", day: "2-digit",
-        });
+        return longDate(zdt);
 
-      case "cccc, LLLL dd, yyyy 'at' h:mm a":
-        return zdt.toLocaleString("en-US", {
+      case "cccc, LLLL dd, yyyy 'at' h:mm a": {
+        const date = zdt.toLocaleString("en-US", {
           weekday: "long", year: "numeric", month: "long", day: "numeric",
+        });
+        const time = zdt.toLocaleString("en-US", {
           hour: "numeric", minute: "2-digit",
           hour12: true,
-        }).replace(/,\s*(\d)/, " at $1");
+        });
+        return `${date} at ${time}`;
+      }
 
       case "yyyy-MM-dd HH:mm:ss": {
         const plainDateTime = zdt.toPlainDateTime();
@@ -187,10 +193,14 @@ const TemporalHelpers = {
     const targetInstant = zdt.toInstant();
     const diffSeconds = Number(nowInstant.epochMilliseconds - targetInstant.epochMilliseconds) / 1000;
 
-    for (const { unit, divisor } of RELATIVE_UNITS) {
-      const value = diffSeconds / divisor;
-      if (Math.abs(value) >= 1 || unit === "second") {
-        return rtf.format(-Math.round(value), unit);
+    for (const [index, { unit, divisor }] of RELATIVE_UNITS.entries()) {
+      // A smaller unit that rounds up to this one is said in this one:
+      // 59 min 40 s is "1 hour ago", never "60 minutes ago".
+      const smaller = RELATIVE_UNITS[index + 1]?.divisor ?? divisor;
+      const distance = Math.abs(diffSeconds);
+      const rounded = Math.max(distance, Math.round(distance / smaller) * smaller);
+      if (rounded >= divisor || unit === "second") {
+        return rtf.format(-Math.round(diffSeconds / divisor), unit);
       }
     }
     return rtf.format(0, "second");

@@ -133,6 +133,50 @@ describe("buildAndGenerateReply — agent request", () => {
   });
 });
 
+describe("buildAndGenerateReply — when people last spoke", () => {
+  const BOB_ID = "800000000000000002";
+  const HOUR = 60 * 60 * 1000;
+
+  it("reads each person's newest message, not counting the one being answered", async () => {
+    agentReply("hi");
+    const input = turnInput() as unknown as {
+      queuedDatum: { message: { author: object }; recentMessages: unknown };
+      memberMentionsCollection: InstanceType<typeof Collection>;
+      participantsCollection: InstanceType<typeof Collection>;
+    };
+    const { message } = input.queuedDatum;
+    const alice = { ...message.author, createdTimestamp: 1_600_000_000_000 };
+    const bob = { id: BOB_ID, username: "bob" };
+    Object.assign(message, { author: alice, createdTimestamp: Date.now() });
+    const said = (id: string, author: object, hoursAgo: number) =>
+      [
+        id,
+        {
+          id,
+          author,
+          cleanContent: "",
+          createdTimestamp: Date.now() - hoursAgo * HOUR,
+        },
+      ] as const;
+    // Oldest to newest, the trigger last.
+    input.queuedDatum.recentMessages = new Collection([
+      said("1", alice, 9),
+      said("2", bob, 8),
+      said("3", alice, 3),
+      said("4", bob, 2),
+      ["700000000000000042", message],
+    ] as never);
+    input.memberMentionsCollection.set(BOB_ID, { id: BOB_ID, user: bob });
+    input.participantsCollection.set(AUTHOR_ID, { user: alice });
+
+    await buildAndGenerateReply(input as never);
+
+    const prompt = JSON.stringify(sentRequest());
+    expect(prompt).toMatch(/Last message sent on: [^\\]*\(3 hours ago\)/);
+    expect(prompt).toContain("2 of the last 5 messages, last one 2 hours ago");
+  });
+});
+
 describe("buildAndGenerateReply — ambient turns", () => {
   it("tells him he wasn't addressed and may pass", async () => {
     agentReply("try the place on main");
