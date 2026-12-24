@@ -9,6 +9,7 @@ import {
 import type {
   ChatInputCommandInteraction,
   ButtonInteraction,
+  Guild,
   SlashCommandIntegerOption,
   MessageComponentInteraction,
 } from "discord.js";
@@ -21,7 +22,9 @@ import {
 } from "./commandUtils.ts";
 import { WRONG_GUESS_ROASTS } from "../../constants/GuessWhoConstants.ts";
 import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
-import { adjustGold } from "./gold/goldRepository.ts";
+import { computeVisibleChannels } from "#root/services/discord/ChannelVisibility.ts";
+import { replyPrivately } from "./deathroll/posting.ts";
+import { payFromHouse } from "./gold/goldEscrow.ts";
 import { GUESSWHO_CORRECT_GOLD } from "./gold/goldMath.ts";
 
 interface GuessOption {
@@ -35,7 +38,60 @@ interface GuessData {
   isCorrect: boolean;
   guessedName: string;
   pointsChange: number;
+  /** The player's total right after this guess. */
+  score: number;
 }
+
+/** The channels and threads whose messages may be repeated in public. */
+function publicChannelIds(guild: Guild): string[] {
+  const { channelIds, threadIds } = computeVisibleChannels(guild, null);
+  return [...channelIds, ...threadIds];
+}
+
+/** Discord refuses an embed whose field holds more than this. */
+const FIELD_VALUE_LIMIT = 1024;
+
+/** The latest guesses that fit one embed field, and how many came before. */
+function fitGuesses(lines: string[]): string {
+  for (let hidden = 0; hidden < lines.length; hidden++) {
+    const shown = lines.slice(hidden).join("\n");
+    const text =
+      hidden === 0
+        ? shown
+        : `-# +${hidden} earlier guess${hidden === 1 ? "" : "es"}\n${shown}`;
+    if (text.length <= FIELD_VALUE_LIMIT) return text;
+  }
+  return (lines.at(-1) ?? "").slice(0, FIELD_VALUE_LIMIT);
+}
+
+function quoteLines(text: string): string {
+  return text
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n");
+}
+
+/** Adds a guess to the player's total and returns the new total. */
+async function addPoints(
+  guildId: string,
+  user: { id: string; username: string },
+  points: number,
+): Promise<number> {
+  const updated = await getMongoDb()
+    .collection("GuessWhoGameScore")
+    .findOneAndUpdate(
+      { userId: user.id, guildId },
+      {
+        $inc: { score: points },
+        $set: { username: user.username, lastUpdated: new Date() },
+      },
+      { upsert: true, returnDocument: "after" },
+    );
+  return updated?.score ?? points;
+}
+
+/** How a round ends by itself; anything else took its message away. */
+const ROUND_END_REASONS = ["time", "correct_answer", "all_eliminated"];
 
 export default {
   data: addTimePeriodOptions(
@@ -56,13 +112,18 @@ export default {
   async execute(interaction: ChatInputCommandInteraction) {
     const db = getMongoDb();
     const messagesCollection = db.collection("Messages");
-    const scoresCollection = db.collection("GuessWhoGameScore");
 
     await interaction.deferReply();
 
-    // Get time parameters
-    const channel =
-      interaction.options.getChannel("channel") || interaction.channel;
+    // The quote comes from the channel the game is played in, and only when
+    // @everyone can read it; the names to choose from follow the same rule.
+    const { channel, channelId } = interaction;
+    const publicChannels = publicChannelIds(interaction.guild!);
+    if (!publicChannels.includes(channelId)) {
+      return interaction.editReply({
+        content: "❓ Play this in a channel everyone here can read!",
+      });
+    }
     const minLength = interaction.options.getInteger("min_length") || 20;
 
     const { unixStartDate, label: periodLabel } = resolvePeriod(interaction);
@@ -73,6 +134,7 @@ export default {
       ...EXCLUDE_SOFT_DELETED,
       createdTimestamp: { $gte: unixStartDate },
       guildId: interaction.guildId,
+      channelId,
       "author.bot": { $ne: true },
       "author.id": { $ne: invokerId },
       content: {
@@ -84,10 +146,6 @@ export default {
         $gte: [{ $strLenCP: "$content" }, minLength],
       },
     };
-
-    if (channel) {
-      match.channelId = channel.id;
-    }
 
     let chosenMessage: Document | null = null;
     const nowTimestamp = Date.now();
@@ -104,7 +162,7 @@ export default {
         .find({
           ...EXCLUDE_SOFT_DELETED,
           guildId: interaction.guildId,
-          ...(channel ? { channelId: channel.id } : {}),
+          channelId,
           createdTimestamp: { $gte: randomTimestamp },
         })
         .sort({ createdTimestamp: 1 })
@@ -117,7 +175,7 @@ export default {
           .find({
             ...EXCLUDE_SOFT_DELETED,
             guildId: interaction.guildId,
-            ...(channel ? { channelId: channel.id } : {}),
+            channelId,
             createdTimestamp: { $lte: randomTimestamp, $gte: unixStartDate },
           })
           .sort({ createdTimestamp: -1 })
@@ -187,8 +245,9 @@ export default {
 
       let decoyMessageBatch = await messagesCollection
         .find({
+          ...EXCLUDE_SOFT_DELETED,
           guildId: interaction.guildId,
-          ...(channel ? { channelId: channel.id } : {}),
+          channelId,
           createdTimestamp: { $gte: randomTimestamp },
         })
         .sort({ createdTimestamp: 1 })
@@ -198,8 +257,9 @@ export default {
       if (decoyMessageBatch.length === 0) {
         decoyMessageBatch = await messagesCollection
           .find({
+            ...EXCLUDE_SOFT_DELETED,
             guildId: interaction.guildId,
-            ...(channel ? { channelId: channel.id } : {}),
+            channelId,
             createdTimestamp: { $lte: randomTimestamp, $gte: unixStartDate },
           })
           .sort({ createdTimestamp: -1 })
@@ -230,7 +290,9 @@ export default {
     if (uniqueDecoys.size < 7) {
       const recentMessages = await messagesCollection
         .find({
+          ...EXCLUDE_SOFT_DELETED,
           guildId: interaction.guildId,
+          channelId: { $in: publicChannels },
         })
         .sort({ createdTimestamp: -1 })
         .limit(200)
@@ -337,7 +399,7 @@ export default {
 
       const embed = new EmbedBuilder()
         .setTitle(`❓ Guess Who? ${titleSuffix}`)
-        .setDescription(`**Guess who said this:**\n\n> ${displayContent}`)
+        .setDescription(`**Guess who said this:**\n\n${quoteLines(displayContent)}`)
         .setColor(color)
         .setFooter({
           text: `Message from ${new Date(message.createdTimestamp).toLocaleDateString()} • Time period: ${periodLabel}`,
@@ -358,7 +420,7 @@ export default {
         ).length;
         embed.addFields({
           name: `📋 Guesses (${remaining} option${remaining !== 1 ? "s" : ""} remaining)`,
-          value: guessLog.join("\n"),
+          value: fitGuesses(guessLog),
         });
       }
 
@@ -439,46 +501,45 @@ export default {
       // Calculate points change
       const pointsChange = isCorrect ? 1 : -2;
 
-      // Update score in database
-      const updatedDoc = await scoresCollection.findOneAndUpdate(
-        {
-          userId: i.user.id,
-          guildId: interaction.guildId,
-        },
-        {
-          $inc: { score: pointsChange },
-          $set: {
-            username: i.user.username,
-            lastUpdated: new Date(),
-          },
-        },
-        { upsert: true, returnDocument: "after" },
-      );
-
-      const currentScore = updatedDoc?.score ?? pointsChange;
-
-      guesses.set(i.user.id, {
+      // The guess is taken before the score is written, so a second click
+      // meanwhile cannot count twice.
+      const guess: GuessData = {
         guessedUserId: userId,
         isCorrect,
         guessedName: userDisplayNames.get(userId) ?? "Unknown",
         pointsChange,
-      });
+        score: pointsChange,
+      };
+      guesses.set(i.user.id, guess);
+      try {
+        guess.score = await addPoints(
+          interaction.guildId!,
+          i.user,
+          pointsChange,
+        );
+      } catch (error: unknown) {
+        guesses.delete(i.user.id);
+        console.error("Failed to save a guesswho guess:", error);
+        return replyPrivately(i, "❓ Couldn't save your guess — try again!");
+      }
+      const currentScore = guess.score;
 
       if (isCorrect) {
-        // Correct guessers also earn gold (fire-and-forget — the game
-        // must not stall on the economy).
-        adjustGold(
+        // Correct guessers also earn gold (not awaited — the game must
+        // not stall on the economy).
+        void payFromHouse(
           interaction.guildId!,
           i.user.id,
           GUESSWHO_CORRECT_GOLD,
           "guesswho_correct",
+          interaction.id,
           {
             userInfo: {
               username: i.user.username,
               displayName: i.user.username,
             },
           },
-        ).catch(() => {});
+        );
 
         // Add winning guess to the live feed
         guessLog.push(
@@ -486,7 +547,7 @@ export default {
         );
 
         // Acknowledge the button press (required by Discord)
-        await i.deferUpdate();
+        await i.deferUpdate().catch(() => {});
         collector.stop("correct_answer");
       } else {
         // Eliminate the wrong option
@@ -506,10 +567,14 @@ export default {
           (o: GuessOption) => !eliminatedOptionIds.has(o.userId),
         );
         if (remainingOptions.length === 1) {
-          await i.deferUpdate();
+          await i.deferUpdate().catch(() => {});
           collector.stop("all_eliminated");
           return;
         }
+
+        // The round may have ended while the score was written: the
+        // revealed answer must stay.
+        if (collector.ended) return i.deferUpdate();
 
         // Update embed with new guess log and eliminated buttons
         await i.update({
@@ -534,6 +599,7 @@ export default {
       ) => {
         // Clear timer interval
         if (timerState.interval) clearInterval(timerState.interval);
+        if (!ROUND_END_REASONS.includes(reason)) return;
 
         // Disable all buttons and highlight correct answer
         const disabledButtons = allOptions.map((option: GuessOption) => {
@@ -561,19 +627,6 @@ export default {
             disabledButtons.slice(4),
           );
 
-        // Fetch current scores for all players who participated
-        const playerIds = Array.from(guesses.keys());
-        const scores = await scoresCollection
-          .find({
-            userId: { $in: playerIds },
-            guildId: interaction.guildId,
-          })
-          .toArray();
-
-        const scoreMap = new Map<string, number>(
-          scores.map((s: Document) => [String(s.userId), s.score as number]),
-        );
-
         // Determine final status
         const wasGuessed =
           reason === "correct_answer" || reason === "all_eliminated";
@@ -597,7 +650,7 @@ export default {
         if (guessLog.length > 0) {
           finalEmbed.addFields({
             name: "📋 Guess Log",
-            value: guessLog.join("\n"),
+            value: fitGuesses(guessLog),
           });
         }
 
@@ -608,17 +661,16 @@ export default {
         for (const [usrId, data] of guesses.entries() as IterableIterator<
           [string, GuessData]
         >) {
-          const currentScore = scoreMap.get(usrId) || 0;
           const pointsDisplay =
             data.pointsChange > 0 ? `+${data.pointsChange}` : data.pointsChange;
 
           if (data.isCorrect) {
             correctGuesses.push(
-              `<@${usrId}> (${pointsDisplay} → **${currentScore}** points)`,
+              `<@${usrId}> (${pointsDisplay} → **${data.score}** points)`,
             );
           } else {
             incorrectGuesses.push(
-              `<@${usrId}> guessed ${data.guessedName} (${pointsDisplay} → **${currentScore}** points)`,
+              `<@${usrId}> guessed ${data.guessedName} (${pointsDisplay} → **${data.score}** points)`,
             );
           }
         }
@@ -632,7 +684,7 @@ export default {
           } else if (correctGuesses.length > 0) {
             finalEmbed.addFields({
               name: "🎉 Winner(s)",
-              value: correctGuesses.join("\n"),
+              value: fitGuesses(correctGuesses),
             });
           }
         } else {
