@@ -1,6 +1,6 @@
 // A long reply cut into messages: what stays whole, and where the cut falls.
 
-import { replyChunks } from "../ReplyChunks.ts";
+import { clipped, replyChunks } from "../ReplyChunks.ts";
 
 describe("replyChunks", () => {
   it("never cuts a reply inside a spoiler", () => {
@@ -97,6 +97,24 @@ describe("replyChunks", () => {
   it("still cuts a character longer than a message", () => {
     const chunks = replyChunks(`e${"\u0301".repeat(2500)}`, 2000);
     expect(chunks.map((chunk) => chunk.length)).toEqual([2000, 501]);
+  });
+
+  it("gets to the end of a code block whose first line fills a message", () => {
+    const text = `\`\`\`${"a".repeat(495)}\n${"code ".repeat(200)}`;
+    for (const chunk of replyChunks(text, 499)) {
+      expect(chunk.length).toBeLessThanOrEqual(499);
+    }
+    expect(clipped(text, 500).length).toBeLessThanOrEqual(500);
+  });
+
+  it("gets to the end however little fits a message", () => {
+    const text = `||\`\`\`js\n${"let x;\n".repeat(9)}\`\`\`🐺|| end`;
+    for (let limit = 2; limit < 40; limit++) {
+      for (const chunk of replyChunks(text, limit)) {
+        expect(chunk.length).toBeLessThanOrEqual(limit);
+      }
+      expect(clipped(text, limit).length).toBeLessThanOrEqual(limit);
+    }
   });
 
   it("cuts at the limit when no spoiler is open there", () => {

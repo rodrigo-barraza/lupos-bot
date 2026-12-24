@@ -111,7 +111,9 @@ function endOfMessage(
 ): { cut: number; open: Block[] } {
   let at = start + room;
   for (;;) {
-    const cut = pauseBefore(text, whole, start, at);
+    const cut = at > start ? pauseBefore(text, whole, start, at) : start;
+    // Not even one character fits beside the marks: it is cut without them.
+    if (cut <= start) return { cut: start + room, open: [] };
     const open = blocks.filter(splitBy(cut));
     if (!open.length) return { cut, open };
     if (text.slice(start, open[0].start).trim()) {
@@ -123,16 +125,10 @@ function endOfMessage(
   }
 }
 
-/** Cut like a long reply, so that no ||spoiler|| is left open. */
-export function clipped(text: string, limit: number): string {
-  return text.length <= limit ? text : `${replyChunks(text, limit - 1)[0]}…`;
-}
-
-/** The reply as messages of at most `limit` characters. */
-export function replyChunks(text: string, limit: number): string[] {
+/** The messages of a reply, cut one by one. Discord refuses blank ones. */
+function* chunksOf(text: string, limit: number): Generator<string> {
   const blocks = blocksOf(text);
   const spans = { blocks, whole: wholeOf(text, blocks) };
-  const chunks: string[] = [];
   let start = 0;
   let reopened = "";
   while (reopened.length + text.length - start > limit) {
@@ -145,15 +141,28 @@ export function replyChunks(text: string, limit: number): string[] {
     const said = reopened + text.slice(start, cut);
     const closed = open.map(({ closing }) => closing).toReversed();
     // A cut after a line break already has the one a closing fence needs.
-    chunks.push(
+    const chunk =
       said.replace(/\n$/, closed[0]?.[0] === "\n" ? "" : "$&") +
-        closed.join(""),
-    );
+      closed.join("");
+    if (chunk.trim()) yield chunk;
     reopened = open.map(({ opening }) => opening).join("");
+    // Marks that take most of a message would leave no room to get on.
+    if (reopened.length > limit / 2) reopened = "";
     start = cut;
   }
-  chunks.push(reopened + text.slice(start));
-  // Discord refuses a message of nothing but blank space.
-  const visible = chunks.filter((chunk) => chunk.trim());
-  return visible.length ? visible : [text];
+  const rest = reopened + text.slice(start);
+  if (rest.trim()) yield rest;
+}
+
+/** The reply as messages of at most `limit` characters. */
+export function replyChunks(text: string, limit: number): string[] {
+  const chunks = [...chunksOf(text, limit)];
+  return chunks.length ? chunks : [text];
+}
+
+/** Cut like a long reply, so that no ||spoiler|| is left open. */
+export function clipped(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const [first = ""] = chunksOf(text, limit - 1);
+  return `${first}…`;
 }
