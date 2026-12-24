@@ -48,7 +48,10 @@ export async function mergeDuplicateGameActivity(
         0,
       );
     if (extraCount > 0) {
-      await collection.updateOne({ _id: keptId }, { $inc: { count: extraCount } });
+      await collection.updateOne(
+        { _id: keptId },
+        { $inc: { count: extraCount } },
+      );
     }
     const result = await collection.deleteMany({ _id: { $in: extraIds } });
     removed += result.deletedCount;
@@ -70,7 +73,10 @@ async function ensureUniqueNames(
   for (let attempt = 1; ; attempt++) {
     mergedDocuments += await mergeDuplicateGameActivity(collection);
     try {
-      await collection.createIndex({ name: 1 }, { unique: true, background: true });
+      await collection.createIndex(
+        { name: 1 },
+        { unique: true, background: true },
+      );
       return mergedDocuments;
     } catch (error: unknown) {
       if (!isDuplicateKeyError(error) || attempt >= MAX_ATTEMPTS) throw error;

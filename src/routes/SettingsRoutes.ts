@@ -22,16 +22,22 @@ router.post("/bot/settings/:key", async (req: Request, res: Response) => {
     });
   }
 
-  const { add, remove } = (req.body ?? {}) as { add?: unknown; remove?: unknown };
+  const { add, remove } = (req.body ?? {}) as {
+    add?: unknown;
+    remove?: unknown;
+  };
   const toStringArray = (value: unknown): string[] | null => {
     if (value === undefined) return [];
-    if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) return null;
+    if (!Array.isArray(value) || value.some((item) => typeof item !== "string"))
+      return null;
     return value as string[];
   };
   const addList = toStringArray(add);
   const removeList = toStringArray(remove);
   if (addList === null || removeList === null) {
-    return res.status(400).json({ error: "add/remove must be arrays of strings" });
+    return res
+      .status(400)
+      .json({ error: "add/remove must be arrays of strings" });
   }
 
   const values = await BotSettingsService.update(key, {

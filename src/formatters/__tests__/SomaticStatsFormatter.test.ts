@@ -31,14 +31,20 @@ describe("moodFromEmotion — valence projection", () => {
   });
 
   it("pushes positive emotions above 50 scaled by intensity", () => {
-    expect(moodFromEmotion({ dominant: "joy", intensity: 100 }).level).toBe(100);
+    expect(moodFromEmotion({ dominant: "joy", intensity: 100 }).level).toBe(
+      100,
+    );
     expect(moodFromEmotion({ dominant: "joy", intensity: 50 }).level).toBe(75);
     expect(moodFromEmotion({ dominant: "joy", intensity: 0 }).level).toBe(50);
   });
 
   it("pushes negative emotions below 50 scaled by intensity", () => {
-    expect(moodFromEmotion({ dominant: "sadness", intensity: 100 }).level).toBe(5);
-    expect(moodFromEmotion({ dominant: "anger", intensity: 80 }).level).toBe(26);
+    expect(moodFromEmotion({ dominant: "sadness", intensity: 100 }).level).toBe(
+      5,
+    );
+    expect(moodFromEmotion({ dominant: "anger", intensity: 80 }).level).toBe(
+      26,
+    );
   });
 
   it("title-cases the emotion name and keeps the dyad label", () => {
@@ -66,8 +72,12 @@ describe("moodFromEmotion — valence projection", () => {
 
   it("clamps out-of-range intensity to the 100 ceiling", () => {
     // joy valence +1.0 → reaches the top; sadness valence -0.9 floors at 5
-    expect(moodFromEmotion({ dominant: "joy", intensity: 999 }).level).toBe(100);
-    expect(moodFromEmotion({ dominant: "sadness", intensity: 999 }).level).toBe(5);
+    expect(moodFromEmotion({ dominant: "joy", intensity: 999 }).level).toBe(
+      100,
+    );
+    expect(moodFromEmotion({ dominant: "sadness", intensity: 999 }).level).toBe(
+      5,
+    );
   });
 
   it("falls back to a component emoji for an unmapped dyad", () => {
@@ -105,7 +115,9 @@ describe("formatSomaticStats — full mapping", () => {
 
   it("produces the full client SomaticStats shape", () => {
     const stats = formatSomaticStats(
-      snapshot({ emotion: { dominant: "anger", intensity: 60, components: ["anger"] } }),
+      snapshot({
+        emotion: { dominant: "anger", intensity: 60, components: ["anger"] },
+      }),
     );
     expect(stats).toEqual({
       mood: { level: expect.any(Number), name: "Anger", emoji: "😠" },

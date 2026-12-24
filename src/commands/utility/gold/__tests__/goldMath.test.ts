@@ -284,7 +284,9 @@ describe("computeChatEarn", () => {
     // longer message is never worth less than a shorter one.
     const per = CHAT_GOLD_CHARS_PER_BONUS;
     const lengths = [0, per - 1, per, per * 2, per * 3, 100_000];
-    const bases = lengths.map((n) => computeChatEarn(fresh, n, false, false).base);
+    const bases = lengths.map(
+      (n) => computeChatEarn(fresh, n, false, false).base,
+    );
     for (let i = 1; i < bases.length; i++) {
       expect(bases[i]).toBeGreaterThanOrEqual(bases[i - 1]);
     }
@@ -349,7 +351,10 @@ describe("computeStreakGapDays", () => {
 
   it("returns null for an unrescuably long gap", () => {
     expect(
-      computeStreakGapDays(NOON - (STREAK_CHAT_RESCUE_MAX_DAYS + 2) * DAY, NOON),
+      computeStreakGapDays(
+        NOON - (STREAK_CHAT_RESCUE_MAX_DAYS + 2) * DAY,
+        NOON,
+      ),
     ).toBeNull();
   });
 });
@@ -440,13 +445,20 @@ describe("gold is always whole", () => {
     }
     for (let chars = 0; chars <= 500; chars++) {
       const earn = computeChatEarn(
-        { chatEarned: 0, attachBonuses: 0, linkBonuses: 0, firstHowlPaid: false },
+        {
+          chatEarned: 0,
+          attachBonuses: 0,
+          linkBonuses: 0,
+          firstHowlPaid: false,
+        },
         chars,
         true,
         true,
       );
       expect(isWhole(earn.total)).toBe(true);
-      expect(earn.total).toBe(earn.base + earn.attach + earn.link + earn.firstHowl);
+      expect(earn.total).toBe(
+        earn.base + earn.attach + earn.link + earn.firstHowl,
+      );
     }
     for (let streak = 0; streak <= 40; streak++) {
       expect(isWhole(computeDailyClaim(undefined, streak, NOW).amount)).toBe(
@@ -457,7 +469,8 @@ describe("gold is always whole", () => {
 
   it("splits a scattered drop into whole piles that sum exactly", () => {
     let seed = 1;
-    const rand = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    const rand = () =>
+      (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
     for (let amount = 1; amount <= 400; amount++) {
       const piles = splitGoldPiles(amount, MAX_SCATTER_PILES, rand);
       for (const pile of piles) {

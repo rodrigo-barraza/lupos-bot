@@ -90,7 +90,9 @@ function asTextChannel(channel: unknown): TextChannel | null {
     : null;
 }
 
-async function resolveInboxChannel(client: Client): Promise<TextChannel | null> {
+async function resolveInboxChannel(
+  client: Client,
+): Promise<TextChannel | null> {
   if (cachedChannelId) {
     const channel = asTextChannel(
       client.channels.cache.get(cachedChannelId) ??

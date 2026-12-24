@@ -278,7 +278,10 @@ const BirthdayOnboarding = {
       return;
     }
 
-    if (!joinedRecently(member) || hasFlag(member, GuildMemberFlags.DidRejoin)) {
+    if (
+      !joinedRecently(member) ||
+      hasFlag(member, GuildMemberFlags.DidRejoin)
+    ) {
       return;
     }
     try {

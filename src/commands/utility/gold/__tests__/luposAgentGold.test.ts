@@ -54,7 +54,10 @@ function makeGuild(id = GUILD_ID) {
     members: {
       fetch: vi.fn(async (userId: string) => ({
         displayName: `member-${userId.slice(-2)}`,
-        user: { username: `user-${userId.slice(-2)}`, bot: userId === BOT_TARGET_ID },
+        user: {
+          username: `user-${userId.slice(-2)}`,
+          bot: userId === BOT_TARGET_ID,
+        },
       })),
     },
   } as unknown as Guild;
@@ -67,13 +70,21 @@ function give(guild: Guild, target: string, requester?: string) {
 }
 
 function mug(guild: Guild, target: string, requester?: string) {
-  return luposMugGold(client, guild, undefined, target, 2, undefined, requester);
+  return luposMugGold(
+    client,
+    guild,
+    undefined,
+    target,
+    2,
+    undefined,
+    requester,
+  );
 }
 
 function requesterDoc(guildId = GUILD_ID, requesterId = REQUESTER_ID) {
   return collection("LuposGoldRequesterDailyActions").documents.find(
-      (doc) => doc.guildId === guildId && doc.requesterId === requesterId,
-    );
+    (doc) => doc.guildId === guildId && doc.requesterId === requesterId,
+  );
 }
 
 beforeEach(() => {
@@ -115,14 +126,18 @@ describe("per-requester gold-action cap", () => {
     }
     expect((await give(guild, targetId(5), REQUESTER_ID)).ok).toBe(false);
     expect((await give(guild, targetId(5), OTHER_REQUESTER_ID)).ok).toBe(true);
-    expect((await give(makeGuild(OTHER_GUILD_ID), targetId(5), REQUESTER_ID)).ok).toBe(true);
+    expect(
+      (await give(makeGuild(OTHER_GUILD_ID), targetId(5), REQUESTER_ID)).ok,
+    ).toBe(true);
   });
 
   it("counts no action that moved no gold", async () => {
     const guild = makeGuild();
     // A broke victim, a bot target, and a target already gifted today:
     // none of them count.
-    expect(await mug(guild, targetId(1), REQUESTER_ID)).toMatchObject({ reason: "broke" });
+    expect(await mug(guild, targetId(1), REQUESTER_ID)).toMatchObject({
+      reason: "broke",
+    });
     expect(await give(guild, BOT_TARGET_ID, REQUESTER_ID)).toMatchObject({
       reason: "target_is_bot",
     });
@@ -153,7 +168,9 @@ describe("per-requester gold-action cap", () => {
     for (let index = 0; index < 7; index++) {
       expect((await give(guild, targetId(index))).ok).toBe(true);
     }
-    expect(collection("LuposGoldRequesterDailyActions").documents).toHaveLength(0);
+    expect(collection("LuposGoldRequesterDailyActions").documents).toHaveLength(
+      0,
+    );
   });
 
   it("keeps the existing per-target caps", async () => {
@@ -162,7 +179,9 @@ describe("per-requester gold-action cap", () => {
     for (let attempt = 0; attempt < 3; attempt++) {
       expect((await mug(guild, targetId(1), REQUESTER_ID)).ok).toBe(true);
     }
-    expect(await mug(guild, targetId(1), REQUESTER_ID)).toMatchObject({ reason: "daily_cap" });
+    expect(await mug(guild, targetId(1), REQUESTER_ID)).toMatchObject({
+      reason: "daily_cap",
+    });
     expect(requesterDoc()?.actions).toBe(3);
   });
 });

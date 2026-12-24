@@ -361,8 +361,11 @@ const AIService = {
 
     // Uncached — fire vision call
     const prompt = `Describe this ${type.toLowerCase()}. Make no mention about the quality, resolution, or pixelation.`;
-    const { response, model, provider, error } =
-      await AIService.generateVision(imageUrl, prompt, { booking });
+    const { response, model, provider, error } = await AIService.generateVision(
+      imageUrl,
+      prompt,
+      { booking },
+    );
     const caption = response?.choices[0]?.message?.content;
     if (!caption) {
       throw error ?? new Error("the vision model answered nothing");

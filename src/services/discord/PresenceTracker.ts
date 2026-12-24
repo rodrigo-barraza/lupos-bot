@@ -7,7 +7,13 @@
 // 3. Post streaming notifications for Twitch in #streamers
 // ============================================================
 
-import type { Client, GuildMember, Presence, TextChannel, User } from "discord.js";
+import type {
+  Client,
+  GuildMember,
+  Presence,
+  TextChannel,
+  User,
+} from "discord.js";
 import type { Db } from "mongodb";
 import {
   ActivityType,
@@ -65,7 +71,8 @@ async function assignGameRoles(member: GuildMember, gameName: string) {
   for (const mapping of GAME_ROLE_MAPPINGS) {
     if (!gameName.toLowerCase().includes(mapping.activityName)) continue;
     const roleId = rolesVideogames.find(
-      (role: { name: string; id: string; emojiId: string }) => role.name.toLowerCase() === mapping.roleName,
+      (role: { name: string; id: string; emojiId: string }) =>
+        role.name.toLowerCase() === mapping.roleName,
     )?.id;
     if (roleId) await DiscordUtilityService.addRoleToMember(member, roleId);
   }
@@ -75,7 +82,11 @@ async function assignGameRoles(member: GuildMember, gameName: string) {
  * Counts a game when it is started — not on each later presence update,
  * which any change of status sends — and assigns the activity roles.
  */
-async function trackActivities(db: Db, oldPresence: Presence | null, newPresence: Presence) {
+async function trackActivities(
+  db: Db,
+  oldPresence: Presence | null,
+  newPresence: Presence,
+) {
   const member = newPresence.member!;
   for (const { type, name } of newPresence.activities) {
     if (type === ActivityType.Playing) {
@@ -92,13 +103,20 @@ async function trackActivities(db: Db, oldPresence: Presence | null, newPresence
       await assignGameRoles(member, name);
     }
     if (type === ActivityType.Listening) {
-      await DiscordUtilityService.addRoleToMember(member, config.ROLE_ID_SPOTIFY_LISTENER || "");
+      await DiscordUtilityService.addRoleToMember(
+        member,
+        config.ROLE_ID_SPOTIFY_LISTENER || "",
+      );
     }
   }
 }
 
 /** Records the stream; true when it is new enough to be announced. */
-async function recordStream(db: Db, user: User, stream: Stream): Promise<boolean> {
+async function recordStream(
+  db: Db,
+  user: User,
+  stream: Stream,
+): Promise<boolean> {
   const previous = await db.collection("ActiveStreamers").findOneAndUpdate(
     { userId: user.id },
     {
@@ -127,7 +145,9 @@ function buildStreamEmbed(
   stream: Stream,
   metadata: { image?: string; description?: string } | null | undefined,
 ): EmbedBuilder {
-  const topic = stream.activityName ? ` **${escapeMarkdown(stream.activityName)}**` : "";
+  const topic = stream.activityName
+    ? ` **${escapeMarkdown(stream.activityName)}**`
+    : "";
   const embed = new EmbedBuilder()
     .setAuthor({
       name: `${user.username} is now live on ${stream.platform}!`,
@@ -150,16 +170,25 @@ function buildStreamEmbed(
   return embed;
 }
 
-async function announceStream(client: Client, presence: Presence, stream: Stream) {
+async function announceStream(
+  client: Client,
+  presence: Presence,
+  stream: Stream,
+) {
   const metadata = await ScraperService.scrapeTwitchUrl(stream.url);
-  await DiscordUtilityService.addRoleToMember(presence.member!, config.ROLE_ID_STREAMER || "");
+  await DiscordUtilityService.addRoleToMember(
+    presence.member!,
+    config.ROLE_ID_STREAMER || "",
+  );
 
   const streamingChannel = DiscordUtilityService.getChannelById(
     client,
     config.CHANNEL_ID_STREAMERS || "",
   ) as TextChannel | undefined;
   if (!streamingChannel) {
-    console.error(`Streaming channel with ID ${config.CHANNEL_ID_STREAMERS} not found`);
+    console.error(
+      `Streaming channel with ID ${config.CHANNEL_ID_STREAMERS} not found`,
+    );
     return;
   }
 
@@ -169,7 +198,9 @@ async function announceStream(client: Client, presence: Presence, stream: Stream
     .setURL(stream.url);
   await streamingChannel.send({
     embeds: [buildStreamEmbed(presence.user!, stream, metadata)],
-    components: [new ActionRowBuilder<ButtonBuilder>().addComponents(buttonWatchStream)],
+    components: [
+      new ActionRowBuilder<ButtonBuilder>().addComponents(buttonWatchStream),
+    ],
   });
 }
 
@@ -177,7 +208,11 @@ async function announceStream(client: Client, presence: Presence, stream: Stream
  * Handle a presence update event — track activity, assign roles,
  * and post streaming notifications.
  */
-async function handlePresenceUpdate(client: Client, oldPresence: Presence | null, newPresence: Presence) {
+async function handlePresenceUpdate(
+  client: Client,
+  oldPresence: Presence | null,
+  newPresence: Presence,
+) {
   const mongo = MongoService.getClient("local");
   if (!mongo) return;
   if (!newPresence.guild || !newPresence.member) return;
@@ -193,7 +228,9 @@ async function handlePresenceUpdate(client: Client, oldPresence: Presence | null
     const isNews = await recordStream(db, user, stream);
     if (isNews && stream.url) await announceStream(client, newPresence, stream);
   } catch (error: unknown) {
-    console.error(...LogFormatter.error("luposOnPresenceUpdate", error as Error));
+    console.error(
+      ...LogFormatter.error("luposOnPresenceUpdate", error as Error),
+    );
   }
 }
 

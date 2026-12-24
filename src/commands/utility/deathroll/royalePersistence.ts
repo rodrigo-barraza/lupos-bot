@@ -159,23 +159,17 @@ function payRoyale(stakes: RoyalePlayer[], record: RoyaleRecord) {
 /** Returns every wager of a royale nobody won, once. */
 function returnEntries(
   gameId: string,
-  { guildId, wager, players }: Pick<
-    RoyaleState,
-    "guildId" | "wager" | "players"
-  >,
+  {
+    guildId,
+    wager,
+    players,
+  }: Pick<RoyaleState, "guildId" | "wager" | "players">,
   cause: string,
 ) {
   return snapshots.settle(gameId, async (session) => {
     const meta = { gameId, cause };
     for (const player of players) {
-      await returnStake(
-        session,
-        guildId,
-        player,
-        wager,
-        "royale_refund",
-        meta,
-      );
+      await returnStake(session, guildId, player, wager, "royale_refund", meta);
     }
   });
 }

@@ -286,14 +286,17 @@ describe("sendMessageInChunks", () => {
         "longer than a message",
         `https://storage.example.com/${"a".repeat(2000)}.png`,
       ],
-    ])("says so instead of posting a link nobody can open, %s", async (_, url) => {
-      const { sent } = await postPicture(url, () => {
-        throw new Error("fetch failed");
-      });
-      expect(sent.map(({ content }) => content)).toEqual([
-        "I made the picture, but I couldn't post it here.",
-      ]);
-    });
+    ])(
+      "says so instead of posting a link nobody can open, %s",
+      async (_, url) => {
+        const { sent } = await postPicture(url, () => {
+          throw new Error("fetch failed");
+        });
+        expect(sent.map(({ content }) => content)).toEqual([
+          "I made the picture, but I couldn't post it here.",
+        ]);
+      },
+    );
   });
 
   it("truncates very long image prompts in the filename and description", async () => {
@@ -378,31 +381,37 @@ describe("sendMessageInChunks", () => {
     it.each([
       ["with words", "here you go"],
       ["without words", null],
-    ])("says nothing is missing when the upload had arrived after all, %s", async (_case, text) => {
-      const { message, sent } = makeFakeMessage();
-      const byNonce = new Map<unknown, object>();
-      const reply = vi.mocked(message.reply);
-      reply.mockImplementation(async (payload) => {
-        const { nonce, files } = payload as { nonce?: string; files: object[] };
-        const known = byNonce.get(nonce);
-        if (known) return known as never;
-        byNonce.set(nonce, {
-          id: "arrived",
-          attachments: new Map(files.entries()),
+    ])(
+      "says nothing is missing when the upload had arrived after all, %s",
+      async (_case, text) => {
+        const { message, sent } = makeFakeMessage();
+        const byNonce = new Map<unknown, object>();
+        const reply = vi.mocked(message.reply);
+        reply.mockImplementation(async (payload) => {
+          const { nonce, files } = payload as {
+            nonce?: string;
+            files: object[];
+          };
+          const known = byNonce.get(nonce);
+          if (known) return known as never;
+          byNonce.set(nonce, {
+            id: "arrived",
+            attachments: new Map(files.entries()),
+          });
+          throw new Error("other side closed");
         });
-        throw new Error("other side closed");
-      });
-      const posted = await DiscordUtilityService.sendMessageInChunks(
-        "reply",
-        message,
-        text,
-        Buffer.from("png"),
-        "a cool drawing",
-      );
-      expect(posted.sentMessages.map(({ id }) => id)).toEqual(["arrived"]);
-      expect(reply).toHaveBeenCalledTimes(2);
-      expect(sent).toEqual([]);
-    });
+        const posted = await DiscordUtilityService.sendMessageInChunks(
+          "reply",
+          message,
+          text,
+          Buffer.from("png"),
+          "a cool drawing",
+        );
+        expect(posted.sentMessages.map(({ id }) => id)).toEqual(["arrived"]);
+        expect(reply).toHaveBeenCalledTimes(2);
+        expect(sent).toEqual([]);
+      },
+    );
 
     it.each([
       ["the message is unknown", refusal(10008)],
@@ -476,31 +485,34 @@ describe("sendMessageInChunks", () => {
     it.each([
       ["with words", "here you go"],
       ["without words", null],
-    ])("keeps long links whole and under Discord's limit, %s", async (_case, text) => {
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () => new Response(null, { status: 404 })),
-      );
-      const link = (name: string) =>
-        `https://storage.example.com/${name}?signature=${"s".repeat(1200)}`;
-      const { message, replied, sent } = makeFakeMessage();
-      await DiscordUtilityService.sendMessageInChunks(
-        "reply",
-        message,
-        text,
-        null,
-        null,
-        link("song.mp3"),
-        link("clip.mp4"),
-      );
-      const posts = contents([...replied, ...sent]);
-      expect(posts.every((content) => content!.length <= 2000)).toBe(true);
-      expect(posts.map((content) => content!.trim())).toEqual([
-        ...(text ? [text] : []),
-        link("song.mp3"),
-        link("clip.mp4"),
-      ]);
-    });
+    ])(
+      "keeps long links whole and under Discord's limit, %s",
+      async (_case, text) => {
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async () => new Response(null, { status: 404 })),
+        );
+        const link = (name: string) =>
+          `https://storage.example.com/${name}?signature=${"s".repeat(1200)}`;
+        const { message, replied, sent } = makeFakeMessage();
+        await DiscordUtilityService.sendMessageInChunks(
+          "reply",
+          message,
+          text,
+          null,
+          null,
+          link("song.mp3"),
+          link("clip.mp4"),
+        );
+        const posts = contents([...replied, ...sent]);
+        expect(posts.every((content) => content!.length <= 2000)).toBe(true);
+        expect(posts.map((content) => content!.trim())).toEqual([
+          ...(text ? [text] : []),
+          link("song.mp3"),
+          link("clip.mp4"),
+        ]);
+      },
+    );
   });
 
   it("names a file by its link when the store does not say what it is", async () => {

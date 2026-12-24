@@ -355,7 +355,10 @@ describe("pictureOf", () => {
         images: [],
         toolCalls: [],
         toolResults: [
-          { name: "generate_qr_code", result: { display: { kind: "image", url } } },
+          {
+            name: "generate_qr_code",
+            result: { display: { kind: "image", url } },
+          },
         ],
       } as never),
     ).toMatchObject({ image: null, imageUrl: url, imagePrompt: null });
@@ -495,7 +498,11 @@ describe("buildAndGenerateReply — folded follow-ups", () => {
       async ({ onEvent }) => {
         const tool = { name: "react_to_discord_message" };
         onEvent?.({ type: "tool_execution", status: "calling", tool });
-        onEvent?.({ type: "turn_input", id: "input-1", boundary: "before_end" });
+        onEvent?.({
+          type: "turn_input",
+          id: "input-1",
+          boundary: "before_end",
+        });
         DiscordState.cancelledMessageIds.add(FOLLOW_UP_ID);
         onEvent?.({ type: "chunk", content: "And takeout, yes." });
         return { text: "And takeout, yes." } as never;

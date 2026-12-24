@@ -75,7 +75,12 @@ export const DEFAULT_AGENT_MAX_COST_DOLLARS = 0.5;
 // scripts/evals/lupos (10 cases × k=3, 2026-09-22) passed 10/10 pass^k at
 // both low and the old budget, with low at 6.0 s mean vs 10.8 s and 27%
 // cheaper; "medium" was barely faster than the budget (12.4 vs 13.0 s).
-export const AGENT_THINKING_LEVELS = ["minimal", "low", "medium", "high"] as const;
+export const AGENT_THINKING_LEVELS = [
+  "minimal",
+  "low",
+  "medium",
+  "high",
+] as const;
 export type AgentThinkingLevel = (typeof AGENT_THINKING_LEVELS)[number];
 export const DEFAULT_AGENT_THINKING_LEVEL: AgentThinkingLevel = "low";
 

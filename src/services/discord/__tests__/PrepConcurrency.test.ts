@@ -370,8 +370,7 @@ describe("buildAndGenerateReply — prep work", () => {
 
   it("asks for the emoji captions up front, describes no picture twice, and lists pictures before emojis", async () => {
     const imageUrl = "https://cdn.discordapp.com/attachments/1/2/a.png";
-    const emojiUrl =
-      "https://cdn.discordapp.com/emojis/111111111111111111.png";
+    const emojiUrl = "https://cdn.discordapp.com/emojis/111111111111111111.png";
     const trigger = fakeMessage({
       content: "lupos what is this <:pog:111111111111111111>",
       attachments: [{ url: imageUrl, contentType: "image/png" }],

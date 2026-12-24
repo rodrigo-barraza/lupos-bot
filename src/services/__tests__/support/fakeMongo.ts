@@ -21,7 +21,8 @@ function compare(left: unknown, right: unknown): number {
 
 function isEqual(left: unknown, right: unknown): boolean {
   if (right === null) return left === null || left === undefined;
-  if (left instanceof Date || right instanceof Date) return compare(left, right) === 0;
+  if (left instanceof Date || right instanceof Date)
+    return compare(left, right) === 0;
   return left === right;
 }
 
@@ -73,7 +74,9 @@ function valueAt(document: Document, path: string): unknown {
     .split(".")
     .reduce<unknown>(
       (value, key) =>
-        value && typeof value === "object" ? (value as Document)[key] : undefined,
+        value && typeof value === "object"
+          ? (value as Document)[key]
+          : undefined,
       document,
     );
 }
@@ -84,7 +87,10 @@ function evaluate(document: Document, expression: unknown): unknown {
     return valueAt(document, expression.slice(1));
   }
   if (!isOperatorObject(expression)) return expression;
-  const [[operator, operands]] = Object.entries(expression) as [string, unknown[]][];
+  const [[operator, operands]] = Object.entries(expression) as [
+    string,
+    unknown[],
+  ][];
   const values = operands.map((operand) => evaluate(document, operand));
   if (operator === "$and") return values.every(Boolean);
   if (operator === "$in") return (values[1] as unknown[]).includes(values[0]);
@@ -96,10 +102,14 @@ export function matches(document: Document, filter: Filter): boolean {
   return Object.entries(filter).every(([key, condition]) => {
     if (key === "$expr") return Boolean(evaluate(document, condition));
     if (key === "$or") {
-      return (condition as Filter[]).some((branch) => matches(document, branch));
+      return (condition as Filter[]).some((branch) =>
+        matches(document, branch),
+      );
     }
     if (key === "$and") {
-      return (condition as Filter[]).every((branch) => matches(document, branch));
+      return (condition as Filter[]).every((branch) =>
+        matches(document, branch),
+      );
     }
     return matchesCondition(valueAt(document, key), condition);
   });
@@ -128,7 +138,9 @@ function applyUpdate(document: Document, update: Document): void {
 }
 
 function duplicateKeyError(): Error & { code: number } {
-  return Object.assign(new Error("E11000 duplicate key error"), { code: 11000 });
+  return Object.assign(new Error("E11000 duplicate key error"), {
+    code: 11000,
+  });
 }
 
 export class FakeCollection {
@@ -167,7 +179,8 @@ export class FakeCollection {
   }
 
   async countDocuments(filter: Filter = {}) {
-    return this.documents.filter((document) => matches(document, filter)).length;
+    return this.documents.filter((document) => matches(document, filter))
+      .length;
   }
 
   async estimatedDocumentCount() {
@@ -175,13 +188,17 @@ export class FakeCollection {
   }
 
   async deleteOne(filter: Filter) {
-    const index = this.documents.findIndex((document) => matches(document, filter));
+    const index = this.documents.findIndex((document) =>
+      matches(document, filter),
+    );
     if (index >= 0) this.documents.splice(index, 1);
     return { deletedCount: index >= 0 ? 1 : 0 };
   }
 
   async distinct(path: string, filter: Filter = {}) {
-    const found = this.documents.filter((document) => matches(document, filter));
+    const found = this.documents.filter((document) =>
+      matches(document, filter),
+    );
     return [...new Set(found.map((document) => valueAt(document, path)))];
   }
 
@@ -244,7 +261,8 @@ export class FakeCollection {
     if (!options.upsert) return null;
     const created: Document = {};
     for (const [key, condition] of Object.entries(filter)) {
-      if (!key.startsWith("$") && !isOperatorObject(condition)) created[key] = condition;
+      if (!key.startsWith("$") && !isOperatorObject(condition))
+        created[key] = condition;
     }
     applyUpdate(created, update);
     if (this.#violatesUnique(created)) throw duplicateKeyError();
@@ -267,7 +285,9 @@ export class FakeCollection {
   }
 
   async updateMany(filter: Filter, update: Document) {
-    const targets = this.documents.filter((document) => matches(document, filter));
+    const targets = this.documents.filter((document) =>
+      matches(document, filter),
+    );
     for (const target of targets) applyUpdate(target, update);
     return { matchedCount: targets.length, modifiedCount: targets.length };
   }

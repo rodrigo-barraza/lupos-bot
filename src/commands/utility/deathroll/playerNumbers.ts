@@ -30,7 +30,12 @@ export async function countFromHistory(
 export async function recountPlayers(db: Db, apply: boolean) {
   const players = db.collection("DeathRollUserStats");
   const history = db.collection("DeathRollGameHistory");
-  const summary = { players: 0, alreadyRight: 0, corrected: 0, withoutGames: 0 };
+  const summary = {
+    players: 0,
+    alreadyRight: 0,
+    corrected: 0,
+    withoutGames: 0,
+  };
   for (const player of await players.find({}).toArray()) {
     summary.players++;
     const counted = await countFromHistory(history, player);

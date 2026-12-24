@@ -114,8 +114,7 @@ vi.mock("../../jobs/event-driven/ReactJob", () => ({
   default: {},
 }));
 
-const DiscordService = (await import("../DiscordService.ts"))
-  .default;
+const DiscordService = (await import("../DiscordService.ts")).default;
 
 describe("DiscordService", () => {
   it("should be defined", () => {

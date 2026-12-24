@@ -575,9 +575,7 @@ describe("replyMessage — follow-ups folded into the turn", () => {
       if (outcome === "abandoned") DiscordState.markCancelled(trigger!.id);
       steering.close();
       return generated(
-        outcome === "replied"
-          ? {}
-          : { generatedText: null },
+        outcome === "replied" ? {} : { generatedText: null },
       ) as never;
     });
     vi.mocked(buildAndGenerateReply).mockResolvedValue(generated() as never);

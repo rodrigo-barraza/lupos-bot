@@ -78,7 +78,10 @@ describe("hashCommandPayload", () => {
   });
 
   it("changes when the guild's command set changes", () => {
-    const commands = [makeCommand("everywhere"), makeCommand("only-a", [GUILD_A])];
+    const commands = [
+      makeCommand("everywhere"),
+      makeCommand("only-a", [GUILD_A]),
+    ];
     const inA = buildGuildCommandPayload(commands, GUILD_A);
     const inB = buildGuildCommandPayload(commands, GUILD_B);
     expect(hashCommandPayload(inA)).not.toBe(hashCommandPayload(inB));

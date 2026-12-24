@@ -63,7 +63,9 @@ describe("CountdownIconOverlay", () => {
         process.env.TZ = "America/Los_Angeles";
         vi.useFakeTimers();
         vi.setSystemTime(new Date(2026, 8, 12, 12, 0, 0));
-        expect(calculateDaysUntilTarget(parseTargetDateString("2026-11-04"))).toBe(53);
+        expect(
+          calculateDaysUntilTarget(parseTargetDateString("2026-11-04")),
+        ).toBe(53);
       });
 
       it("does not lose the spring missing hour", () => {
@@ -71,7 +73,9 @@ describe("CountdownIconOverlay", () => {
         process.env.TZ = "America/Los_Angeles";
         vi.useFakeTimers();
         vi.setSystemTime(new Date(2026, 2, 7, 12, 0, 0));
-        expect(calculateDaysUntilTarget(parseTargetDateString("2026-03-10"))).toBe(3);
+        expect(
+          calculateDaysUntilTarget(parseTargetDateString("2026-03-10")),
+        ).toBe(3);
       });
 
       it("counts the bot's days, not those of the machine it runs on", () => {

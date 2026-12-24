@@ -94,7 +94,8 @@ interface ArchivedMediaHolder {
 
 /** Discord signs the address of a file anew each time it hands it out. */
 function withoutSignature(url: string): string {
-  const isDiscordFile = /^https:\/\/(cdn\.discordapp\.com|media\.discordapp\.net)\//.test(url);
+  const isDiscordFile =
+    /^https:\/\/(cdn\.discordapp\.com|media\.discordapp\.net)\//.test(url);
   return isDiscordFile ? url.split("?")[0] : url;
 }
 
@@ -211,7 +212,9 @@ const MediaArchivalService = {
     } catch (error: unknown) {
       // Duplicate key is fine — another concurrent write won
       if (!isDuplicateKeyError(error)) {
-        console.error(`📦 MediaArchivalService: register error: ${(error as Error).message}`);
+        console.error(
+          `📦 MediaArchivalService: register error: ${(error as Error).message}`,
+        );
       }
     }
   },
@@ -235,7 +238,8 @@ const MediaArchivalService = {
         return null;
       }
 
-      const contentType = response.headers.get("content-type") || "application/octet-stream";
+      const contentType =
+        response.headers.get("content-type") || "application/octet-stream";
 
       // ── 2. Read buffer ─────────────────────────────────────────
       // Past the size limit this throws, and the file is skipped below.
@@ -284,7 +288,9 @@ const MediaArchivalService = {
    * Archive all media from a Discord.js message object.
    * Processes: attachments, stickers, embed images/thumbnails/videos, Tenor GIFs.
    */
-  async archiveMessageMedia(message: Message): Promise<Record<string, ArchiveRef>> {
+  async archiveMessageMedia(
+    message: Message,
+  ): Promise<Record<string, ArchiveRef>> {
     if (!MinioWrapper.isAvailable()) return {};
 
     // ── Collect all archivable URLs ────────────────────────────────
@@ -292,13 +298,18 @@ const MediaArchivalService = {
 
     // Attachments, stickers and embed media, the message's and each
     // forwarded snapshot's.
-    for (const holder of [message, ...(message.messageSnapshots?.values() ?? [])]) {
+    for (const holder of [
+      message,
+      ...(message.messageSnapshots?.values() ?? []),
+    ]) {
       for (const url of mediaUrlsOf(holder)) urlsToArchive.add(url);
     }
 
     // Tenor GIFs in message content
     if (message.content) {
-      const tenorUrls = message.content.match(/https:\/\/tenor\.com\/view\/\S+/g);
+      const tenorUrls = message.content.match(
+        /https:\/\/tenor\.com\/view\/\S+/g,
+      );
       if (tenorUrls) {
         for (const tenorUrl of tenorUrls) {
           try {
@@ -320,7 +331,9 @@ const MediaArchivalService = {
           try {
             const isImage = await utilities.isImageUrl(contentUrl);
             if (isImage) urlsToArchive.add(contentUrl);
-          } catch { /* skip non-images */ }
+          } catch {
+            /* skip non-images */
+          }
         }
       }
     }
@@ -359,7 +372,10 @@ const MediaArchivalService = {
    * Mutates the document in-place. Only rewrites URLs of files that were
    * successfully archived (present in archiveMap).
    */
-  rewriteDocumentUrls(document: ArchiveDocument, archiveMap: Record<string, ArchiveRef>) {
+  rewriteDocumentUrls(
+    document: ArchiveDocument,
+    archiveMap: Record<string, ArchiveRef>,
+  ) {
     if (!archiveMap || Object.keys(archiveMap).length === 0) return;
 
     const publicUrls = new Map(
@@ -367,7 +383,8 @@ const MediaArchivalService = {
         .filter(([, ref]) => ref?.publicUrl)
         .map(([url, ref]) => [withoutSignature(url), ref.publicUrl]),
     );
-    const rewrite = (url: string) => publicUrls.get(withoutSignature(url)) ?? url;
+    const rewrite = (url: string) =>
+      publicUrls.get(withoutSignature(url)) ?? url;
 
     for (const holder of [document, ...(document.messageSnapshots ?? [])]) {
       if (holder) rewriteHolderUrls(holder, rewrite);

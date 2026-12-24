@@ -140,7 +140,9 @@ describe("DiscordWrapper", () => {
     DiscordWrapper.login("testBot", "fakeToken");
 
     expect(client).toBeInstanceOf(Client);
-    await vi.waitFor(() => expect(client.login).toHaveBeenCalledWith("fakeToken"));
+    await vi.waitFor(() =>
+      expect(client.login).toHaveBeenCalledWith("fakeToken"),
+    );
     expect(client.options.failIfNotExists).toBe(false);
   });
 
@@ -164,13 +166,17 @@ describe("DiscordWrapper", () => {
     expect(client.rest.get).toHaveBeenCalledWith("/applications/@me");
     const intents = client.options.intents as unknown as { bits: number[] };
     expect(intents.bits).toEqual([1, 2, 8, 32, 64, 128, 256, 512]);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("GuildPresences, MessageContent"));
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("GuildPresences, MessageContent"),
+    );
     application.flags = 0;
   });
 
   test("tracks the gateway: down until READY, down again on a disconnect", () => {
     const client = DiscordWrapper.createClient("gw") as MockClient;
-    expect(DiscordWrapper.getGatewayDownSinceMs("gw")).toEqual(expect.any(Number));
+    expect(DiscordWrapper.getGatewayDownSinceMs("gw")).toEqual(
+      expect.any(Number),
+    );
 
     client.handlers.shardReady(0);
     expect(DiscordWrapper.getGatewayDownSinceMs("gw")).toBeNull();
@@ -274,7 +280,9 @@ describe("logging in", () => {
     const reset = new Date(Date.now() + 3 * HOUR).toISOString();
     const client = logIn(() =>
       Promise.reject(
-        new Error(`Not enough sessions remaining to spawn 1 shards; only 0 remaining; resets at ${reset}`),
+        new Error(
+          `Not enough sessions remaining to spawn 1 shards; only 0 remaining; resets at ${reset}`,
+        ),
       ),
     );
     await vi.advanceTimersByTimeAsync(3 * HOUR);
@@ -351,7 +359,9 @@ describe("resolveGrantedIntents", () => {
 
 describe("intent checks", () => {
   test("hasGatewayIntent reads the client's intents; no intent information counts as all", () => {
-    expect(hasGatewayIntent(clientWith([1, MESSAGE_CONTENT]), MESSAGE_CONTENT)).toBe(true);
+    expect(
+      hasGatewayIntent(clientWith([1, MESSAGE_CONTENT]), MESSAGE_CONTENT),
+    ).toBe(true);
     expect(hasGatewayIntent(clientWith([1]), MESSAGE_CONTENT)).toBe(false);
     expect(hasGatewayIntent(clientWith(undefined), MESSAGE_CONTENT)).toBe(true);
   });
@@ -369,19 +379,28 @@ describe("intent checks", () => {
     const withoutContent = clientWith([1, GUILD_MEMBERS]);
     expect(isMessageContentWithheld(message(withoutContent))).toBe(true);
     // An @-mention still carries its content.
-    expect(isMessageContentWithheld(message(withoutContent, { content: "hi" }))).toBe(false);
     expect(
-      isMessageContentWithheld(message(withoutContent, { attachments: new Map([["1", {}]]) })),
+      isMessageContentWithheld(message(withoutContent, { content: "hi" })),
+    ).toBe(false);
+    expect(
+      isMessageContentWithheld(
+        message(withoutContent, { attachments: new Map([["1", {}]]) }),
+      ),
     ).toBe(false);
     // With the intent nothing is withheld, empty or not.
-    expect(isMessageContentWithheld(message(clientWith([1, MESSAGE_CONTENT])))).toBe(false);
+    expect(
+      isMessageContentWithheld(message(clientWith([1, MESSAGE_CONTENT]))),
+    ).toBe(false);
   });
 
   test("assertGuildMembersIntent throws without GuildMembers instead of waiting out a fetch", () => {
-    const guild = (intents: number[]) => ({ name: "Whitemane", client: clientWith(intents) }) as never;
+    const guild = (intents: number[]) =>
+      ({ name: "Whitemane", client: clientWith(intents) }) as never;
     expect(() => assertGuildMembersIntent(guild([1, GUILD_PRESENCES]))).toThrow(
       /GuildMembers intent.*Whitemane/,
     );
-    expect(() => assertGuildMembersIntent(guild([1, GUILD_MEMBERS]))).not.toThrow();
+    expect(() =>
+      assertGuildMembersIntent(guild([1, GUILD_MEMBERS])),
+    ).not.toThrow();
   });
 });

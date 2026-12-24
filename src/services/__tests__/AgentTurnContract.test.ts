@@ -114,7 +114,10 @@ describe("resolveAgentTurnBudget", () => {
 describe("generateAgentResponse — /agent body", () => {
   it("sends the budget and agentContext, and never a temperature", async () => {
     const { calls } = stubPrism(
-      sseStream([frame({ type: "chunk", content: "yo" }), frame({ type: "done" })]),
+      sseStream([
+        frame({ type: "chunk", content: "yo" }),
+        frame({ type: "done" }),
+      ]),
     );
     const result = await PrismService.generateAgentResponse({
       ...baseParams,
@@ -133,14 +136,21 @@ describe("generateAgentResponse — /agent body", () => {
   });
 
   it("sends the channel's prompt-cache key and returns the cache window", async () => {
-    const promptCache = { lifeSeconds: 300, expiresAt: "2026-09-25T20:35:57.000Z" };
-    const { calls } = stubPrism(sseStream([frame({ type: "done", promptCache })]));
+    const promptCache = {
+      lifeSeconds: 300,
+      expiresAt: "2026-09-25T20:35:57.000Z",
+    };
+    const { calls } = stubPrism(
+      sseStream([frame({ type: "done", promptCache })]),
+    );
     const result = await PrismService.generateAgentResponse({
       ...baseParams,
       promptCacheKey: "lupos:762734438375096380",
       onEvent: () => {},
     });
-    expect(calls[0].body).toMatchObject({ promptCacheKey: "lupos:762734438375096380" });
+    expect(calls[0].body).toMatchObject({
+      promptCacheKey: "lupos:762734438375096380",
+    });
     expect(result.promptCache).toEqual(promptCache);
   });
 
@@ -152,7 +162,10 @@ describe("generateAgentResponse — /agent body", () => {
       maxCostDollars: 0.1,
       onEvent: () => {},
     });
-    expect(calls[0].body).toMatchObject({ maxIterations: 3, maxCostDollars: 0.1 });
+    expect(calls[0].body).toMatchObject({
+      maxIterations: 3,
+      maxCostDollars: 0.1,
+    });
   });
 });
 
@@ -194,10 +207,15 @@ describe("generateAgentResponse — least privilege and thinking", () => {
       "fetch",
       vi.fn(async (url: string, init: RequestInit) => {
         calls.push({ url, body: JSON.parse(String(init.body ?? "{}")) });
-        return new Response(JSON.stringify({ finalText: "hey" }), { status: 200 });
+        return new Response(JSON.stringify({ finalText: "hey" }), {
+          status: 200,
+        });
       }),
     );
-    const result = await PrismService.generateAgentResponse({ ...baseParams, maxTokens: 1024 });
+    const result = await PrismService.generateAgentResponse({
+      ...baseParams,
+      maxTokens: 1024,
+    });
     expect(result.text).toBe("hey");
     expect(calls[0].url).toBe("http://prism.test/agent?stream=false");
     expectLeastPrivilege(calls[0].body);
@@ -206,7 +224,10 @@ describe("generateAgentResponse — least privilege and thinking", () => {
   it("takes the level from AGENT_THINKING_LEVEL", async () => {
     (config as { AGENT_THINKING_LEVEL?: string }).AGENT_THINKING_LEVEL = "high";
     const { calls } = stubPrism(sseStream([frame({ type: "done" })]));
-    await PrismService.generateAgentResponse({ ...baseParams, onEvent: () => {} });
+    await PrismService.generateAgentResponse({
+      ...baseParams,
+      onEvent: () => {},
+    });
     expect(calls[0].body.thinkingLevel).toBe("high");
   });
 });
@@ -214,21 +235,33 @@ describe("generateAgentResponse — least privilege and thinking", () => {
 describe("resolveAgentThinkingLevel", () => {
   it("defaults to medium", () => {
     expect(resolveAgentThinkingLevel({})).toBe(DEFAULT_AGENT_THINKING_LEVEL);
-    expect(resolveAgentThinkingLevel({ AGENT_THINKING_LEVEL: "" })).toBe(DEFAULT_AGENT_THINKING_LEVEL);
+    expect(resolveAgentThinkingLevel({ AGENT_THINKING_LEVEL: "" })).toBe(
+      DEFAULT_AGENT_THINKING_LEVEL,
+    );
   });
 
   it("accepts the four levels, case-insensitively", () => {
     for (const level of ["minimal", "low", "medium", "high"]) {
-      expect(resolveAgentThinkingLevel({ AGENT_THINKING_LEVEL: level })).toBe(level);
+      expect(resolveAgentThinkingLevel({ AGENT_THINKING_LEVEL: level })).toBe(
+        level,
+      );
     }
-    expect(resolveAgentThinkingLevel({ AGENT_THINKING_LEVEL: " HIGH " })).toBe("high");
+    expect(resolveAgentThinkingLevel({ AGENT_THINKING_LEVEL: " HIGH " })).toBe(
+      "high",
+    );
   });
 
   it("falls back to medium on anything else, warning once per bad value", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    expect(resolveAgentThinkingLevel({ AGENT_THINKING_LEVEL: "10000" })).toBe(DEFAULT_AGENT_THINKING_LEVEL);
-    expect(resolveAgentThinkingLevel({ AGENT_THINKING_LEVEL: "10000" })).toBe(DEFAULT_AGENT_THINKING_LEVEL);
-    expect(resolveAgentThinkingLevel({ AGENT_THINKING_LEVEL: "max" })).toBe(DEFAULT_AGENT_THINKING_LEVEL);
+    expect(resolveAgentThinkingLevel({ AGENT_THINKING_LEVEL: "10000" })).toBe(
+      DEFAULT_AGENT_THINKING_LEVEL,
+    );
+    expect(resolveAgentThinkingLevel({ AGENT_THINKING_LEVEL: "10000" })).toBe(
+      DEFAULT_AGENT_THINKING_LEVEL,
+    );
+    expect(resolveAgentThinkingLevel({ AGENT_THINKING_LEVEL: "max" })).toBe(
+      DEFAULT_AGENT_THINKING_LEVEL,
+    );
     expect(warn).toHaveBeenCalledTimes(2);
   });
 });
@@ -275,15 +308,24 @@ describe("postAgentInput", () => {
   it("returns null (never throws) on 409 — the turn is over", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     stubInput(409, { error: "No active turn", reason: "no_active_turn" });
-    await expect(PrismService.postAgentInput("conv-1", { text: "hi" })).resolves.toBeNull();
+    await expect(
+      PrismService.postAgentInput("conv-1", { text: "hi" }),
+    ).resolves.toBeNull();
   });
 
   it("returns null when Prism is unreachable", async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
-    vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("fetch failed"); }));
-    await expect(PrismService.postAgentInput("conv-1", { text: "hi" })).resolves.toBeNull();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new TypeError("fetch failed");
+      }),
+    );
+    await expect(
+      PrismService.postAgentInput("conv-1", { text: "hi" }),
+    ).resolves.toBeNull();
   });
 });
 
@@ -312,14 +354,19 @@ describe("generateAgentResponse — stopping abandoned turns", () => {
     await expect(pending).rejects.toThrow(/trigger message 42 was deleted/);
     expect(seen).toEqual(["hello", "user_message", "thinking"]);
     await vi.waitFor(() =>
-      expect(calls.find((call) => call.url.endsWith("/agent/stop"))?.body).toEqual({
+      expect(
+        calls.find((call) => call.url.endsWith("/agent/stop"))?.body,
+      ).toEqual({
         conversationId: "conv-1",
       }),
     );
   });
 
   it("stops the turn when the stream times out mid-read", async () => {
-    const timeout = new DOMException("The operation timed out.", "TimeoutError");
+    const timeout = new DOMException(
+      "The operation timed out.",
+      "TimeoutError",
+    );
     const { calls } = stubPrism(sseStream(openingFrames, timeout));
     await expect(
       PrismService.generateAgentResponse({ ...baseParams, onEvent: () => {} }),
@@ -331,7 +378,10 @@ describe("generateAgentResponse — stopping abandoned turns", () => {
 
   it("stops the turn when an error event arrives after it started", async () => {
     const { calls } = stubPrism(
-      sseStream([...openingFrames, frame({ type: "error", message: "provider exploded" })]),
+      sseStream([
+        ...openingFrames,
+        frame({ type: "error", message: "provider exploded" }),
+      ]),
     );
     await expect(
       PrismService.generateAgentResponse({ ...baseParams, onEvent: () => {} }),
@@ -343,7 +393,10 @@ describe("generateAgentResponse — stopping abandoned turns", () => {
 
   it("stops a turn whose stream closed before it finished", async () => {
     const { calls } = stubPrism(
-      sseStream([...openingFrames, frame({ type: "chunk", content: "half a" })]),
+      sseStream([
+        ...openingFrames,
+        frame({ type: "chunk", content: "half a" }),
+      ]),
     );
     // Half a sentence is not an answer.
     await expect(
@@ -385,9 +438,16 @@ describe("generateAgentResponse — stopping abandoned turns", () => {
 
   it("leaves a finished turn alone", async () => {
     const { calls } = stubPrism(
-      sseStream([...openingFrames, frame({ type: "chunk", content: "done!" }), frame({ type: "done" })]),
+      sseStream([
+        ...openingFrames,
+        frame({ type: "chunk", content: "done!" }),
+        frame({ type: "done" }),
+      ]),
     );
-    await PrismService.generateAgentResponse({ ...baseParams, onEvent: () => {} });
+    await PrismService.generateAgentResponse({
+      ...baseParams,
+      onEvent: () => {},
+    });
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(calls.map((call) => call.url)).toEqual(["http://prism.test/agent"]);
   });
@@ -412,7 +472,10 @@ describe("stopAgentTurn", () => {
     const { calls } = stubPrism(sseStream([]));
     await expect(PrismService.stopAgentTurn("conv-9")).resolves.toBe(true);
     expect(calls).toEqual([
-      { url: "http://prism.test/agent/stop", body: { conversationId: "conv-9" } },
+      {
+        url: "http://prism.test/agent/stop",
+        body: { conversationId: "conv-9" },
+      },
     ]);
   });
 
@@ -428,7 +491,11 @@ describe("readSseEvents — abort", () => {
     const controller = new AbortController();
     controller.abort("trigger deleted");
     await expect(
-      readSseEvents(new Response(sseStream([frame({ type: "done" })])), undefined, controller.signal),
+      readSseEvents(
+        new Response(sseStream([frame({ type: "done" })])),
+        undefined,
+        controller.signal,
+      ),
     ).rejects.toThrow(/trigger deleted/);
   });
 });
@@ -445,7 +512,9 @@ describe("PrismService.generateText", () => {
       "fetch",
       vi.fn(async (url: string, init: RequestInit) => {
         calls.push({ url, body: JSON.parse(String(init.body ?? "{}")) });
-        return new Response(JSON.stringify({ text: "ok", model: "m" }), { status: 200 });
+        return new Response(JSON.stringify({ text: "ok", model: "m" }), {
+          status: 200,
+        });
       }),
     );
     return calls;
@@ -479,7 +548,13 @@ describe("PrismService.generateText", () => {
       type: "GOOGLE",
       model: "gemini-test",
     });
-    for (const key of ["maxTokens", "temperature", "thinkingEnabled", "responseFormat", "options"]) {
+    for (const key of [
+      "maxTokens",
+      "temperature",
+      "thinkingEnabled",
+      "responseFormat",
+      "options",
+    ]) {
       expect(calls[0].body).not.toHaveProperty(key);
     }
   });

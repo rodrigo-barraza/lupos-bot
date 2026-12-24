@@ -66,7 +66,9 @@ export function sha256Of(bytes: Buffer | Uint8Array): string {
 }
 
 function collection(mongo: MongoClient) {
-  return mongo.db(MONGO_DB_NAME).collection<ImageRulesRecord>(IMAGE_RULES_COLLECTION);
+  return mongo
+    .db(MONGO_DB_NAME)
+    .collection<ImageRulesRecord>(IMAGE_RULES_COLLECTION);
 }
 
 /** True when the value is the rules shape tools-service returns. */
@@ -81,7 +83,10 @@ export function isImageRules(value: unknown): value is ImageRules {
         subject &&
         typeof subject.name === "string" &&
         Array.isArray(subject.properties) &&
-        subject.properties.every((property: unknown) => typeof (property as ImageProperty)?.rule === "string"),
+        subject.properties.every(
+          (property: unknown) =>
+            typeof (property as ImageProperty)?.rule === "string",
+        ),
     )
   );
 }
@@ -104,14 +109,21 @@ export function mergeRules(sources: ImageRules[]): ImageRules | null {
       subjects.push(subject);
     }
   }
-  return subjects.length > 0 ? { creatorUserId: sources[0].creatorUserId, subjects } : null;
+  return subjects.length > 0
+    ? { creatorUserId: sources[0].creatorUserId, subjects }
+    : null;
 }
 
 /** The generate_image result's rules (the last generate_image of the turn). */
-export function rulesFromToolResults(toolResults: unknown[] | undefined): ImageRules | null {
+export function rulesFromToolResults(
+  toolResults: unknown[] | undefined,
+): ImageRules | null {
   let found: ImageRules | null = null;
   for (const raw of toolResults ?? []) {
-    const toolResult = raw as { name?: string; result?: { imageRules?: unknown } } | null;
+    const toolResult = raw as {
+      name?: string;
+      result?: { imageRules?: unknown };
+    } | null;
     if (toolResult?.name && toolResult.name !== "generate_image") continue;
     const rules = toolResult?.result?.imageRules;
     if (isImageRules(rules)) found = rules;
@@ -142,7 +154,9 @@ export async function rulesForUploads(
   if (!mongo) return [];
   const uploads = [...(message.attachments?.values() ?? [])]
     .filter((attachment) => attachment.contentType?.startsWith("image/"))
-    .filter((attachment) => !attachment.size || attachment.size <= MAX_UPLOAD_BYTES)
+    .filter(
+      (attachment) => !attachment.size || attachment.size <= MAX_UPLOAD_BYTES,
+    )
     .slice(0, MAX_UPLOADS_HASHED);
   if (uploads.length === 0) return [];
   const hashes: string[] = [];
@@ -158,7 +172,9 @@ export async function rulesForUploads(
 
 async function fetchUploadBytes(url: string): Promise<Buffer | null> {
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(UPLOAD_FETCH_TIMEOUT_MS) });
+    const response = await fetch(url, {
+      signal: AbortSignal.timeout(UPLOAD_FETCH_TIMEOUT_MS),
+    });
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
       return null;
@@ -223,7 +239,9 @@ export async function recordImageRules(
 }
 
 /** Indexes for the two lookups: by message, and by an uploaded file's bytes. */
-export async function ensureImageRulesIndexes(mongo: MongoClient | null | undefined): Promise<void> {
+export async function ensureImageRulesIndexes(
+  mongo: MongoClient | null | undefined,
+): Promise<void> {
   if (!mongo) return;
   const rules = collection(mongo);
   await Promise.all([

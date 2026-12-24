@@ -469,7 +469,10 @@ export function createDoubleOrNothingCollector(
 
   collector.on(
     "end",
-    async (_collected: Collection<string, ButtonInteraction>, reason: string) => {
+    async (
+      _collected: Collection<string, ButtonInteraction>,
+      reason: string,
+    ) => {
       if (reason === STOPPED) return;
       await conclude("⏱️ Time's up!", " — Double or Nothing expired");
     },
@@ -532,7 +535,10 @@ async function startDoubleOrNothing(
   activeGames.set(gameId, rematch);
   const roll = takeTurn(rematch, winnerId, winner.user.username);
 
-  await updateClicked(buttonInteraction, { content: agreement, components: [] });
+  await updateClicked(buttonInteraction, {
+    content: agreement,
+    components: [],
+  });
   return showRoll(buttonInteraction, gameId, rematch, roll);
 }
 
@@ -577,7 +583,10 @@ export function createRollCollector(
 
   collector.on(
     "end",
-    async (_collected: Collection<string, ButtonInteraction>, reason: string) => {
+    async (
+      _collected: Collection<string, ButtonInteraction>,
+      reason: string,
+    ) => {
       const game = activeGames.get(gameId);
       if (reason === STOPPED || !game) return;
       if (reason === "idle" && game.opponent && game.currentTurn) {
@@ -648,7 +657,10 @@ export function createEngageCollector(
 
   collector.on(
     "end",
-    async (_collected: Collection<string, ButtonInteraction>, reason: string) => {
+    async (
+      _collected: Collection<string, ButtonInteraction>,
+      reason: string,
+    ) => {
       const game = activeGames.get(gameId);
       if (reason === STOPPED || !game) return;
       // Someone accepted at the last moment: if they get in, the game is

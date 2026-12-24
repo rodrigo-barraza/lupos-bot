@@ -6,7 +6,7 @@ import type { Client } from "discord.js";
 
 const { consoleLog } = utilities;
 
-const INTERVAL_MIN_MS = 3 * 60 * 1000;  // 3 minutes
+const INTERVAL_MIN_MS = 3 * 60 * 1000; // 3 minutes
 const INTERVAL_MAX_MS = 10 * 60 * 1000; // 10 minutes
 const IMAGES_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -58,10 +58,7 @@ async function rotateIcon({ client, guildId }: ServerIconJobConfig) {
 
     await guild.setIcon(imageBuffer, "April Fools icon rotation 🐱");
 
-    consoleLog(
-      "=",
-      `[ServerIconJob] 🖼️ Updated server icon to: ${chosen}`,
-    );
+    consoleLog("=", `[ServerIconJob] 🖼️ Updated server icon to: ${chosen}`);
   } catch (error: unknown) {
     consoleLog("!", `[ServerIconJob] Error: ${(error as Error).message}`);
     console.error(error);

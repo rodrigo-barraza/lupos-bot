@@ -70,7 +70,10 @@ export function evaluateAvatarSync(
 ): AvatarSyncDecision {
   if (nowMs < state.backoffUntilMs) {
     const waitSeconds = Math.round((state.backoffUntilMs - nowMs) / 1000);
-    return { apply: false, reason: `backing off after failure (${waitSeconds}s left)` };
+    return {
+      apply: false,
+      reason: `backing off after failure (${waitSeconds}s left)`,
+    };
   }
   if (resolvedKey === state.lastAppliedKey) {
     return { apply: false, reason: "already wearing this portrait" };
@@ -80,7 +83,10 @@ export function evaluateAvatarSync(
     const waitSeconds = Math.round(
       (MIN_CHANGE_INTERVAL_MILLISECONDS - sinceChangeMs) / 1000,
     );
-    return { apply: false, reason: `throttled (${waitSeconds}s until next change)` };
+    return {
+      apply: false,
+      reason: `throttled (${waitSeconds}s until next change)`,
+    };
   }
   return { apply: true, reason: "portrait changed" };
 }

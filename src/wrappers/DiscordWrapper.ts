@@ -114,7 +114,11 @@ export function resolveGrantedIntents(
  * 4014 and the bot never comes up. Runs before every login attempt, so a
  * restart after Discord approves an intent picks it up with no code change.
  */
-async function applyGrantedIntents(client: Client, token: string, name: string) {
+async function applyGrantedIntents(
+  client: Client,
+  token: string,
+  name: string,
+) {
   client.rest.setToken(token);
   const application = (await client.rest.get(Routes.currentApplication())) as {
     flags?: number;
@@ -187,14 +191,14 @@ async function loginWithRetry(client: Client, token: string, name: string) {
       if (isRefusedLogin(error)) {
         throw new Error(
           `Discord refused the login of "${name}": ${reason}. ` +
-          `Not trying again: fix the token or the intents, then restart.`,
+            `Not trying again: fix the token or the intents, then restart.`,
           { cause: error },
         );
       }
       const delay = retryDelayMs(error, attempt);
       console.error(
         `⚠️ [DiscordWrapper] Login attempt ${attempt + 1} failed for "${name}": ` +
-        `${reason}. Retrying in ${Math.ceil(delay / 1000)}s...`,
+          `${reason}. Retrying in ${Math.ceil(delay / 1000)}s...`,
       );
       await sleep(delay);
       clearDestroyedMark(client);
@@ -221,7 +225,8 @@ function watchGateway(client: Client, name: string) {
   gatewayDownSince.set(name, Date.now());
   const markUp = () => gatewayDownSince.set(name, null);
   const markDown = () => {
-    if (gatewayDownSince.get(name) == null) gatewayDownSince.set(name, Date.now());
+    if (gatewayDownSince.get(name) == null)
+      gatewayDownSince.set(name, Date.now());
   };
   client.on(Events.ShardReady, markUp);
   client.on(Events.ShardResume, markUp);

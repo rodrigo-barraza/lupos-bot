@@ -28,7 +28,10 @@ const ButtonRouter = {
   /**
    * Route a button interaction. Returns true if a handler matched.
    */
-  async dispatch(client: Client, interaction: ButtonInteraction): Promise<boolean> {
+  async dispatch(
+    client: Client,
+    interaction: ButtonInteraction,
+  ): Promise<boolean> {
     for (const [prefix, handler] of handlers) {
       if (interaction.customId.startsWith(prefix)) {
         try {

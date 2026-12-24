@@ -64,9 +64,7 @@ import DeletedMessageLogger from "#root/services/discord/DeletedMessageLogger.ts
 import DiscordState from "#root/services/discord/DiscordState.ts";
 import ButtonRouter from "#root/services/discord/ButtonRouter.ts";
 import DmInboxService from "#root/services/discord/DmInboxService.ts";
-import {
-  extractContentFromMessages,
-} from "#root/services/discord/ConversationExtractor.ts";
+import { extractContentFromMessages } from "#root/services/discord/ConversationExtractor.ts";
 import type { ExtractContentOptions } from "#root/services/discord/ConversationExtractor.ts";
 import ChannelSessionCache from "#root/services/discord/ChannelSessionCache.ts";
 import AIService from "#root/services/AIService.ts";
@@ -812,9 +810,7 @@ async function luposOnReady(
     });
 
     if (config.EMOJI_ID_FLAG && config.ROLE_ID_FLAG) {
-      startIndependently("ReactJob", () =>
-        EventReactJob.startJob(client),
-      );
+      startIndependently("ReactJob", () => EventReactJob.startJob(client));
     }
 
     startIndependently("PermanentTimeOutJob", () =>

@@ -103,7 +103,11 @@ export function readText(
  * route's own rules decide what that caller may do.
  */
 export function assertScope(guildId: string, scopeGuildId: unknown): void {
-  if (scopeGuildId === undefined || scopeGuildId === null || scopeGuildId === "") {
+  if (
+    scopeGuildId === undefined ||
+    scopeGuildId === null ||
+    scopeGuildId === ""
+  ) {
     return;
   }
   if (String(scopeGuildId) !== guildId) {
@@ -168,8 +172,10 @@ export async function resolveRequester(
 }
 
 export async function resolveBotMember(guild: Guild): Promise<GuildMember> {
-  const me = guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
-  if (!me) throw new ActionError(503, "Lupos can't find himself in this server.");
+  const me =
+    guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
+  if (!me)
+    throw new ActionError(503, "Lupos can't find himself in this server.");
   return me;
 }
 
@@ -273,7 +279,10 @@ export async function resolveActionContext(
   const guildId = readSnowflake(body.guildId ?? body.scopeGuildId, "guildId");
   assertScope(guildId, body.scopeGuildId);
   const channelId = readSnowflake(body.channelId, "channelId");
-  const requesterUserId = readSnowflake(body.requesterUserId, "requesterUserId");
+  const requesterUserId = readSnowflake(
+    body.requesterUserId,
+    "requesterUserId",
+  );
 
   const guild = resolveGuild(client, guildId);
   const channel = await resolveTextChannel(guild, channelId);
@@ -393,7 +402,10 @@ export function mapDiscordError(error: unknown): ActionResponse | null {
   switch (code) {
     case DISCORD_MISSING_PERMISSIONS:
     case DISCORD_MISSING_ACCESS:
-      return refuse(403, "Discord refused: Lupos is missing a permission for that here.");
+      return refuse(
+        403,
+        "Discord refused: Lupos is missing a permission for that here.",
+      );
     case DISCORD_UNKNOWN_CHANNEL:
       return refuse(404, "That channel no longer exists.");
     case DISCORD_UNKNOWN_MESSAGE:
@@ -404,7 +416,10 @@ export function mapDiscordError(error: unknown): ActionResponse | null {
       return refuse(400, `Discord rejected that: ${discordReason(error)}`);
   }
   if (httpStatus === 429) {
-    return refuse(429, "Discord is rate limiting Lupos — try again in a minute.");
+    return refuse(
+      429,
+      "Discord is rate limiting Lupos — try again in a minute.",
+    );
   }
   if (httpStatus >= 400 && httpStatus < 500) {
     return refuse(400, `Discord rejected that: ${discordReason(error)}`);
@@ -426,7 +441,10 @@ export async function runAgentAction(
     return { status: 200, body: { ok: true, ...result } };
   } catch (error: unknown) {
     if (error instanceof ActionError) {
-      return { status: error.status, body: { ok: false, error: error.message } };
+      return {
+        status: error.status,
+        body: { ok: false, error: error.message },
+      };
     }
     const mapped = mapDiscordError(error);
     console.error(`[${label}] Error:`, (error as Error)?.message ?? error);

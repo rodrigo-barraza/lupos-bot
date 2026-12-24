@@ -90,9 +90,7 @@ export function prefetchMessageCaptions(
       askedFor,
     ),
   );
-  prefetch(() =>
-    extractEmojisFromAllMessage(message, localMongo, askedFor),
-  );
+  prefetch(() => extractEmojisFromAllMessage(message, localMongo, askedFor));
   prefetch(() => collectStickerPart(message, localMongo, askedFor));
 }
 

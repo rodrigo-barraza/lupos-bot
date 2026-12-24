@@ -430,7 +430,8 @@ function createEvasionPattern(word: string) {
 
   for (let i = 0; i < chars.length; i++) {
     const char = chars[i];
-    const substitution = CHAR_SUBSTITUTIONS[char as keyof typeof CHAR_SUBSTITUTIONS] || char;
+    const substitution =
+      CHAR_SUBSTITUTIONS[char as keyof typeof CHAR_SUBSTITUTIONS] || char;
     pattern += `${substitution}+`;
 
     if (i < chars.length - 1) {
@@ -468,8 +469,7 @@ function findFlagged(text: string, pattern: RegExp) {
     const end = match.index + match[0].length;
     return (
       !untouched.some(
-        (span) =>
-          match.index < span.index + span[0].length && end > span.index,
+        (span) => match.index < span.index + span[0].length && end > span.index,
       ) &&
       readsAsWord(text, match.index, match[0]) &&
       !endsInKlike(text, match.index, match[0]) &&

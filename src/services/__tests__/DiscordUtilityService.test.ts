@@ -1,6 +1,5 @@
-const DiscordUtilityService = (
-  await import("../DiscordUtilityService.ts")
-).default;
+const DiscordUtilityService = (await import("../DiscordUtilityService.ts"))
+  .default;
 
 describe("DiscordUtilityService - Pure Functions", () => {
   describe("getUsernameNoSpaces", () => {
@@ -38,9 +37,7 @@ describe("DiscordUtilityService - Pure Functions", () => {
 
     test("should return username third if displayName and globalName missing", () => {
       const mockUser = { username: "TestUser" };
-      expect(DiscordUtilityService.getNameFromUser(mockUser)).toBe(
-        "TestUser",
-      );
+      expect(DiscordUtilityService.getNameFromUser(mockUser)).toBe("TestUser");
     });
 
     test("should return undefined if user is not provided", () => {
@@ -96,7 +93,11 @@ describe("deletions, which Discord sends one by one or as a purge", () => {
     const both = ["messageDelete", "messageDeleteBulk"];
     expect(
       listenersAfter((client) =>
-        DiscordUtilityService.onEventMessageDelete(client, {} as never, vi.fn()),
+        DiscordUtilityService.onEventMessageDelete(
+          client,
+          {} as never,
+          vi.fn(),
+        ),
       ),
     ).toEqual(both);
     expect(

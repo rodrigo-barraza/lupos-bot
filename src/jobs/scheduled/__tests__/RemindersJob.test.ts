@@ -16,9 +16,8 @@ vi.mock("../../../services/RemindersService.ts", () => ({
   default: { deliverDueReminders },
 }));
 
-const { default: RemindersJob, runReminderTick } = await import(
-  "#root/jobs/scheduled/RemindersJob.ts"
-);
+const { default: RemindersJob, runReminderTick } =
+  await import("#root/jobs/scheduled/RemindersJob.ts");
 
 const client = {} as Client;
 
@@ -50,7 +49,11 @@ describe("runReminderTick", () => {
     expect(deliverDueReminders).toHaveBeenCalledTimes(1);
 
     deliverDueReminders.mockResolvedValue({ sent: 0, failed: 0, retrying: 0 });
-    expect(await runReminderTick(client)).toEqual({ sent: 0, failed: 0, retrying: 0 });
+    expect(await runReminderTick(client)).toEqual({
+      sent: 0,
+      failed: 0,
+      retrying: 0,
+    });
   });
 
   it("survives a failing tick", async () => {

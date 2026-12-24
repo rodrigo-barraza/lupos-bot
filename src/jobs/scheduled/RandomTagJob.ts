@@ -252,9 +252,8 @@ The people you are tagging are: ${namesList}
 
     // Start typing indicator while generating — mirrored into the outer
     // catch so a throwing generation can't leak an eternal typing loop.
-    activeTypingInterval = await DiscordUtilityService.startTypingInterval(
-      channel,
-    );
+    activeTypingInterval =
+      await DiscordUtilityService.startTypingInterval(channel);
     const typingInterval = activeTypingInterval;
 
     const agentModel =

@@ -174,7 +174,13 @@ export function computeChatEarn(
       ? CHAT_LINK_BONUS_GOLD
       : 0;
   const firstHowl = counters.firstHowlPaid ? 0 : FIRST_HOWL_GOLD;
-  return { base, attach, link, firstHowl, total: base + attach + link + firstHowl };
+  return {
+    base,
+    attach,
+    link,
+    firstHowl,
+    total: base + attach + link + firstHowl,
+  };
 }
 
 /**

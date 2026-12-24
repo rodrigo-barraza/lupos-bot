@@ -17,12 +17,15 @@ const rtf = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
  * Thresholds for choosing the best relative time unit.
  * Ordered from largest to smallest for greedy matching.
  */
-const RELATIVE_UNITS: Array<{ unit: Intl.RelativeTimeFormatUnit; divisor: number }> = [
-  { unit: "year",   divisor: 365.25 * 24 * 60 * 60 },
-  { unit: "month",  divisor: 30.44 * 24 * 60 * 60 },
-  { unit: "week",   divisor: 7 * 24 * 60 * 60 },
-  { unit: "day",    divisor: 24 * 60 * 60 },
-  { unit: "hour",   divisor: 60 * 60 },
+const RELATIVE_UNITS: Array<{
+  unit: Intl.RelativeTimeFormatUnit;
+  divisor: number;
+}> = [
+  { unit: "year", divisor: 365.25 * 24 * 60 * 60 },
+  { unit: "month", divisor: 30.44 * 24 * 60 * 60 },
+  { unit: "week", divisor: 7 * 24 * 60 * 60 },
+  { unit: "day", divisor: 24 * 60 * 60 },
+  { unit: "hour", divisor: 60 * 60 },
   { unit: "minute", divisor: 60 },
   { unit: "second", divisor: 1 },
 ];
@@ -30,14 +33,18 @@ const RELATIVE_UNITS: Array<{ unit: Intl.RelativeTimeFormatUnit; divisor: number
 /** "January 05, 2026" */
 function longDate(zdt: Temporal.ZonedDateTime): string {
   return zdt.toLocaleString("en-US", {
-    year: "numeric", month: "long", day: "2-digit",
+    year: "numeric",
+    month: "long",
+    day: "2-digit",
   });
 }
 
 /** "03:04:05 PM" */
 function clockTime(zdt: Temporal.ZonedDateTime): string {
   return zdt.toLocaleString("en-US", {
-    hour: "2-digit", minute: "2-digit", second: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
     hour12: true,
   });
 }
@@ -57,12 +64,16 @@ const TemporalHelpers = {
 
   /** From epoch milliseconds → ZonedDateTime. Replaces `DateTime.fromMillis()`. */
   fromMillis(ms: number): Temporal.ZonedDateTime {
-    return Temporal.Instant.fromEpochMilliseconds(ms).toZonedDateTimeISO(TIMEZONE);
+    return Temporal.Instant.fromEpochMilliseconds(ms).toZonedDateTimeISO(
+      TIMEZONE,
+    );
   },
 
   /** From a JS Date → ZonedDateTime. Replaces `DateTime.fromJSDate()`. */
   fromJSDate(date: Date): Temporal.ZonedDateTime {
-    return Temporal.Instant.fromEpochMilliseconds(date.getTime()).toZonedDateTimeISO(TIMEZONE);
+    return Temporal.Instant.fromEpochMilliseconds(
+      date.getTime(),
+    ).toZonedDateTimeISO(TIMEZONE);
   },
 
   /** From an ISO string → ZonedDateTime. Replaces `DateTime.fromISO()`. */
@@ -95,7 +106,9 @@ const TemporalHelpers = {
 
       case "h:mm:ss a":
         return zdt.toLocaleString("en-US", {
-          hour: "numeric", minute: "2-digit", second: "2-digit",
+          hour: "numeric",
+          minute: "2-digit",
+          second: "2-digit",
           hour12: true,
         });
 
@@ -107,10 +120,14 @@ const TemporalHelpers = {
 
       case "cccc, LLLL dd, yyyy 'at' h:mm a": {
         const date = zdt.toLocaleString("en-US", {
-          weekday: "long", year: "numeric", month: "long", day: "numeric",
+          weekday: "long",
+          year: "numeric",
+          month: "long",
+          day: "numeric",
         });
         const time = zdt.toLocaleString("en-US", {
-          hour: "numeric", minute: "2-digit",
+          hour: "numeric",
+          minute: "2-digit",
           hour12: true,
         });
         return `${date} at ${time}`;
@@ -137,8 +154,12 @@ const TemporalHelpers = {
       default:
         // Fallback: use the localeString with basic formatting
         return zdt.toLocaleString("en-US", {
-          year: "numeric", month: "2-digit", day: "2-digit",
-          hour: "2-digit", minute: "2-digit", second: "2-digit",
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
           hour12: true,
         });
     }
@@ -191,14 +212,19 @@ const TemporalHelpers = {
   toRelative(zdt: Temporal.ZonedDateTime): string {
     const nowInstant = Temporal.Now.instant();
     const targetInstant = zdt.toInstant();
-    const diffSeconds = Number(nowInstant.epochMilliseconds - targetInstant.epochMilliseconds) / 1000;
+    const diffSeconds =
+      Number(nowInstant.epochMilliseconds - targetInstant.epochMilliseconds) /
+      1000;
 
     for (const [index, { unit, divisor }] of RELATIVE_UNITS.entries()) {
       // A smaller unit that rounds up to this one is said in this one:
       // 59 min 40 s is "1 hour ago", never "60 minutes ago".
       const smaller = RELATIVE_UNITS[index + 1]?.divisor ?? divisor;
       const distance = Math.abs(diffSeconds);
-      const rounded = Math.max(distance, Math.round(distance / smaller) * smaller);
+      const rounded = Math.max(
+        distance,
+        Math.round(distance / smaller) * smaller,
+      );
       if (rounded >= divisor || unit === "second") {
         return rtf.format(-Math.round(diffSeconds / divisor), unit);
       }
@@ -221,10 +247,14 @@ const TemporalHelpers = {
     const bMs = b.toInstant().epochMilliseconds;
     const diffMs = aMs - bMs;
     switch (unit) {
-      case "days":    return diffMs / MILLISECONDS_PER_DAY;
-      case "hours":   return diffMs / (60 * 60 * 1000);
-      case "minutes": return diffMs / (60 * 1000);
-      case "seconds": return diffMs / 1000;
+      case "days":
+        return diffMs / MILLISECONDS_PER_DAY;
+      case "hours":
+        return diffMs / (60 * 60 * 1000);
+      case "minutes":
+        return diffMs / (60 * 1000);
+      case "seconds":
+        return diffMs / 1000;
     }
   },
 
@@ -238,10 +268,19 @@ const TemporalHelpers = {
     unit: "year" | "month" | "day" | "hour",
   ): boolean {
     switch (unit) {
-      case "year":  return a.year === b.year;
-      case "month": return a.year === b.year && a.month === b.month;
-      case "day":   return a.year === b.year && a.month === b.month && a.day === b.day;
-      case "hour":  return a.year === b.year && a.month === b.month && a.day === b.day && a.hour === b.hour;
+      case "year":
+        return a.year === b.year;
+      case "month":
+        return a.year === b.year && a.month === b.month;
+      case "day":
+        return a.year === b.year && a.month === b.month && a.day === b.day;
+      case "hour":
+        return (
+          a.year === b.year &&
+          a.month === b.month &&
+          a.day === b.day &&
+          a.hour === b.hour
+        );
     }
   },
 
@@ -279,15 +318,24 @@ const TemporalHelpers = {
     const dayPadded = String(plainDateTime.day).padStart(2, "0");
     const hourPadded = String(plainDateTime.hour).padStart(2, "0");
     const minutePadded = String(plainDateTime.minute).padStart(2, "0");
-    const millisecondPadded = String(plainDateTime.millisecond).padStart(3, "0");
+    const millisecondPadded = String(plainDateTime.millisecond).padStart(
+      3,
+      "0",
+    );
 
     switch (pattern) {
-      case "yyMMddHHmmSSS": return `${yearShort}${monthPadded}${dayPadded}${hourPadded}${minutePadded}${millisecondPadded}`;
-      case "mSSS":          return `${minutePadded}${millisecondPadded}`;
-      case "HmmSSS":        return `${hourPadded}${minutePadded}${millisecondPadded}`;
-      case "dHHmmSSS":      return `${dayPadded}${hourPadded}${minutePadded}${millisecondPadded}`;
-      case "MddHHmmSSS":    return `${monthPadded}${dayPadded}${hourPadded}${minutePadded}${millisecondPadded}`;
-      default:              return `${yearShort}${monthPadded}${dayPadded}${hourPadded}${minutePadded}${millisecondPadded}`;
+      case "yyMMddHHmmSSS":
+        return `${yearShort}${monthPadded}${dayPadded}${hourPadded}${minutePadded}${millisecondPadded}`;
+      case "mSSS":
+        return `${minutePadded}${millisecondPadded}`;
+      case "HmmSSS":
+        return `${hourPadded}${minutePadded}${millisecondPadded}`;
+      case "dHHmmSSS":
+        return `${dayPadded}${hourPadded}${minutePadded}${millisecondPadded}`;
+      case "MddHHmmSSS":
+        return `${monthPadded}${dayPadded}${hourPadded}${minutePadded}${millisecondPadded}`;
+      default:
+        return `${yearShort}${monthPadded}${dayPadded}${hourPadded}${minutePadded}${millisecondPadded}`;
     }
   },
 };

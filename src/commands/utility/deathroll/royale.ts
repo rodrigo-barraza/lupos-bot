@@ -531,7 +531,8 @@ function createLobbyCollector(
 async function callOffBroken(error: unknown, gameId: string, channel: unknown) {
   console.error("Error handling a royale button:", error);
   const state = activeRoyales.get(gameId);
-  if (state) await callOffRoyale(gameId, state, "button handler failed", channel);
+  if (state)
+    await callOffRoyale(gameId, state, "button handler failed", channel);
 }
 
 /** The royale while its lobby takes players; tells the clicker when not. */
@@ -541,10 +542,7 @@ async function findOpenLobby(
 ) {
   const state = activeRoyales.get(gameId);
   if (state?.phase === "lobby") return state;
-  await replyPrivately(
-    buttonInteraction,
-    "⚔️ This royale is no longer open!",
-  );
+  await replyPrivately(buttonInteraction, "⚔️ This royale is no longer open!");
   return null;
 }
 
@@ -630,10 +628,7 @@ async function handleLeave(
     (p: RoyalePlayer) => p.userId === userId,
   );
   if (index === -1) {
-    return replyPrivately(
-      buttonInteraction,
-      "⚔️ You're not in this royale!",
-    );
+    return replyPrivately(buttonInteraction, "⚔️ You're not in this royale!");
   }
 
   const [player] = state.players.splice(index, 1);
@@ -850,7 +845,12 @@ async function handleRoyaleRoll(
 
   let banner: string | null = null;
   if (event.type === "eliminated") {
-    const stung = await applyEliminationSting(guild, event.userId, false, false);
+    const stung = await applyEliminationSting(
+      guild,
+      event.userId,
+      false,
+      false,
+    );
     banner = `💥 ${playerMention(event.userId)} rolled **0** and is ELIMINATED!${stung ? " (1min timeout)" : ""} Number resets to **${state.startingNumber}**.`;
   }
   await postRoyaleTurn(
@@ -932,7 +932,11 @@ async function finishRoyale(
   await post({ content, allowedMentions: { users: [winnerId] } });
 }
 
-async function describePayout(guildId: string, winnerId: string, paid: boolean) {
+async function describePayout(
+  guildId: string,
+  winnerId: string,
+  paid: boolean,
+) {
   if (!paid) return "-# The pot could not be paid yet.\n";
   const wallet = await fetchWallet(guildId, winnerId).catch(() => null);
   return wallet ? `-# New balance: ${formatGold(wallet.balance)}\n` : "";

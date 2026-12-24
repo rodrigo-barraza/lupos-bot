@@ -130,9 +130,14 @@ export function makeChannel(options: FakeChannelOptions = {}) {
     messages: {
       fetch: vi.fn(async (messageId: unknown) => {
         // A listing, `{ after, limit }`: nothing was posted.
-        if (typeof messageId !== "string") return new Collection<string, never>();
+        if (typeof messageId !== "string")
+          return new Collection<string, never>();
         const message = messages.get(messageId);
-        if (!message) throw Object.assign(new Error("Unknown Message"), { code: 10008, status: 404 });
+        if (!message)
+          throw Object.assign(new Error("Unknown Message"), {
+            code: 10008,
+            status: 404,
+          });
         return message;
       }),
     },
@@ -144,7 +149,9 @@ export function makeChannel(options: FakeChannelOptions = {}) {
         url: `https://discord.com/channels/${guildId}/500000000000000002`,
       })),
     },
-    members: { cache: new Map((options.threadMemberIds ?? []).map((m) => [m, {}])) },
+    members: {
+      cache: new Map((options.threadMemberIds ?? []).map((m) => [m, {}])),
+    },
   };
   return channel;
 }
@@ -161,7 +168,11 @@ export function makeMember(options: FakeMemberOptions = {}) {
   const id = options.id ?? REQUESTER_ID;
   const member = {
     id,
-    user: { id, username: options.username ?? `user-${id.slice(-2)}`, bot: false },
+    user: {
+      id,
+      username: options.username ?? `user-${id.slice(-2)}`,
+      bot: false,
+    },
     nickname: options.nickname ?? null,
     permissions: new PermissionsBitField(options.guildFlags ?? []).freeze(),
     isCommunicationDisabled: () => options.timedOut ?? false,
@@ -186,7 +197,10 @@ export function makeGuild(options: FakeGuildOptions = {}) {
   const id = options.id ?? GUILD_ID;
   const channels = new Map((options.channels ?? []).map((c) => [c.id, c]));
   const members = new Map((options.members ?? []).map((m) => [m.id, m]));
-  const me = options.me === undefined ? makeMember({ id: BOT_ID, username: "Lupos" }) : options.me;
+  const me =
+    options.me === undefined
+      ? makeMember({ id: BOT_ID, username: "Lupos" })
+      : options.me;
   if (me) members.set(me.id, me);
   const guild = {
     id,
@@ -196,7 +210,11 @@ export function makeGuild(options: FakeGuildOptions = {}) {
       cache: channels,
       fetch: vi.fn(async (channelId: string) => {
         const channel = channels.get(channelId);
-        if (!channel) throw Object.assign(new Error("Unknown Channel"), { code: 10003, status: 404 });
+        if (!channel)
+          throw Object.assign(new Error("Unknown Channel"), {
+            code: 10003,
+            status: 404,
+          });
         return channel;
       }),
     },
@@ -206,7 +224,11 @@ export function makeGuild(options: FakeGuildOptions = {}) {
       me,
       fetch: vi.fn(async (userId: string) => {
         const member = members.get(userId);
-        if (!member) throw Object.assign(new Error("Unknown Member"), { code: 10007, status: 404 });
+        if (!member)
+          throw Object.assign(new Error("Unknown Member"), {
+            code: 10007,
+            status: 404,
+          });
         return member;
       }),
       fetchMe: vi.fn(async () => me),
@@ -218,10 +240,14 @@ export function makeGuild(options: FakeGuildOptions = {}) {
 
 export type FakeGuild = ReturnType<typeof makeGuild>;
 
-export function makeClient(guilds: FakeGuild[], extraChannels: FakeChannel[] = []) {
+export function makeClient(
+  guilds: FakeGuild[],
+  extraChannels: FakeChannel[] = [],
+) {
   const channels = new Map<string, FakeChannel>();
   for (const guild of guilds) {
-    for (const channel of guild.channels.cache.values()) channels.set(channel.id, channel);
+    for (const channel of guild.channels.cache.values())
+      channels.set(channel.id, channel);
   }
   for (const channel of extraChannels) channels.set(channel.id, channel);
   const guildCache = new Map(guilds.map((g) => [g.id, g]));
@@ -231,13 +257,19 @@ export function makeClient(guilds: FakeGuild[], extraChannels: FakeChannel[] = [
       cache: guildCache,
       fetch: vi.fn(async (guildId: string) => {
         const guild = guildCache.get(guildId);
-        if (!guild) throw Object.assign(new Error("Unknown Guild"), { code: 10004, status: 404 });
+        if (!guild)
+          throw Object.assign(new Error("Unknown Guild"), {
+            code: 10004,
+            status: 404,
+          });
         return guild;
       }),
     },
     channels: {
       cache: channels,
-      fetch: vi.fn(async (channelId: string) => channels.get(channelId) ?? null),
+      fetch: vi.fn(
+        async (channelId: string) => channels.get(channelId) ?? null,
+      ),
     },
   };
 }
@@ -273,7 +305,11 @@ export function makeScene(
     messages: [makeMessage()],
     ...overrides.channel,
   });
-  const guild = makeGuild({ channels: [channel], members: [requester], me: bot });
+  const guild = makeGuild({
+    channels: [channel],
+    members: [requester],
+    me: bot,
+  });
   const client = makeClient([guild]);
   return { requester, bot, channel, guild, client };
 }

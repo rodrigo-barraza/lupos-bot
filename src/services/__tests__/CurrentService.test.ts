@@ -1,5 +1,4 @@
-const CurrentService = (await import("../CurrentService.ts"))
-  .default;
+const CurrentService = (await import("../CurrentService.ts")).default;
 
 describe("CurrentService", () => {
   beforeEach(() => {

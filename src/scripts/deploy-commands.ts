@@ -48,7 +48,10 @@ for (const folder of commandFolders) {
       continue;
     }
     if ("data" in command && "execute" in command) {
-      commands.push({ json: command.data.toJSON(), guildIds: command.guildIds });
+      commands.push({
+        json: command.data.toJSON(),
+        guildIds: command.guildIds,
+      });
       if (command.guildIds && command.guildIds.length === 0) {
         console.log(
           `[WARNING] ${file} has an empty guildIds list — it will not be registered anywhere (is its guild env var set?).`,

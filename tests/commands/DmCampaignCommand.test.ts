@@ -23,7 +23,10 @@ interface FakeInteraction {
   edits: unknown[];
 }
 
-function makeInteraction(userId: string, subcommand = "status"): FakeInteraction {
+function makeInteraction(
+  userId: string,
+  subcommand = "status",
+): FakeInteraction {
   const fake: FakeInteraction = {
     replies: [],
     deferred: false,

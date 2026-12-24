@@ -15,9 +15,7 @@ import {
 
 // The address guard has its own test; here its requests land on the stub.
 vi.mock("#root/utilities/GuardedFetch.ts", async (importOriginal) => ({
-  ...(await importOriginal<
-    typeof import("#root/utilities/GuardedFetch.ts")
-  >()),
+  ...(await importOriginal<typeof import("#root/utilities/GuardedFetch.ts")>()),
   guardedFetch: (url: string, init: RequestInit) => fetch(url, init),
 }));
 

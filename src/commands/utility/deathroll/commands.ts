@@ -38,9 +38,7 @@ async function refuseChallenge(
   targetUser: User | null,
 ): Promise<string | null> {
   const guild = interaction.guild!;
-  if (
-    !guild.members.me?.permissions.has(PermissionFlagsBits.ModerateMembers)
-  ) {
+  if (!guild.members.me?.permissions.has(PermissionFlagsBits.ModerateMembers)) {
     return "🎲 I don't have permission to timeout members!";
   }
   const member = interaction.member as GuildMember;

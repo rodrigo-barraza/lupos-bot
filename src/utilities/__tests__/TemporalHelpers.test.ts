@@ -132,9 +132,9 @@ describe("TemporalHelpers", () => {
     });
 
     it("formats 'LLLL dd, yyyy at hh:mm:ss a' (dossier dates)", () => {
-      expect(
-        TemporalHelpers.format(zdt, "LLLL dd, yyyy 'at' hh:mm:ss a"),
-      ).toBe("July 04, 2024 at 1:30:45 PM");
+      expect(TemporalHelpers.format(zdt, "LLLL dd, yyyy 'at' hh:mm:ss a")).toBe(
+        "July 04, 2024 at 1:30:45 PM",
+      );
     });
 
     it("formats 'yyyy-MM-dd HH:mm:ss a' without a stray comma", () => {

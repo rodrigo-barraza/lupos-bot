@@ -46,7 +46,10 @@ describe("readSseEvents", () => {
       throw new Error("presence hiccup");
     });
     const events = await readSseEvents(
-      sseResponse([frame({ type: "chunk", content: "a" }), frame({ type: "done" })]),
+      sseResponse([
+        frame({ type: "chunk", content: "a" }),
+        frame({ type: "done" }),
+      ]),
       onEvent,
     );
     expect(events).toHaveLength(2);
@@ -117,8 +120,13 @@ describe("aggregateAgentEvents", () => {
   // The channel session lives as long as the served model keeps the
   // prefix cached — Prism says how long on the done event.
   it("carries the done event's promptCache, null when Prism sends none", () => {
-    const promptCache = { lifeSeconds: 600, expiresAt: "2026-09-25T20:40:57.000Z" };
-    expect(aggregateAgentEvents([{ type: "done", promptCache }]).promptCache).toEqual(promptCache);
+    const promptCache = {
+      lifeSeconds: 600,
+      expiresAt: "2026-09-25T20:40:57.000Z",
+    };
+    expect(
+      aggregateAgentEvents([{ type: "done", promptCache }]).promptCache,
+    ).toEqual(promptCache);
     expect(aggregateAgentEvents([{ type: "done" }]).promptCache).toBeNull();
   });
 
@@ -130,8 +138,16 @@ describe("aggregateAgentEvents", () => {
     const events: PrismSseEvent[] = [
       { type: "chunk", content: "Let's see, what notes should " },
       { type: "chunk", content: "the trumpet play?" },
-      { type: "tool_execution", status: "calling", tool: { name: "generate_audio" } },
-      { type: "tool_execution", status: "done", tool: { name: "generate_audio" } },
+      {
+        type: "tool_execution",
+        status: "calling",
+        tool: { name: "generate_audio" },
+      },
+      {
+        type: "tool_execution",
+        status: "done",
+        tool: { name: "generate_audio" },
+      },
       { type: "chunk", content: "Behold, " },
       { type: "chunk", content: "your anthem!" },
       { type: "done" },
@@ -364,12 +380,20 @@ describe("aggregateAgentEvents — folded follow-ups", () => {
   it("still drops mid-loop planning around a before_end fold", () => {
     const events: PrismSseEvent[] = [
       { type: "chunk", content: "let me look that up" },
-      { type: "tool_execution", status: "calling", tool: { name: "search_web" } },
+      {
+        type: "tool_execution",
+        status: "calling",
+        tool: { name: "search_web" },
+      },
       { type: "tool_execution", status: "done", tool: { name: "search_web" } },
       { type: "chunk", content: "It opens at noon." },
       folded("before_end"),
       { type: "chunk", content: "checking hours again" },
-      { type: "tool_execution", status: "calling", tool: { name: "search_web" } },
+      {
+        type: "tool_execution",
+        status: "calling",
+        tool: { name: "search_web" },
+      },
       { type: "tool_execution", status: "done", tool: { name: "search_web" } },
       { type: "chunk", content: "Sundays too." },
       { type: "done" },
@@ -382,13 +406,19 @@ describe("aggregateAgentEvents — folded follow-ups", () => {
   it("keeps only the last pass when the follow-up landed mid-loop", () => {
     const events: PrismSseEvent[] = [
       { type: "chunk", content: "let me check" },
-      { type: "tool_execution", status: "calling", tool: { name: "search_web" } },
+      {
+        type: "tool_execution",
+        status: "calling",
+        tool: { name: "search_web" },
+      },
       { type: "tool_execution", status: "done", tool: { name: "search_web" } },
       folded("after_tools"),
       { type: "chunk", content: "Noon, and they do takeout." },
       { type: "done" },
     ];
-    expect(aggregateAgentEvents(events).text).toBe("Noon, and they do takeout.");
+    expect(aggregateAgentEvents(events).text).toBe(
+      "Noon, and they do takeout.",
+    );
   });
 
   it("keeps one pass whole when the provider applied the follow-up mid-stream", () => {

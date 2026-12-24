@@ -569,12 +569,9 @@ export function prefetchRepliedImageCaption({
         !!attachment.contentType?.startsWith("image/"),
     );
     if (!image) return;
-    await AIService.captionImages(
-      [image.url],
-      localMongo,
-      "IMAGE",
-      { askedBy: message },
-    );
+    await AIService.captionImages([image.url], localMongo, "IMAGE", {
+      askedBy: message,
+    });
   });
 }
 

@@ -249,7 +249,9 @@ describe("a round", () => {
     await vi.advanceTimersByTimeAsync(65_000);
     const [first, second] = send.mock.calls.map(([payload]) => payload);
     expect(first).toMatchObject({ enforceNonce: true });
-    expect(second).toMatchObject({ nonce: (first as { nonce?: string }).nonce });
+    expect(second).toMatchObject({
+      nonce: (first as { nonce?: string }).nonce,
+    });
     expect(send).toHaveBeenCalledTimes(2);
   });
 

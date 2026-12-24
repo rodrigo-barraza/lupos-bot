@@ -1,5 +1,8 @@
 import { SlashCommandBuilder } from "discord.js";
-import type { ChatInputCommandInteraction, SlashCommandIntegerOption } from "discord.js";
+import type {
+  ChatInputCommandInteraction,
+  SlashCommandIntegerOption,
+} from "discord.js";
 
 export default {
   data: new SlashCommandBuilder()

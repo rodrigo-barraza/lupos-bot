@@ -247,26 +247,46 @@ export async function viewOfRequester(
   guild: Guild,
   requesterUserId: unknown,
 ): Promise<RequesterView> {
-  if (requesterUserId === undefined || requesterUserId === null || requesterUserId === "") {
+  if (
+    requesterUserId === undefined ||
+    requesterUserId === null ||
+    requesterUserId === ""
+  ) {
     return { allowed: true, readable: null };
   }
   if (!isSnowflake(requesterUserId)) {
-    return { allowed: false, status: 400, error: "requesterUserId must be a Discord id" };
+    return {
+      allowed: false,
+      status: 400,
+      error: "requesterUserId must be a Discord id",
+    };
   }
   const member = await fetchMember(guild, requesterUserId);
   if (!member) {
-    return { allowed: false, status: 404, error: "Requester is not a member of this guild" };
+    return {
+      allowed: false,
+      status: 404,
+      error: "Requester is not a member of this guild",
+    };
   }
   return { allowed: true, readable: computeVisibleChannels(guild, member) };
 }
 
 /** Whether an answer may name this channel. */
-export function isInView(readable: VisibleChannels | null, channelId: string): boolean {
+export function isInView(
+  readable: VisibleChannels | null,
+  channelId: string,
+): boolean {
   if (!readable) return true;
-  return readable.channelIds.includes(channelId) || readable.threadIds.includes(channelId);
+  return (
+    readable.channelIds.includes(channelId) ||
+    readable.threadIds.includes(channelId)
+  );
 }
 
-export type StatsChannelScope = { allowed: true; filter: MessageFilter } | Refusal;
+export type StatsChannelScope =
+  | { allowed: true; filter: MessageFilter }
+  | Refusal;
 
 /**
  * The channel condition for a whole-guild stats query (word
@@ -288,7 +308,10 @@ export async function scopeStatsToRequester(
   const deleted = await readDeletedThreadIds(guild.id);
   if (!view.readable) {
     const $expr = notIn(deleted);
-    return { allowed: true, filter: channelId ? { channelId, $expr } : { $expr } };
+    return {
+      allowed: true,
+      filter: channelId ? { channelId, $expr } : { $expr },
+    };
   }
   const filter = messagesIn(guild, view.readable, deleted, channelId);
   return filter
@@ -311,7 +334,10 @@ export const AGE_RESTRICTED_CHANNEL_ERROR =
  * only when `channelId` names one and the answer lands in one, too.
  */
 export async function scopeStatsToEveryone(
-  { guild, channel: answeredIn }: { guild: Guild | null; channel: Channel | null },
+  {
+    guild,
+    channel: answeredIn,
+  }: { guild: Guild | null; channel: Channel | null },
   channelId?: string,
 ): Promise<PublicStatsScope> {
   if (!guild) return { allowed: false, error: "This works only in a server." };

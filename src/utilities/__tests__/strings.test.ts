@@ -1,8 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  characterBoundary,
-  fixBareMentions,
-} from "#root/utilities/strings.ts";
+import { characterBoundary, fixBareMentions } from "#root/utilities/strings.ts";
 
 const ID = "124296008548089858";
 

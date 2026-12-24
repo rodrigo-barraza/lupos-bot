@@ -9,7 +9,12 @@ import type { BucketItemStat } from "minio";
 import type { Readable } from "stream";
 
 const MinioWrapper = {
-  async init(endpoint: string, accessKey: string, secretKey: string, bucket: string): Promise<void> {
+  async init(
+    endpoint: string,
+    accessKey: string,
+    secretKey: string,
+    bucket: string,
+  ): Promise<void> {
     await MinioManager.init({
       endpoint,
       accessKey,
@@ -31,7 +36,11 @@ const MinioWrapper = {
     return MinioManager.getPublicUrl(key);
   },
 
-  async upload(key: string, buffer: Buffer, contentType: string): Promise<void> {
+  async upload(
+    key: string,
+    buffer: Buffer,
+    contentType: string,
+  ): Promise<void> {
     return MinioManager.upload(key, buffer, contentType);
   },
 

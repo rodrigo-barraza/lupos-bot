@@ -8,7 +8,16 @@
 // routes are checked for the requester's channel scope only.
 // ============================================================
 
-import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeAll,
+  afterAll,
+  beforeEach,
+  afterEach,
+} from "vitest";
 import express from "express";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -38,7 +47,10 @@ vi.mock("../../wrappers/DiscordWrapper.ts", () => ({
   default: { getClient: () => currentClient },
 }));
 vi.mock("../../config.ts", () => ({
-  default: { GUILD_ID_CLOCK_CREW: "100000000000000001", GUILD_ID_PRIMARY: "100000000000000001" },
+  default: {
+    GUILD_ID_CLOCK_CREW: "100000000000000001",
+    GUILD_ID_PRIMARY: "100000000000000001",
+  },
 }));
 vi.mock("../../services/MongoService.ts", () => ({
   default: { getDb: () => fakeDb, getClient: () => undefined },
@@ -58,8 +70,10 @@ vi.mock("../../commands/utility/gold/luposAgentGold.ts", () => ({
 }));
 
 const { default: guildRoutes } = await import("#root/routes/GuildRoutes.ts");
-const { resetActionCooldowns } = await import("#root/services/DiscordActionService.ts");
-const { default: DiscordUtilityService } = await import("#root/services/DiscordUtilityService.ts");
+const { resetActionCooldowns } =
+  await import("#root/services/DiscordActionService.ts");
+const { default: DiscordUtilityService } =
+  await import("#root/services/DiscordUtilityService.ts");
 
 let server: Server;
 let baseUrl: string;
@@ -103,7 +117,10 @@ async function call(method: "GET" | "POST", path: string, body?: unknown) {
     headers: body ? { "Content-Type": "application/json" } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
-  return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  return {
+    status: response.status,
+    body: (await response.json()) as Record<string, unknown>,
+  };
 }
 
 describe("GET /guild/visible-channels", () => {
@@ -115,29 +132,54 @@ describe("GET /guild/visible-channels", () => {
     );
     expect(result).toEqual({
       status: 200,
-      body: { guildId: GUILD_ID, userId: REQUESTER_ID, channelIds: [CHANNEL_ID], threadIds: [] },
+      body: {
+        guildId: GUILD_ID,
+        userId: REQUESTER_ID,
+        channelIds: [CHANNEL_ID],
+        threadIds: [],
+      },
     });
   });
 
   it("without userId answers for @everyone (userId: null)", async () => {
     useScene(makeScene());
-    const result = await call("GET", `/guild/visible-channels?guildId=${GUILD_ID}`);
+    const result = await call(
+      "GET",
+      `/guild/visible-channels?guildId=${GUILD_ID}`,
+    );
     expect(result.status).toBe(200);
     // The scene grants nothing to @everyone.
-    expect(result.body).toEqual({ guildId: GUILD_ID, userId: null, channelIds: [], threadIds: [] });
+    expect(result.body).toEqual({
+      guildId: GUILD_ID,
+      userId: null,
+      channelIds: [],
+      threadIds: [],
+    });
   });
 
   it("404s an unknown guild or member, 400s malformed ids", async () => {
     useScene(makeScene());
-    expect((await call("GET", `/guild/visible-channels?guildId=${OTHER_GUILD_ID}`)).status).toBe(404);
+    expect(
+      (await call("GET", `/guild/visible-channels?guildId=${OTHER_GUILD_ID}`))
+        .status,
+    ).toBe(404);
     const stranger = await call(
       "GET",
       `/guild/visible-channels?guildId=${GUILD_ID}&userId=${STRANGER_ID}`,
     );
     expect(stranger.status).toBe(404);
     expect(stranger.body.error).toEqual(expect.any(String));
-    expect((await call("GET", "/guild/visible-channels?guildId=abc")).status).toBe(400);
-    expect((await call("GET", `/guild/visible-channels?guildId=${GUILD_ID}&userId=me`)).status).toBe(400);
+    expect(
+      (await call("GET", "/guild/visible-channels?guildId=abc")).status,
+    ).toBe(400);
+    expect(
+      (
+        await call(
+          "GET",
+          `/guild/visible-channels?guildId=${GUILD_ID}&userId=me`,
+        )
+      ).status,
+    ).toBe(400);
   });
 });
 
@@ -155,7 +197,10 @@ describe("POST /guild/react", () => {
       guildId: OTHER_GUILD_ID,
       grants: { [REQUESTER_ID]: MEMBER_FLAGS },
     });
-    const otherGuild = makeGuild({ id: OTHER_GUILD_ID, channels: [foreignChannel] });
+    const otherGuild = makeGuild({
+      id: OTHER_GUILD_ID,
+      channels: [foreignChannel],
+    });
     useScene({ client: makeClient([scene.guild, otherGuild]) });
     return { ...scene, message };
   }
@@ -171,7 +216,10 @@ describe("POST /guild/react", () => {
     });
     expect(refused).toEqual({
       status: 403,
-      body: { ok: false, error: "Lupos can only reach into the server this conversation is in." },
+      body: {
+        ok: false,
+        error: "Lupos can only reach into the server this conversation is in.",
+      },
     });
 
     const allowed = await call("POST", "/guild/react", {
@@ -222,7 +270,10 @@ describe("POST /gold/give, /gold/mug", () => {
     });
     expect(result).toEqual({
       status: 429,
-      body: { ok: false, error: "You've already had Lupos move gold 5 times today" },
+      body: {
+        ok: false,
+        error: "You've already had Lupos move gold 5 times today",
+      },
     });
     expect(luposGiveGold).toHaveBeenCalledWith(
       expect.anything(),
@@ -236,7 +287,12 @@ describe("POST /gold/give, /gold/mug", () => {
 
   it("passes other results through unchanged (200)", async () => {
     useScene(makeScene());
-    const mugged = { ok: true, outcome: "hoarded", amount: 2, summary: "Mugged 2g" };
+    const mugged = {
+      ok: true,
+      outcome: "hoarded",
+      amount: 2,
+      summary: "Mugged 2g",
+    };
     luposMugGold.mockResolvedValue(mugged);
     const result = await call("POST", "/gold/mug", {
       guildId: GUILD_ID,
@@ -246,8 +302,15 @@ describe("POST /gold/give, /gold/mug", () => {
     });
     expect(result).toEqual({ status: 200, body: mugged });
 
-    luposGiveGold.mockResolvedValue({ ok: false, reason: "daily_cap", summary: "Already gifted" });
-    const capped = await call("POST", "/gold/give", { guildId: GUILD_ID, targetUserId: STRANGER_ID });
+    luposGiveGold.mockResolvedValue({
+      ok: false,
+      reason: "daily_cap",
+      summary: "Already gifted",
+    });
+    const capped = await call("POST", "/gold/give", {
+      guildId: GUILD_ID,
+      targetUserId: STRANGER_ID,
+    });
     expect(capped.status).toBe(200);
   });
 
@@ -292,28 +355,53 @@ describe("agent action routes", () => {
     const result = await call(
       "POST",
       "/guild/poll",
-      conversationBody({ guildId: OTHER_GUILD_ID, question: "q", answers: ["a", "b"] }),
+      conversationBody({
+        guildId: OTHER_GUILD_ID,
+        question: "q",
+        answers: ["a", "b"],
+      }),
     );
     expect(result.status).toBe(403);
-    expect(result.body).toEqual({ ok: false, error: expect.stringContaining("server this conversation") });
+    expect(result.body).toEqual({
+      ok: false,
+      error: expect.stringContaining("server this conversation"),
+    });
   });
 
   it("POST /guild/thread → 200 { ok, threadId, url }", async () => {
     useScene(makeScene());
-    const result = await call("POST", "/guild/thread", conversationBody({ name: "Loot talk" }));
+    const result = await call(
+      "POST",
+      "/guild/thread",
+      conversationBody({ name: "Loot talk" }),
+    );
     expect(result).toEqual({
       status: 200,
-      body: { ok: true, threadId: "500000000000000002", url: expect.any(String) },
+      body: {
+        ok: true,
+        threadId: "500000000000000002",
+        url: expect.any(String),
+      },
     });
   });
 
   it("POST /guild/nickname → 200 { ok, nickname }; again within 10 min → 429", async () => {
     useScene(makeScene());
-    expect(await call("POST", "/guild/nickname", conversationBody({ nickname: "Lupin" }))).toEqual({
+    expect(
+      await call(
+        "POST",
+        "/guild/nickname",
+        conversationBody({ nickname: "Lupin" }),
+      ),
+    ).toEqual({
       status: 200,
       body: { ok: true, nickname: "Lupin" },
     });
-    const again = await call("POST", "/guild/nickname", conversationBody({ nickname: "Lupo" }));
+    const again = await call(
+      "POST",
+      "/guild/nickname",
+      conversationBody({ nickname: "Lupo" }),
+    );
     expect(again.status).toBe(429);
     expect(again.body.ok).toBe(false);
   });
@@ -326,14 +414,24 @@ describe("agent action routes", () => {
       conversationBody({ text: "check the oven", delayMinutes: 15 }),
     );
     expect(created.status).toBe(200);
-    const reminder = created.body.reminder as { id: string; channelId: string; text: string };
-    expect(reminder).toMatchObject({ channelId: CHANNEL_ID, text: "check the oven" });
+    const reminder = created.body.reminder as {
+      id: string;
+      channelId: string;
+      text: string;
+    };
+    expect(reminder).toMatchObject({
+      channelId: CHANNEL_ID,
+      text: "check the oven",
+    });
 
     const listed = await call(
       "GET",
       `/guild/reminders?guildId=${GUILD_ID}&requesterUserId=${REQUESTER_ID}`,
     );
-    expect(listed).toEqual({ status: 200, body: { ok: true, reminders: [reminder] } });
+    expect(listed).toEqual({
+      status: 200,
+      body: { ok: true, reminders: [reminder] },
+    });
 
     const otherPerson = await call(
       "GET",
@@ -375,8 +473,14 @@ describe("agent action routes", () => {
 describe("POST /guild/react on a message that has the reaction", () => {
   /** A thumbs up by these users; Discord names a hundred at a time. */
   function thumbsUp(normal: string[], burst: string[] = []) {
-    const fetchUsers = async ({ type, limit = 100, after = "" }: { type?: ReactionType; limit?: number; after?: string } = {}) => {
-      const ids = (type === ReactionType.Super ? burst : normal).filter((id) => id > after).slice(0, limit);
+    const fetchUsers = async ({
+      type,
+      limit = 100,
+      after = "",
+    }: { type?: ReactionType; limit?: number; after?: string } = {}) => {
+      const ids = (type === ReactionType.Super ? burst : normal)
+        .filter((id) => id > after)
+        .slice(0, limit);
       return new Collection(ids.map((id) => [id, { id }]));
     };
     return {
@@ -393,19 +497,28 @@ describe("POST /guild/react on a message that has the reaction", () => {
     now += 60_000;
     vi.spyOn(Date, "now").mockReturnValue(now);
   });
-  const others = Array.from({ length: 130 }, (_, index) => String(100000000000000000n + BigInt(index)));
+  const others = Array.from({ length: 130 }, (_, index) =>
+    String(100000000000000000n + BigInt(index)),
+  );
 
   it.each([
     ["after a hundred others", thumbsUp([...others, BOT_ID])],
     ["with a super reaction", thumbsUp(others, [BOT_ID])],
   ])("does not react again when it did %s (409)", async (_name, reaction) => {
     const react = vi.fn();
-    const message = { id: MESSAGE_ID, reactions: { cache: new Collection([["0", reaction]]) }, react };
+    const message = {
+      id: MESSAGE_ID,
+      reactions: { cache: new Collection([["0", reaction]]) },
+      react,
+    };
     const scene = makeScene();
     scene.channel.messages.fetch.mockResolvedValue(message as never);
     useScene(scene);
     const again = { channelId: CHANNEL_ID, messageId: MESSAGE_ID, emoji: "👍" };
-    expect(await call("POST", "/guild/react", again)).toEqual({ status: 409, body: { alreadyReacted: true } });
+    expect(await call("POST", "/guild/react", again)).toEqual({
+      status: 409,
+      body: { alreadyReacted: true },
+    });
     expect(react).not.toHaveBeenCalled();
   });
 });
@@ -416,7 +529,11 @@ describe("whole-guild stats routes with a requesterUserId", () => {
   /** #general the requester reads, #staff they cannot. */
   function statsScene() {
     const scene = makeScene();
-    const staff = makeChannel({ id: STAFF_ID, name: "staff", grants: { [REQUESTER_ID]: [] } });
+    const staff = makeChannel({
+      id: STAFF_ID,
+      name: "staff",
+      grants: { [REQUESTER_ID]: [] },
+    });
     scene.guild.channels.cache.set(staff.id, staff);
     useScene(scene);
     return scene;
@@ -436,8 +553,20 @@ describe("whole-guild stats routes with a requesterUserId", () => {
     statsScene();
     const author = { id: STRANGER_ID, username: "someone" };
     messages().documents.push(
-      { guildId: GUILD_ID, channelId: CHANNEL_ID, author, content: "pizza pizza tonight", createdTimestamp: Date.now() },
-      { guildId: GUILD_ID, channelId: STAFF_ID, author, content: "banhammer banhammer", createdTimestamp: Date.now() },
+      {
+        guildId: GUILD_ID,
+        channelId: CHANNEL_ID,
+        author,
+        content: "pizza pizza tonight",
+        createdTimestamp: Date.now(),
+      },
+      {
+        guildId: GUILD_ID,
+        channelId: STAFF_ID,
+        author,
+        content: "banhammer banhammer",
+        createdTimestamp: Date.now(),
+      },
     );
     const path = `/guild/word-frequencies?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7`;
     const words = (result: { body: Record<string, unknown> }) =>
@@ -455,64 +584,136 @@ describe("whole-guild stats routes with a requesterUserId", () => {
 
   it("counts a thread that left the cache for whoever can read its channel", async () => {
     statsScene();
-    const threadIn = (parentId: string, id: string) => ({ id, parentId, type: ChannelType.PublicThread });
-    const written = { guildId: GUILD_ID, author: { id: STRANGER_ID }, createdTimestamp: Date.now() };
+    const threadIn = (parentId: string, id: string) => ({
+      id,
+      parentId,
+      type: ChannelType.PublicThread,
+    });
+    const written = {
+      guildId: GUILD_ID,
+      author: { id: STRANGER_ID },
+      createdTimestamp: Date.now(),
+    };
     messages().documents.push(
-      { ...written, channelId: "81", channel: threadIn(CHANNEL_ID, "81"), content: "pizza" },
-      { ...written, channelId: "82", channel: threadIn(STAFF_ID, "82"), content: "banhammer" },
+      {
+        ...written,
+        channelId: "81",
+        channel: threadIn(CHANNEL_ID, "81"),
+        content: "pizza",
+      },
+      {
+        ...written,
+        channelId: "82",
+        channel: threadIn(STAFF_ID, "82"),
+        content: "banhammer",
+      },
     );
     const path = `/guild/word-frequencies?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7`;
-    const { body } = await call("GET", `${path}&requesterUserId=${REQUESTER_ID}`);
-    expect(body).toMatchObject({ totalMessages: 1, words: [{ text: "pizza", value: 1 }] });
+    const { body } = await call(
+      "GET",
+      `${path}&requesterUserId=${REQUESTER_ID}`,
+    );
+    expect(body).toMatchObject({
+      totalMessages: 1,
+      words: [{ text: "pizza", value: 1 }],
+    });
   });
 
-  it.each(["", `&requesterUserId=${REQUESTER_ID}`])("counts nothing saved in a thread after it was deleted (%s)", async (asked) => {
-    statsScene();
-    const thread = { id: "81", parentId: CHANNEL_ID, type: ChannelType.PublicThread };
-    const written = { guildId: GUILD_ID, author: { id: STRANGER_ID }, createdTimestamp: Date.now(), content: "pizza" };
-    messages().documents.push({ ...written, channelId: "81", channel: thread });
-    const path = `/guild/word-frequencies?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7${asked}`;
-    expect((await call("GET", path)).body.totalMessages).toBe(1);
+  it.each(["", `&requesterUserId=${REQUESTER_ID}`])(
+    "counts nothing saved in a thread after it was deleted (%s)",
+    async (asked) => {
+      statsScene();
+      const thread = {
+        id: "81",
+        parentId: CHANNEL_ID,
+        type: ChannelType.PublicThread,
+      };
+      const written = {
+        guildId: GUILD_ID,
+        author: { id: STRANGER_ID },
+        createdTimestamp: Date.now(),
+        content: "pizza",
+      };
+      messages().documents.push({
+        ...written,
+        channelId: "81",
+        channel: thread,
+      });
+      const path = `/guild/word-frequencies?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7${asked}`;
+      expect((await call("GET", path)).body.totalMessages).toBe(1);
 
-    fakeDb.collection("DeletedThreads").documents.push({ _id: "81", guildId: GUILD_ID });
-    expect((await call("GET", path)).body.totalMessages).toBe(0);
-  });
+      fakeDb
+        .collection("DeletedThreads")
+        .documents.push({ _id: "81", guildId: GUILD_ID });
+      expect((await call("GET", path)).body.totalMessages).toBe(0);
+    },
+  );
 
   it.each([
     ["leaderboard", `/guild/leaderboard?guildId=${GUILD_ID}&days=7`],
-    ["heatmap", `/guild/heatmap?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7`],
-    ["mentions", `/guild/mentions?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7`],
+    [
+      "heatmap",
+      `/guild/heatmap?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7`,
+    ],
+    [
+      "mentions",
+      `/guild/mentions?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7`,
+    ],
     ["channel-stats", `/guild/channel-stats?guildId=${GUILD_ID}&days=7`],
-  ])("%s aggregates only readable channels for a requester", async (_name, path) => {
-    statsScene();
-    const scoped = await call("GET", `${path}&requesterUserId=${REQUESTER_ID}`);
-    expect(scoped.status).toBe(200);
-    const [cached, archivedThreads] = matched().$or as Record<string, unknown>[];
-    expect(cached).toEqual({ channelId: { $in: [CHANNEL_ID] } });
-    expect(JSON.stringify(archivedThreads)).toContain(CHANNEL_ID);
-    expect(JSON.stringify(archivedThreads)).not.toContain(STAFF_ID);
+  ])(
+    "%s aggregates only readable channels for a requester",
+    async (_name, path) => {
+      statsScene();
+      const scoped = await call(
+        "GET",
+        `${path}&requesterUserId=${REQUESTER_ID}`,
+      );
+      expect(scoped.status).toBe(200);
+      const [cached, archivedThreads] = matched().$or as Record<
+        string,
+        unknown
+      >[];
+      expect(cached).toEqual({ channelId: { $in: [CHANNEL_ID] } });
+      expect(JSON.stringify(archivedThreads)).toContain(CHANNEL_ID);
+      expect(JSON.stringify(archivedThreads)).not.toContain(STAFF_ID);
 
-    fakeDb.reset();
-    expect((await call("GET", path)).status).toBe(200);
-    expect(matched()).not.toHaveProperty("$or");
-    expect(matched()).not.toHaveProperty("channelId");
-  });
+      fakeDb.reset();
+      expect((await call("GET", path)).status).toBe(200);
+      expect(matched()).not.toHaveProperty("$or");
+      expect(matched()).not.toHaveProperty("channelId");
+    },
+  );
 
   it.each([
     ["leaderboard", `/guild/leaderboard?guildId=${GUILD_ID}&days=7`],
-    ["heatmap", `/guild/heatmap?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7`],
-    ["mentions", `/guild/mentions?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7`],
-  ])("%s refuses an explicit channel the requester cannot read (403)", async (_name, path) => {
-    statsScene();
-    const hidden = await call("GET", `${path}&channelId=${STAFF_ID}&requesterUserId=${REQUESTER_ID}`);
-    expect(hidden.status).toBe(403);
-    expect(hidden.body.error).toMatch(/channel you can't see/);
-    expect(messages().aggregatePipelines).toHaveLength(0);
+    [
+      "heatmap",
+      `/guild/heatmap?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7`,
+    ],
+    [
+      "mentions",
+      `/guild/mentions?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7`,
+    ],
+  ])(
+    "%s refuses an explicit channel the requester cannot read (403)",
+    async (_name, path) => {
+      statsScene();
+      const hidden = await call(
+        "GET",
+        `${path}&channelId=${STAFF_ID}&requesterUserId=${REQUESTER_ID}`,
+      );
+      expect(hidden.status).toBe(403);
+      expect(hidden.body.error).toMatch(/channel you can't see/);
+      expect(messages().aggregatePipelines).toHaveLength(0);
 
-    const readable = await call("GET", `${path}&channelId=${CHANNEL_ID}&requesterUserId=${REQUESTER_ID}`);
-    expect(readable.status).toBe(200);
-    expect(matched().channelId).toBe(CHANNEL_ID);
-  });
+      const readable = await call(
+        "GET",
+        `${path}&channelId=${CHANNEL_ID}&requesterUserId=${REQUESTER_ID}`,
+      );
+      expect(readable.status).toBe(200);
+      expect(matched().channelId).toBe(CHANNEL_ID);
+    },
+  );
 
   it("404s a requester who is not a member of the guild", async () => {
     statsScene();

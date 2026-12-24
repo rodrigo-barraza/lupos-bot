@@ -42,7 +42,9 @@ const cache = new Map<ManagedListKey, string[]>();
 let refreshTimer: NodeJS.Timeout | null = null;
 
 function collection() {
-  return MongoService.getDb("local").collection<BotSettingsDocument>(COLLECTION);
+  return MongoService.getDb("local").collection<BotSettingsDocument>(
+    COLLECTION,
+  );
 }
 
 function isManagedKey(key: string): key is ManagedListKey {
@@ -107,12 +109,19 @@ const BotSettingsService = {
     key: ManagedListKey,
     changes: { add?: string[]; remove?: string[] },
   ): Promise<string[]> {
-    const add = (changes.add ?? []).map((value) => value.trim()).filter(Boolean);
-    const remove = (changes.remove ?? []).map((value) => value.trim()).filter(Boolean);
+    const add = (changes.add ?? [])
+      .map((value) => value.trim())
+      .filter(Boolean);
+    const remove = (changes.remove ?? [])
+      .map((value) => value.trim())
+      .filter(Boolean);
     if (add.length) {
       await collection().updateOne(
         { key },
-        { $addToSet: { values: { $each: add } }, $set: { updatedAt: new Date() } },
+        {
+          $addToSet: { values: { $each: add } },
+          $set: { updatedAt: new Date() },
+        },
         { upsert: true },
       );
     }

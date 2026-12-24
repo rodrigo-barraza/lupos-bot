@@ -111,7 +111,9 @@ describe("collectMessageBodyParts — non-image attachments", () => {
     const { attachments, messageImageUrls } = await collectMessageBodyParts(
       fakeMessage([{ contentType: "image/png", url, name: "gone.png" }]),
       emptyCollections.transcriptions,
-      new Map([["msg-1", new Map([[url, { url, outcome: "unreadable" }]])]]) as never,
+      new Map([
+        ["msg-1", new Map([[url, { url, outcome: "unreadable" }]])],
+      ]) as never,
       null as never,
     );
     expect(attachments).toEqual([

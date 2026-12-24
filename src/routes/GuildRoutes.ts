@@ -56,7 +56,10 @@ import type {
   DefaultPeriod,
   ResolvedPeriod,
 } from "#root/commands/utility/commandUtils.ts";
-import { positiveWholeNumber, readLookback } from "#root/routes/queryNumbers.ts";
+import {
+  positiveWholeNumber,
+  readLookback,
+} from "#root/routes/queryNumbers.ts";
 import {
   DAYS,
   averagedHours,
@@ -227,46 +230,49 @@ async function readableChannels(
 // Returns text channels for a guild, sorted by position.
 // Query: ?guildId=...&requesterUserId=... (lists only channels they can read)
 
-router.get("/guild/channels", asyncHandler(async (req: Request, res: Response) => {
-  try {
-    const guildId =
-      (req.query.guildId as string) || config.GUILD_ID_CLOCK_CREW || "";
-    const client = DiscordWrapper.getClient("lupos");
-    const guild = client.guilds.cache.get(guildId);
+router.get(
+  "/guild/channels",
+  asyncHandler(async (req: Request, res: Response) => {
+    try {
+      const guildId =
+        (req.query.guildId as string) || config.GUILD_ID_CLOCK_CREW || "";
+      const client = DiscordWrapper.getClient("lupos");
+      const guild = client.guilds.cache.get(guildId);
 
-    if (!guild) {
-      return res.status(404).json({ error: "Guild not found" });
+      if (!guild) {
+        return res.status(404).json({ error: "Guild not found" });
+      }
+      const isReadable = await readableChannels(req, res, guild);
+      if (!isReadable) return;
+
+      const channels = guild.channels.cache
+        .filter((ch) => ch.type === ChannelType.GuildText && isReadable(ch.id))
+        .sort(
+          (a, b) => (a as GuildChannel).position - (b as GuildChannel).position,
+        )
+        .map((ch) => ({
+          id: ch.id,
+          name: ch.name,
+          topic: "topic" in ch ? (ch as TextChannel).topic || null : null,
+          parentId: ch.parentId || null,
+          parentName: ch.parent?.name || null,
+          position: (ch as GuildChannel).position,
+        }));
+
+      res.json({
+        guildId,
+        guildName: guild.name,
+        guildIcon: guild.iconURL({ extension: "png", size: 128 }),
+        guildBanner: guild.bannerURL({ extension: "png", size: 512 }),
+        guildSplash: guild.splashURL({ extension: "png", size: 512 }),
+        channels,
+      });
+    } catch (error: unknown) {
+      console.error("[guild/channels] Error:", (error as Error).message);
+      res.status(500).json({ error: "Failed to fetch channels" });
     }
-    const isReadable = await readableChannels(req, res, guild);
-    if (!isReadable) return;
-
-    const channels = guild.channels.cache
-      .filter((ch) => ch.type === ChannelType.GuildText && isReadable(ch.id))
-      .sort(
-        (a, b) => (a as GuildChannel).position - (b as GuildChannel).position,
-      )
-      .map((ch) => ({
-        id: ch.id,
-        name: ch.name,
-        topic: "topic" in ch ? (ch as TextChannel).topic || null : null,
-        parentId: ch.parentId || null,
-        parentName: ch.parent?.name || null,
-        position: (ch as GuildChannel).position,
-      }));
-
-    res.json({
-      guildId,
-      guildName: guild.name,
-      guildIcon: guild.iconURL({ extension: "png", size: 128 }),
-      guildBanner: guild.bannerURL({ extension: "png", size: 512 }),
-      guildSplash: guild.splashURL({ extension: "png", size: 512 }),
-      channels,
-    });
-  } catch (error: unknown) {
-    console.error("[guild/channels] Error:", (error as Error).message);
-    res.status(500).json({ error: "Failed to fetch channels" });
-  }
-}));
+  }),
+);
 
 // ─── GET /guild/members ─────────────────────────────────────────
 // Returns online/idle/dnd members for a guild, grouped by role.
