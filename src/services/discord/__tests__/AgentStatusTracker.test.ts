@@ -13,16 +13,15 @@ describe("AgentStatusTracker", () => {
     vi.useRealTimers();
   });
 
-  function makeTracker(username = "rodrigo") {
+  function makeTracker() {
     return new AgentStatusTracker({
       pushStatus: (status) => pushed.push(status),
-      username,
     });
   }
 
   it("starts with a reading status", () => {
     makeTracker();
-    expect(pushed).toEqual(["👀 Reading rodrigo's message…"]);
+    expect(pushed).toEqual(["👀 Reading a message…"]);
   });
 
   it("shows a steady thinking status with no ticking counter", () => {
@@ -51,7 +50,7 @@ describe("AgentStatusTracker", () => {
     expect(pushed[pushed.length - 1]).toBe("🌦️ Checking the sky…");
   });
 
-  it("prefers prism's toolLabel for unmapped tools", () => {
+  it("never shows what a tool was asked for, only which tool it is", () => {
     const tracker = makeTracker();
     tracker.handleEvent({
       type: "tool_execution",
@@ -60,10 +59,11 @@ describe("AgentStatusTracker", () => {
       toolLabel: 'Searching Spotify for "phonk"',
     });
     vi.advanceTimersByTime(4000);
-    expect(pushed).toContain('🔧 Searching Spotify for "phonk"…');
+    expect(pushed).toContain("🔧 Using Spotify…");
+    expect(pushed.join("\n")).not.toContain("phonk");
   });
 
-  it("falls back to a humanized name for unmapped tools without a label", () => {
+  it("shows a humanized name for unmapped tools", () => {
     const tracker = makeTracker();
     tracker.handleEvent({
       type: "tool_execution",
@@ -74,7 +74,7 @@ describe("AgentStatusTracker", () => {
     expect(pushed).toContain("🔧 Using Moon Phase…");
   });
 
-  it("announces tool completion with the completed-tense label", () => {
+  it("announces tool completion without its search words", () => {
     const tracker = makeTracker();
     tracker.handleEvent({
       type: "tool_execution",
@@ -90,7 +90,8 @@ describe("AgentStatusTracker", () => {
       toolLabel: 'Searched Spotify for "phonk"',
     });
     vi.advanceTimersByTime(4000);
-    expect(pushed).toContain('✅ Searched Spotify for "phonk" (3.2s)');
+    expect(pushed).toContain("✅ Spotify done (3.2s)");
+    expect(pushed.join("\n")).not.toContain("phonk");
   });
 
   it("announces discovered tools with names from auto_enabled", () => {
@@ -156,7 +157,7 @@ describe("AgentStatusTracker", () => {
     vi.advanceTimersByTime(10000);
     tracker.finishSuccess();
     expect(pushed[pushed.length - 1]).toBe(
-      "💬 Replied to rodrigo — thought 8s, 2 tools, 21s total",
+      "💬 Replied — thought 8s, 2 tools, 21s total",
     );
   });
 
@@ -164,7 +165,7 @@ describe("AgentStatusTracker", () => {
     const tracker = makeTracker();
     vi.advanceTimersByTime(5000);
     tracker.finishSuccess();
-    expect(pushed[pushed.length - 1]).toBe("💬 Replied to rodrigo — 5s total");
+    expect(pushed[pushed.length - 1]).toBe("💬 Replied — 5s total");
   });
 
   it("pushes an error status and stops ticking on finishError", () => {
@@ -204,25 +205,27 @@ describe("AgentStatusTracker", () => {
       pushStatus: () => {
         throw new Error("gateway hiccup");
       },
-      username: "rodrigo",
     });
     expect(() => tracker.handleEvent({ type: "chunk" })).not.toThrow();
     expect(() => tracker.finishSuccess()).not.toThrow();
   });
 
   it("truncates statuses to Discord's 128-char cap", () => {
-    makeTracker("x".repeat(200));
-    expect(pushed[0].length).toBeLessThanOrEqual(128);
+    const tracker = makeTracker();
+    tracker.handleEvent({
+      type: "tool_execution",
+      status: "calling",
+      tool: { name: `tool_${"x".repeat(200)}` },
+    });
+    vi.advanceTimersByTime(4000);
+    expect(pushed).toHaveLength(2);
+    expect(pushed[1].length).toBeLessThanOrEqual(128);
   });
 
   describe("idle mood hand-off", () => {
-    function makeMoodTracker(
-      fetchIdleStatus: () => Promise<string | null>,
-      username = "rodrigo",
-    ) {
+    function makeMoodTracker(fetchIdleStatus: () => Promise<string | null>) {
       return new AgentStatusTracker({
         pushStatus: (status) => pushed.push(status),
-        username,
         fetchIdleStatus,
       });
     }
@@ -231,9 +234,7 @@ describe("AgentStatusTracker", () => {
       const tracker = makeMoodTracker(async () => "😤 Feeling very angry");
       vi.advanceTimersByTime(5000);
       tracker.finishSuccess();
-      expect(pushed[pushed.length - 1]).toBe(
-        "💬 Replied to rodrigo — 5s total",
-      );
+      expect(pushed[pushed.length - 1]).toBe("💬 Replied — 5s total");
       await vi.advanceTimersByTimeAsync(10_000);
       expect(pushed[pushed.length - 1]).toBe("😤 Feeling very angry");
     });
@@ -265,12 +266,10 @@ describe("AgentStatusTracker", () => {
       const older = makeMoodTracker(async () => "😤 Feeling very angry");
       older.finishSuccess();
       // A new reply starts before the idle delay elapses.
-      makeMoodTracker(async () => "🙂 Feeling joyful", "someone-else");
+      makeMoodTracker(async () => "🙂 Feeling joyful");
       await vi.advanceTimersByTimeAsync(10_000);
       expect(pushed).not.toContain("😤 Feeling very angry");
-      expect(pushed[pushed.length - 1]).toBe(
-        "👀 Reading someone-else's message…",
-      );
+      expect(pushed[pushed.length - 1]).toBe("👀 Reading a message…");
     });
   });
 });

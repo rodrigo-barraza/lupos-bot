@@ -8,6 +8,10 @@
 // for 8 seconds"), which stick until the next event supersedes them. Live
 // phases render without elapsed counters — a ticking "(8s)" churns the
 // presence for no information.
+//
+// A presence is one line for every server he is in, while a turn may be
+// about a private channel: a status names the tool at most, never a
+// member and never what was searched for (Prism's toolLabel quotes it).
 
 import { humanizeToolName } from "@rodrigo-barraza/utilities-library";
 import type { PrismSseEvent } from "#root/types/prism.ts";
@@ -53,7 +57,7 @@ const TOOL_STATUS_LABELS: Record<string, string> = {
 type Phase =
   | { kind: "reading"; startedAt: number }
   | { kind: "thinking"; startedAt: number }
-  | { kind: "tool"; startedAt: number; toolName: string; toolLabel?: string }
+  | { kind: "tool"; startedAt: number; toolName: string }
   | { kind: "writing"; startedAt: number };
 
 export class AgentStatusTracker {
@@ -67,7 +71,6 @@ export class AgentStatusTracker {
   private readonly epoch: number;
   private readonly pushStatus: (status: string) => void;
   private readonly fetchIdleStatus?: () => Promise<string | null>;
-  private readonly username: string;
   private readonly startedAt: number;
 
   private phase: Phase;
@@ -88,12 +91,10 @@ export class AgentStatusTracker {
 
   constructor({
     pushStatus,
-    username,
     fetchIdleStatus,
   }: {
     /** Sink for status lines — wire to DiscordUtilityService.setUserActivity. */
     pushStatus: (status: string) => void;
-    username: string;
     /**
      * Resolves the idle status (Lupos's current mood) shown
      * IDLE_STATUS_DELAY_MS after the final recap/error status. Return
@@ -104,7 +105,6 @@ export class AgentStatusTracker {
     this.epoch = ++AgentStatusTracker.currentEpoch;
     this.pushStatus = pushStatus;
     this.fetchIdleStatus = fetchIdleStatus;
-    this.username = username;
     this.startedAt = Date.now();
     this.phase = { kind: "reading", startedAt: this.startedAt };
     this.push(this.render(), true);
@@ -183,7 +183,6 @@ export class AgentStatusTracker {
         kind: "tool",
         startedAt: Date.now(),
         toolName,
-        toolLabel: event.toolLabel,
       });
       return;
     }
@@ -210,10 +209,9 @@ export class AgentStatusTracker {
       );
       return;
     }
-    // "✅ Searched Spotify for "phonk" (3.2s)" — completed-tense label from
-    // prism, humanized name when the frame predates toolLabel stamping.
-    const label = event.toolLabel || `${humanizeToolName(toolName)} done`;
-    this.announce(`✅ ${label}${seconds ? ` (${seconds}s)` : ""}`);
+    this.announce(
+      `✅ ${humanizeToolName(toolName)} done${seconds ? ` (${seconds}s)` : ""}`,
+    );
   }
 
   /** Fold a finished thinking round into the running total. */
@@ -236,7 +234,7 @@ export class AgentStatusTracker {
   private render(): string {
     switch (this.phase.kind) {
       case "reading":
-        return `👀 Reading ${this.username}'s message…`;
+        return "👀 Reading a message…";
       case "thinking":
         return "🤔 Thinking…";
       case "tool": {
@@ -246,11 +244,7 @@ export class AgentStatusTracker {
         if (DISCOVERY_TOOLS.has(this.phase.toolName)) {
           return "🧰 Discovering tools…";
         }
-        // Prism's argument-aware label ("Searching Spotify for "phonk"")
-        // beats anything we can derive from the raw snake_case name.
-        return this.phase.toolLabel
-          ? `🔧 ${this.phase.toolLabel}…`
-          : `🔧 Using ${humanizeToolName(this.phase.toolName)}…`;
+        return `🔧 Using ${humanizeToolName(this.phase.toolName)}…`;
       }
       case "writing":
         return "✍️ Writing a reply…";
@@ -270,7 +264,7 @@ export class AgentStatusTracker {
       );
     }
     segments.push(`${totalSeconds}s total`);
-    return `💬 Replied to ${this.username} — ${segments.join(", ")}`;
+    return `💬 Replied — ${segments.join(", ")}`;
   }
 
   private finish(status: string): void {

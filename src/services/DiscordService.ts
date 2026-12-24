@@ -85,7 +85,10 @@ import {
 } from "#root/services/discord/PromptBuilder.ts";
 import PrepTimings from "#root/services/discord/PrepTimings.ts";
 import { AgentStatusTracker } from "#root/services/discord/AgentStatusTracker.ts";
-import { resolveAddressing } from "#root/services/discord/Addressee.ts";
+import {
+  mentionsBot,
+  resolveAddressing,
+} from "#root/services/discord/Addressee.ts";
 import type {
   AddressingMode,
   ReplyMode,
@@ -309,7 +312,6 @@ async function replyMessage(
   const statusTracker = new AgentStatusTracker({
     pushStatus: (status) =>
       DiscordUtilityService.setUserActivity(client, status),
-    username: user?.username || "someone",
     fetchIdleStatus: async () => {
       const snapshot =
         (await PrismService.getSomaticSnapshot()) as unknown as PrismSomaticSnapshot;
@@ -1250,7 +1252,7 @@ async function processMessage(
   const isSelfMessage = message.author.id === client.user!.id;
   const isDirectMessageFromSelf = isDirectMessage && isSelfMessage;
   const isMessageFromBot = message.author.bot;
-  const isMentioningBot = isDirectMessage || message.mentions.has(client.user!);
+  const isMentioningBot = isDirectMessage || mentionsBot(message, client.user!);
 
   if ((message as Message).guildId === (config.GUILD_ID_GROBBULUS as string)) {
     return;
@@ -1795,8 +1797,8 @@ async function luposOnMessageUpdate(
   if (
     DiscordState.isEditANewMention(
       newMessage.id,
-      newMessage.mentions.has(client.user!),
-      oldMessage.mentions.has(client.user!),
+      mentionsBot(newMessage, client.user!),
+      mentionsBot(oldMessage, client.user!),
       newMessage.editedTimestamp ?? null,
     )
   ) {
