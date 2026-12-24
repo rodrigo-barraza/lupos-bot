@@ -3,7 +3,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import utilities from "#root/utilities.ts";
 import MongoService from "#root/services/MongoService.ts";
-import { millisecondsUntilMidnight } from "#root/jobs/schedule.ts";
+import { isRefusal } from "#root/services/discord/errors.ts";
+import { runNowAndEveryMidnight } from "#root/jobs/schedule.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 import {
   overlayCountdownNumber,
@@ -32,7 +33,10 @@ interface CountdownIconJobConfiguration {
 
 /** The target date as YYYY-MM-DD, in the timezone the days are counted in. */
 function labelOf(targetDate: Date): string {
-  return TemporalHelpers.fromJSDate(targetDate).toPlainDate().toString();
+  return TemporalHelpers.format(
+    TemporalHelpers.fromJSDate(targetDate),
+    "yyyy-MM-dd",
+  );
 }
 
 async function downloadToFile(
@@ -114,21 +118,27 @@ function detectImageExtension(imageBuffer: Buffer): string {
 }
 
 const STATE_ID = "countdownIcon";
-const STORE_RETRY_MS = 10 * 60 * 1000;
+const RECORD_RETRY_MS = 10 * 60 * 1000;
 
+/**
+ * What tells the countdown's own badge from an icon the moderators chose.
+ * In the database, because the bot can restart between the last badge and
+ * the target date.
+ */
 interface CountdownIconStateDocument {
   _id: string;
-  /** Hash of the last countdown icon uploaded to each guild, by guild id. */
+  /** Hash of the last badge uploaded to each guild, by guild id. */
   uploadedIcon?: Record<string, string>;
+  /**
+   * The icon a guild wore when a badge upload began, by guild id. There for
+   * as long as it is not recorded what became of that upload.
+   */
+  uploading?: Record<string, string | null>;
   updatedAt: Date;
 }
 
-/**
- * The stored `uploadedIcon`, in memory. It tells the countdown's own badge
- * from an icon the moderators chose. Stored because the bot can restart
- * between the last badge and the target date.
- */
-const uploadedIcon = new Map<string, string>();
+/** Hashes of badges uploaded but not recorded yet, by guild id. */
+const unrecordedIcon = new Map<string, string>();
 
 function stateCollection() {
   return MongoService.getDb("local").collection<CountdownIconStateDocument>(
@@ -136,38 +146,74 @@ function stateCollection() {
   );
 }
 
-/** Store the icon a guild wears for the countdown, however long it takes. */
-async function storeUploadedIcon(guildId: string, hash: string): Promise<void> {
-  // A newer icon went up while this one waited to be stored.
-  if (uploadedIcon.get(guildId) !== hash) return;
-  try {
-    await stateCollection().updateOne(
-      { _id: STATE_ID },
-      {
-        $set: { [`uploadedIcon.${guildId}`]: hash, updatedAt: new Date() },
+/** Note that a badge is about to go up, and over which icon. */
+async function openUpload(guild: Guild): Promise<void> {
+  await stateCollection().updateOne(
+    { _id: STATE_ID },
+    { $set: { [`uploading.${guild.id}`]: guild.icon, updatedAt: new Date() } },
+    { upsert: true },
+  );
+}
+
+/**
+ * The hash of the last badge the guild got, if any. First records what
+ * became of an upload cut short: a guild whose icon changed since it began
+ * got the badge.
+ */
+async function settleUpload(guild: Guild): Promise<string | undefined> {
+  const state = await stateCollection().findOne({ _id: STATE_ID });
+  const recorded = state?.uploadedIcon?.[guild.id];
+  const iconBefore = state?.uploading?.[guild.id];
+  if (iconBefore === undefined) return recorded;
+
+  const arrived = guild.icon !== iconBefore ? guild.icon : null;
+  const badge = unrecordedIcon.get(guild.id) ?? arrived ?? recorded;
+  await stateCollection().updateOne(
+    { _id: STATE_ID },
+    {
+      $set: {
+        ...(badge ? { [`uploadedIcon.${guild.id}`]: badge } : {}),
+        updatedAt: new Date(),
       },
-      { upsert: true },
-    );
+      $unset: { [`uploading.${guild.id}`]: "" },
+    },
+  );
+  unrecordedIcon.delete(guild.id);
+  return badge;
+}
+
+/** Record the badge that just went up, however long it takes. */
+async function recordUpload(guild: Guild): Promise<void> {
+  // The next run may have recorded it while this one waited to try again.
+  if (!unrecordedIcon.has(guild.id)) return;
+  try {
+    await settleUpload(guild);
   } catch (error: unknown) {
     console.error(
-      `❌ [CountdownIconJob:${guildId}] Could not store the uploaded icon, trying again:`,
+      `❌ [CountdownIconJob:${guild.id}] Could not record the uploaded icon, trying again:`,
       error,
     );
-    setTimeout(
-      () => void storeUploadedIcon(guildId, hash),
-      STORE_RETRY_MS,
-    ).unref();
+    setTimeout(() => void recordUpload(guild), RECORD_RETRY_MS).unref();
   }
 }
 
-/** Whether the guild still wears the badge the countdown gave it. */
-async function wearsCountdownIcon(guild: Guild): Promise<boolean> {
-  let hash = uploadedIcon.get(guild.id);
-  if (!hash) {
-    const state = await stateCollection().findOne({ _id: STATE_ID });
-    hash = state?.uploadedIcon?.[guild.id];
+/** Make this picture the guild's icon, on record as the countdown's. */
+async function uploadBadge(
+  guild: Guild,
+  picture: Buffer,
+  reason: string,
+): Promise<void> {
+  await settleUpload(guild);
+  await openUpload(guild);
+  try {
+    const { icon } = await guild.setIcon(picture, reason);
+    if (icon) unrecordedIcon.set(guild.id, icon);
+  } catch (error: unknown) {
+    // Nothing went up, so an icon that appears from here on is no badge.
+    if (isRefusal(error)) await settleUpload(guild);
+    throw error;
   }
-  return hash !== undefined && hash === guild.icon;
+  await recordUpload(guild);
 }
 
 /**
@@ -184,13 +230,14 @@ async function restoreBaseIcon(
   guild: Guild,
   targetDateLabel: string,
   logPrefix: string,
-): Promise<boolean> {
-  if (!(await wearsCountdownIcon(guild))) {
+): Promise<void> {
+  const badge = await settleUpload(guild);
+  if (!badge || badge !== guild.icon) {
     consoleLog(
       "=",
       `${logPrefix} 📅 ${targetDateLabel} is past and the server wears an icon of its own — leaving it`,
     );
-    return true;
+    return;
   }
 
   const baseIconPath = await ensureBaseIconExists(
@@ -198,10 +245,7 @@ async function restoreBaseIcon(
     guild,
     logPrefix,
   );
-  if (!baseIconPath) {
-    consoleLog("!", `${logPrefix} Cannot restore without base icon`);
-    return false;
-  }
+  if (!baseIconPath) throw new Error("Cannot restore without base icon");
 
   await guild.setIcon(
     fs.readFileSync(baseIconPath),
@@ -212,147 +256,88 @@ async function restoreBaseIcon(
     "=",
     `${logPrefix} ✅ Target date ${targetDateLabel} reached — base icon restored`,
   );
-  return true;
 }
 
 // ─── Core Update ────────────────────────────────────────────────
 
 /**
- * Run one countdown step. Resolves `true` once the target date has
- * been reached and the badge is gone — the scheduler stops there.
- * A failed restore resolves `false` so midnight retries it.
+ * Run one countdown step: a badge with the days left, or the base icon once
+ * the target date has been reached. Throws when it could not be done, so
+ * the schedule tries again.
  */
 async function updateCountdownIcon(
   jobConfiguration: CountdownIconJobConfiguration,
-): Promise<boolean> {
+): Promise<void> {
   const { client, guildId, targetDate } = jobConfiguration;
   const logPrefix = `[CountdownIconJob:${guildId}]`;
 
-  try {
-    const guild = client.guilds.cache.get(guildId);
-    if (!guild) {
-      consoleLog("!", `${logPrefix} Guild not found in cache`);
-      return false;
-    }
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) throw new Error("Guild not found in cache");
 
-    const daysRemaining = calculateDaysUntilTarget(targetDate);
-    const targetDateLabel = labelOf(targetDate);
+  const daysRemaining = calculateDaysUntilTarget(targetDate);
+  const targetDateLabel = labelOf(targetDate);
 
-    if (daysRemaining <= 0) {
-      return await restoreBaseIcon(
-        jobConfiguration,
-        guild,
-        targetDateLabel,
-        logPrefix,
-      );
-    }
-
-    // Ensure we have the pristine base icon
-    const baseIconPath = await ensureBaseIconExists(
-      jobConfiguration,
-      guild,
-      logPrefix,
-    );
-    if (!baseIconPath) {
-      consoleLog("!", `${logPrefix} Cannot proceed without base icon`);
-      return false;
-    }
-
-    const baseIconBuffer = fs.readFileSync(baseIconPath);
-
-    consoleLog(
-      "=",
-      `${logPrefix} 📅 ${daysRemaining} days until ${targetDateLabel} — generating overlay…`,
-    );
-
-    // Composite the countdown number onto the pristine base
-    const overlaidBuffer = await overlayCountdownNumber({
-      sourceImageBuffer: baseIconBuffer,
-      countdownNumber: daysRemaining,
-    });
-
-    // Save a copy for debugging / history (output format mirrors the
-    // base icon's format — sniff magic bytes for the right extension)
-    const overlaidExtension = detectImageExtension(overlaidBuffer);
-    const generatedPath = path.join(
-      BASE_ICON_DIR,
-      `countdown-${guildId}-${daysRemaining}.${overlaidExtension}`,
-    );
-    fs.writeFileSync(generatedPath, overlaidBuffer);
-
-    // Update the Discord guild icon
-    const { icon } = await guild.setIcon(
-      overlaidBuffer,
-      `Countdown: ${daysRemaining} days until ${targetDateLabel}`,
-    );
-    if (icon) {
-      uploadedIcon.set(guildId, icon);
-      await storeUploadedIcon(guildId, icon);
-    }
-
-    consoleLog(
-      "=",
-      `${logPrefix} ✅ Guild icon updated → ${daysRemaining} days remaining`,
-    );
-  } catch (error: unknown) {
-    consoleLog("!", `${logPrefix} Error: ${(error as Error).message}`);
-    console.error(error);
+  if (daysRemaining <= 0) {
+    await restoreBaseIcon(jobConfiguration, guild, targetDateLabel, logPrefix);
+    return;
   }
-  return false;
+
+  // Ensure we have the pristine base icon
+  const baseIconPath = await ensureBaseIconExists(
+    jobConfiguration,
+    guild,
+    logPrefix,
+  );
+  if (!baseIconPath) throw new Error("Cannot proceed without base icon");
+
+  const baseIconBuffer = fs.readFileSync(baseIconPath);
+
+  consoleLog(
+    "=",
+    `${logPrefix} 📅 ${daysRemaining} days until ${targetDateLabel} — generating overlay…`,
+  );
+
+  // Composite the countdown number onto the pristine base
+  const overlaidBuffer = await overlayCountdownNumber({
+    sourceImageBuffer: baseIconBuffer,
+    countdownNumber: daysRemaining,
+  });
+
+  // Save a copy for debugging / history (output format mirrors the
+  // base icon's format — sniff magic bytes for the right extension)
+  const overlaidExtension = detectImageExtension(overlaidBuffer);
+  const generatedPath = path.join(
+    BASE_ICON_DIR,
+    `countdown-${guildId}-${daysRemaining}.${overlaidExtension}`,
+  );
+  fs.writeFileSync(generatedPath, overlaidBuffer);
+
+  // Update the Discord guild icon
+  await uploadBadge(
+    guild,
+    overlaidBuffer,
+    `Countdown: ${daysRemaining} days until ${targetDateLabel}`,
+  );
+
+  consoleLog(
+    "=",
+    `${logPrefix} ✅ Guild icon updated → ${daysRemaining} days remaining`,
+  );
 }
 
 // ─── Scheduler ──────────────────────────────────────────────────
 
-/**
- * Run the job at the next midnight, and every one after it until the
- * countdown is finished. Returns the way to call that off.
- */
-function scheduleMidnightUpdates(
-  jobConfiguration: CountdownIconJobConfiguration,
-): () => void {
-  const delayMs = millisecondsUntilMidnight();
-  const hoursUntilMidnight = (delayMs / (1000 * 60 * 60)).toFixed(1);
-
-  consoleLog(
-    "=",
-    `[CountdownIconJob:${jobConfiguration.guildId}] ⏰ Next update in ${hoursUntilMidnight}h (midnight)`,
-  );
-
-  const timer = setTimeout(
-    () => runUntilFinished(jobConfiguration),
-    delayMs,
-  );
-  return () => clearTimeout(timer);
-}
-
-/**
- * Runs wait for each other: an upload still going at midnight would
- * otherwise put the old day's badge over the new day's icon.
- */
-let lastRun: Promise<void> = Promise.resolve();
-
-/** The next midnight is armed before this run, so no run can end the job. */
-function runUntilFinished(
-  jobConfiguration: CountdownIconJobConfiguration,
-): void {
-  const cancelNextRun = scheduleMidnightUpdates(jobConfiguration);
-  lastRun = lastRun.then(async () => {
-    if (await updateCountdownIcon(jobConfiguration)) cancelNextRun();
-  });
-}
-
 const CountdownIconJob = {
   startJob(jobConfiguration: CountdownIconJobConfiguration) {
     const targetDateLabel = labelOf(jobConfiguration.targetDate);
+    const jobName = `CountdownIconJob:${jobConfiguration.guildId}`;
 
-    consoleLog(
-      "=",
-      `[CountdownIconJob:${jobConfiguration.guildId}] 📅 Starting countdown to ${targetDateLabel}`,
+    consoleLog("=", `[${jobName}] 📅 Starting countdown to ${targetDateLabel}`);
+
+    // Once the base icon is back, a run finds no badge and does nothing.
+    runNowAndEveryMidnight(jobName, () =>
+      updateCountdownIcon(jobConfiguration),
     );
-
-    // Execute immediately on startup, then at every midnight until the
-    // target date has been reached and the base icon restored
-    runUntilFinished(jobConfiguration);
   },
 };
 
