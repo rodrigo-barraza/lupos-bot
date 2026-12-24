@@ -117,10 +117,10 @@ describe("deathroll per-player stat updates", () => {
 
 describe("replayGames", () => {
   it("starts a rating over with a season, and keeps the streak", () => {
-    const won = { winnerId: "a", endedAt: 1 };
-    const season = config.DEATHROLL_SEASON;
-    const stats = replayGames("a", [won, won, { ...won, season }]);
-    expect(stats?.mmr).toBe(replayGames("a", [{ ...won, season }])?.mmr);
+    const won = { winnerId: "a", endedAt: 1, season: config.DEATHROLL_SEASON };
+    const earlier = { ...won, season: "an earlier one" };
+    const stats = replayGames("a", [earlier, earlier, won]);
+    expect(stats?.mmr).toBe(replayGames("a", [won])?.mmr);
     expect(stats?.currentStreak).toBe(3);
   });
 });
