@@ -10,6 +10,7 @@ vi.mock("discord.js", () => ({
   ButtonBuilder: vi.fn(),
   ButtonStyle: {},
   MessageFlags: {},
+  PermissionFlagsBits: {},
   Events: {},
   ActivityType: { Custom: 4 },
   GatewayIntentBits: {},
