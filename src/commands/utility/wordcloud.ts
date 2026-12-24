@@ -172,11 +172,10 @@ function sizeUpTo(largest: number, words: WordFrequency[]) {
   const range = Math.max(...roots) - least;
   return words.map((word, index) => {
     const share = range === 0 ? 0.5 : (roots[index] - least) / range;
-    const text = shortened(word.text);
     // A long word has less room to grow in, and still grows with its count.
-    const top = Math.min(largest, (WIDTH * 0.85) / widthOf(text));
+    const top = Math.min(largest, (WIDTH * 0.85) / widthOf(word.text));
     const size = SMALLEST_WORD + (top - SMALLEST_WORD) * share;
-    return { ...word, text, size };
+    return { ...word, size };
   });
 }
 
@@ -186,9 +185,7 @@ function sizeUpTo(largest: number, words: WordFrequency[]) {
  * size. d3-cloud leaves out what does not fit, so where the words would fill
  * the picture the large ones give way first, then the least used go.
  */
-export function sizeWords(
-  words: WordFrequency[],
-): (WordFrequency & { size: number })[] {
+function fitted(words: WordFrequency[]): (WordFrequency & { size: number })[] {
   const isEven = new Set(words.map(({ value }) => value)).size === 1;
   const floor = isEven ? SMALLEST_WORD : LEAST_LARGEST_WORD;
   for (let largest = LARGEST_WORD; largest >= floor; largest -= 2) {
@@ -199,7 +196,12 @@ export function sizeWords(
     );
     if (area <= WIDTH * HEIGHT * COVERED) return sized;
   }
-  return sizeWords(words.slice(0, -1));
+  return fitted(words.slice(0, -1));
+}
+
+/** The words as they are drawn: shortened, sized, and only those that fit. */
+export function sizeWords(words: WordFrequency[]) {
+  return fitted(words.map((word) => ({ ...word, text: shortened(word.text) })));
 }
 
 // Generate HTML with word cloud using d3-cloud
