@@ -1,4 +1,8 @@
-import { SlashCommandBuilder, AttachmentBuilder } from "discord.js";
+import {
+  SlashCommandBuilder,
+  AttachmentBuilder,
+  EmbedBuilder,
+} from "discord.js";
 import type {
   ChatInputCommandInteraction,
   SlashCommandUserOption,
@@ -9,16 +13,26 @@ import {
   resolvePeriod,
   tryRenderHtmlToPng,
 } from "./commandUtils.ts";
+import { STATS_COLOR, SURFACE } from "./statsPicture.ts";
 import { COUNTED_MESSAGES } from "#root/constants/QueryFilters.ts";
+import { fetchMember } from "#root/services/discord/AgentActionGuards.ts";
 import { scopeStatsToEveryone } from "#root/services/discord/ChannelVisibility.ts";
-import { countMessages } from "#root/services/discord/MessageStats.ts";
+import {
+  countMessages,
+  formatSince,
+} from "#root/services/discord/MessageStats.ts";
 import { WordCounter } from "#root/utilities/WordCounter.ts";
 import type { WordFrequency } from "#root/utilities/WordCounter.ts";
 
 const WIDTH = 1200;
-const HEIGHT = 800;
-const SMALLEST_WORD = 16;
-const LARGEST_WORD = 100;
+const HEIGHT = 780;
+// Discord shows it a third as wide: the smallest word is still 14 px there.
+const SMALLEST_WORD = 42;
+const LARGEST_WORD = 180;
+/** Few enough to be read at a glance, and to be drawn large. */
+const DRAWN_WORDS = 40;
+/** How much of the picture the words may cover, or some would not fit. */
+const COVERED = 0.62;
 
 /** Fewer different words than this are named in text, not drawn. */
 const MIN_PICTURE_WORDS = 10;
@@ -49,21 +63,7 @@ export default {
     await interaction.deferReply();
 
     const user = interaction.options.getUser("user");
-    const limit = 150;
-
     const { startDate, unixStartDate } = resolvePeriod(interaction);
-    const endDate = new Date();
-
-    const formattedStartDate = startDate.toLocaleDateString("en-US", {
-      month: "long",
-      day: "numeric",
-      year: "numeric",
-    });
-    const formattedEndDate = endDate.toLocaleDateString("en-US", {
-      month: "long",
-      day: "numeric",
-      year: "numeric",
-    });
 
     const scope = await scopeStatsToEveryone(interaction);
     if (!scope.allowed) {
@@ -86,7 +86,7 @@ export default {
     const counter = new WordCounter(interaction.client.user.id);
     for await (const message of messages) counter.add(message.content);
 
-    const words = counter.top(limit);
+    const words = counter.top(DRAWN_WORDS);
     if (words.length === 0) {
       await interaction.editReply({
         content: `No words found for ${user!.username} in the specified time period.`,
@@ -103,20 +103,36 @@ export default {
             drawnSelector: "#wordcloud text",
           });
 
-    const summary = `**Word Cloud for <@${user!.id}>**\nBased on ${countMessages(counter.messages)} from ${formattedStartDate} to ${formattedEndDate}`;
-    if (!picture) {
-      await interaction.editReply({
-        content: `${summary}\n${listWords(words)}`,
+    const member = await fetchMember(interaction.guild!, user!.id);
+    const name = member?.displayName ?? user!.displayName;
+    const imageName = "wordcloud.png";
+    const embed = new EmbedBuilder()
+      .setColor(STATS_COLOR)
+      .setTitle(`What ${name} talks about`)
+      .setDescription(picture ? topWords(words) : listWords(words))
+      .setImage(picture && `attachment://${imageName}`)
+      .setFooter({
+        text: `${countMessages(counter.messages)} · all public channels · ${formatSince(startDate)}`,
       });
-      return;
-    }
-
-    const attachment = new AttachmentBuilder(picture, {
-      name: `wordcloud-${user!.username}.png`,
+    await interaction.editReply({
+      embeds: [embed],
+      files: picture
+        ? [new AttachmentBuilder(picture, { name: imageName })]
+        : [],
     });
-    await interaction.editReply({ content: summary, files: [attachment] });
   },
 };
+
+/** The five most used words with their counts, above the picture. */
+function topWords(words: WordFrequency[]): string {
+  return words
+    .slice(0, 5)
+    .map(
+      ({ text, value }) =>
+        `**${text.slice(0, 40)}** ${value.toLocaleString("en-US")}`,
+    )
+    .join(" · ");
+}
 
 /** The most used words as a line of text, for when there is no picture. */
 function listWords(words: WordFrequency[]): string {
@@ -127,33 +143,43 @@ function listWords(words: WordFrequency[]): string {
     .join(", ");
 }
 
+/** About how wide a word is drawn, in multiples of its font size. */
+function widthOf(text: string): number {
+  return [...text].reduce(
+    // The letters of Chinese, Japanese and Korean fill a square.
+    (sum, letter) => sum + (letter > "\u1100" ? 1 : 0.6),
+    0,
+  );
+}
+
 /**
- * A font size per word, by the logarithm of its count. Words that were all
- * used equally often share one middle size, smaller the more there are, so
- * that they still fit: d3-cloud leaves out what does not.
+ * A font size per word, by the square root of its count: the area of a word
+ * says how often it was used. Words used equally often share one middle
+ * size. d3-cloud leaves out what does not fit, so a long word is kept
+ * narrower than the picture, and all are shrunk where they would fill it.
  */
 export function sizeWords(
   words: WordFrequency[],
 ): (WordFrequency & { size: number })[] {
-  const counts = words.map((word) => word.value);
-  const least = Math.log(Math.min(...counts));
-  const range = Math.log(Math.max(...counts)) - least;
-  if (range === 0) {
-    const letters = words.reduce((sum, word) => sum + word.text.length, 0);
-    const fitting = Math.sqrt((WIDTH * HEIGHT * 0.4) / (letters * 0.6));
-    const size = Math.min((SMALLEST_WORD + LARGEST_WORD) / 2, fitting);
-    return words.map((word) => ({ ...word, size }));
-  }
-  return words.map((word) => ({
-    ...word,
-    size:
-      SMALLEST_WORD +
-      ((LARGEST_WORD - SMALLEST_WORD) * (Math.log(word.value) - least)) / range,
-  }));
+  const roots = words.map(({ value }) => Math.sqrt(value));
+  const least = Math.min(...roots);
+  const range = Math.max(...roots) - least;
+  const sized = words.map((word, index) => {
+    const share = range === 0 ? 0.5 : (roots[index] - least) / range;
+    const size = SMALLEST_WORD + (LARGEST_WORD - SMALLEST_WORD) * share;
+    const widest = (WIDTH * 0.85) / widthOf(word.text);
+    return { ...word, size: Math.min(size, widest) };
+  });
+  const area = sized.reduce(
+    (sum, { text, size }) => sum + widthOf(text) * size * size,
+    0,
+  );
+  const shrink = Math.min(1, Math.sqrt((WIDTH * HEIGHT * COVERED) / area));
+  return sized.map((word) => ({ ...word, size: word.size * shrink }));
 }
 
 // Generate HTML with word cloud using d3-cloud
-function generateWordCloudHTML(words: ReturnType<typeof sizeWords>) {
+export function generateWordCloudHTML(words: ReturnType<typeof sizeWords>) {
   const wordsJson = JSON.stringify(words);
 
   return `
@@ -165,7 +191,7 @@ function generateWordCloudHTML(words: ReturnType<typeof sizeWords>) {
         body {
             margin: 0;
             padding: 0;
-            background: #191919ff;
+            background: ${SURFACE};
             font-family: Arial, sans-serif;
         }
         #wordcloud {
@@ -183,13 +209,15 @@ function generateWordCloudHTML(words: ReturnType<typeof sizeWords>) {
         const width = ${WIDTH};
         const height = ${HEIGHT};
         const font = ${JSON.stringify(FONT)};
-        const colors = ['#5865F2', '#57F287', '#FEE75C', '#EB459E', '#ED4245', '#3BA55C', '#FFA500', '#1ABC9C', '#9B59B6', '#3498DB'];
+        // The five most used words brightest, then the next fifteen.
+        const colorOf = (rank) => rank < 5 ? '#cce3fd' : rank < 20 ? '#8cc0f7' : '#5aa2ee';
+        const ranked = words.map((word, rank) => ({ ...word, rank }));
 
         const layout = d3.layout.cloud()
             .size([width, height])
-            .words(words)
-            .padding(6)
-            .rotate(() => (Math.random() * 20) - 10)
+            .words(ranked)
+            .padding(7)
+            .rotate(0)
             .font(font)
             .fontWeight('bold')
             .fontSize(d => d.size)
@@ -210,7 +238,7 @@ function generateWordCloudHTML(words: ReturnType<typeof sizeWords>) {
                 .style('font-size', d => d.size + 'px')
                 .style('font-family', font)
                 .style('font-weight', 'bold')
-                .style('fill', (d, i) => colors[i % colors.length])
+                .style('fill', d => colorOf(d.rank))
                 .attr('text-anchor', 'middle')
                 .attr('transform', d => 'translate(' + [d.x, d.y] + ')rotate(' + d.rotate + ')')
                 .text(d => d.text);

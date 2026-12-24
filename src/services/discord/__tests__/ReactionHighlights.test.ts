@@ -14,31 +14,33 @@ import {
 import type { MongoClient } from "mongodb";
 import { BOT_ID } from "#root/services/__tests__/support/fakeDiscord.ts";
 import {
+  EXCLUDED_ID,
+  HIGHLIGHTS_ID,
+  LUPOS,
+  PUBLIC_ID,
+  STAFF_ID,
   added,
   cards,
   channel,
   client,
   edited,
   emptyMedia,
-  EXCLUDED_ID,
   field,
   grantHighlightBonus,
   highlights,
-  HIGHLIGHTS_ID,
   knows,
-  LUPOS,
   makeReacted,
   media,
   messageId,
   parent,
   people,
   posted,
-  PUBLIC_ID,
+  quoteIn,
+  reactionsOf,
   refusal,
   replyTo,
   sent,
   settle,
-  STAFF_ID,
   syncReactionsToMongo,
   takenBack,
   threadUnder,
@@ -59,12 +61,12 @@ describe("who counts", () => {
     expect(highlights.send).not.toHaveBeenCalled();
 
     await added(makeReacted([{ by: people(4) }, { emoji, by: [4, 5] }]));
-    expect(field(sent()[0], "Reactions")).toBe("🔥 4  ❤️ 2\n5 people reacted");
+    expect(reactionsOf(sent()[0])).toBe("🔥 4  ❤️ 2\n5 people reacted");
   });
 
   it("asks for every page and for super reactions", async () => {
     await added(makeReacted([{ by: people(150), burstBy: people(3, 200) }]));
-    expect(field(sent()[0], "Reactions")).toBe("🔥 153\n153 people reacted");
+    expect(reactionsOf(sent()[0])).toBe("🔥 153\n153 people reacted");
   });
 
   it.each([undefined, "in full", "by id"] as const)(
@@ -75,19 +77,16 @@ describe("who counts", () => {
 
       const eyes = { emoji: { name: "👀", id: null }, by: [LUPOS], cached };
       await added(makeReacted([{ by: [...people(5), LUPOS], cached }, eyes]));
-      expect(field(sent()[0], "Reactions")).toBe("🔥 5\n5 people reacted");
+      expect(reactionsOf(sent()[0])).toBe("🔥 5\n5 people reacted");
     },
   );
 
-  it("shows a custom emoji as itself, with its picture", async () => {
+  it("shows a custom emoji as itself, and names the channel", async () => {
     const emoji = { name: "pog", id: "555", animated: true };
     await added(makeReacted([{ emoji, by: people(5) }]));
     const [card] = sent();
-    expect(field(card, "Reactions")).toMatch(/^<a:pog:555> 5\n/);
-    expect(card.thumbnail?.url).toBe(
-      "https://cdn.discordapp.com/emojis/555.gif",
-    );
-    expect(card.footer?.text).toBe("Test Guild");
+    expect(reactionsOf(card)).toMatch(/^<a:pog:555> 5\n/);
+    expect(card.footer?.text).toBe("#general");
   });
 });
 
@@ -135,7 +134,7 @@ describe("what may be shown", () => {
         messageSnapshots: new Collection([["77", snapshot]]),
       }),
     );
-    expect(field(sent()[0], "Forwarded")).toBe("forwarded words");
+    expect(sent()[0].description).toBe("-# Forwarded\nforwarded words");
   });
 });
 
@@ -143,18 +142,26 @@ describe("the message it answers", () => {
   async function quoteOf(content: string) {
     knows(channel(PUBLIC_ID, { holds: [parent(content)] }));
     await added(makeReacted([{ by: people(5) }], replyTo(PUBLIC_ID)));
-    return field(sent()[0], "Replying To");
+    return quoteIn(sent()[0]);
   }
 
-  it("is quoted, cut to what an embed holds", async () => {
+  it("is quoted in one line, cut short", async () => {
     const quote = await quoteOf("x".repeat(3000));
-    expect(quote).toHaveLength(1024);
+    expect(quote).toHaveLength(300);
     expect(quote?.endsWith("…")).toBe(true);
+  });
+
+  it("stays above the message, whatever lines it has", async () => {
+    knows(channel(PUBLIC_ID, { holds: [parent("# one\n\ntwo")] }));
+    await added(makeReacted([{ by: people(5) }], replyTo(PUBLIC_ID)));
+    expect(sent()[0].description).toBe(
+      "-# Replying to Ana: # one two\nlook at this",
+    );
   });
 
   it("keeps a long spoiler hidden where it is cut", async () => {
     const quote = await quoteOf(`so ||${"secret ".repeat(300)}|| yes`);
-    expect(quote!.length).toBeLessThanOrEqual(1024);
+    expect(quote!.length).toBeLessThanOrEqual(300);
     expect(quote!.replace(/\|\|[^|]*\|\|/g, "")).not.toContain("secret");
   });
 
@@ -163,21 +170,27 @@ describe("the message it answers", () => {
     expect(quote?.isWellFormed()).toBe(true);
   });
 
-  it("is left out when the card has no room for it", async () => {
-    const url = `https://discord.com/${"9".repeat(250)}`;
-    const files = ["a.mp4", "b.ogg", "c.pdf"].map((name): [string] => [name]);
-    const long = { url, attachments: media(...files), content: "." };
+  it("is left out when a long message leaves no room for it", async () => {
+    knows(channel(PUBLIC_ID, { holds: [parent("words ".repeat(99))] }));
+    const content = "x".repeat(4060);
+    const long = { ...replyTo(PUBLIC_ID), content };
+    await added(makeReacted([{ by: people(5) }], long));
+    expect(sent()[0].description).toBe(content);
+  });
+
+  it("never makes a card longer than Discord takes", async () => {
+    knows(channel(PUBLIC_ID, { holds: [parent("words ".repeat(99))] }));
     const emoji = (id: number) => ({ name: "e".repeat(32), id: String(id) });
     const reactions = people(40).map((id) => ({ emoji: emoji(id), by: [id] }));
-    await added(makeReacted(reactions, long));
-    const used = embedLength(sent()[0]);
-    highlights.send.mockClear();
-
-    knows(channel(PUBLIC_ID, { holds: [parent("words ".repeat(99))] }));
-    const content = "x".repeat(6000 - used - 20);
-    const full = { ...long, ...replyTo(PUBLIC_ID), content, id: "full" };
+    const url = `https://discord.com/${"9".repeat(250)}`;
+    const files = ["a.mp4", "b.ogg", "c.pdf"].map((name): [string] => [name]);
+    const attachments = media(...files);
+    const content = "x".repeat(4000);
+    const full = { ...replyTo(PUBLIC_ID), url, attachments, content };
     await added(makeReacted(reactions, full));
-    expect(field(sent()[0], "Replying To")).toBeUndefined();
+    const [card] = sent();
+    expect(embedLength(card)).toBeLessThanOrEqual(6000);
+    expect(card.description!.length).toBeLessThanOrEqual(4096);
   });
 
   it.each([
@@ -198,7 +211,7 @@ describe("the message it answers", () => {
     knows(source);
     await added(makeReacted([{ by: people(5) }], replyTo(source.id)));
     expect(JSON.stringify(sent())).not.toContain("secret");
-    expect(field(sent()[0], "Replying To")).toBeUndefined();
+    expect(quoteIn(sent()[0])).toBeUndefined();
   });
 });
 
@@ -284,6 +297,14 @@ describe("pictures and other media", () => {
   });
 });
 
+it("leads to the message it shows", async () => {
+  await added(makeReacted([{ by: people(5) }]));
+  const [{ components }] = highlights.send.mock.calls[0];
+  expect(components[0].toJSON().components).toMatchObject([
+    { label: "Jump to message", url: "https://discord.com/channels/1/2/3" },
+  ]);
+});
+
 describe("a highlight already posted", () => {
   it("is edited, with its whole gallery, and earns no second bonus", async () => {
     const attachments = media(["1.png", "image/png"], ["2.png", "image/png"]);
@@ -291,7 +312,7 @@ describe("a highlight already posted", () => {
     await added(makeReacted([{ by: people(6) }], { attachments }));
     expect(highlights.send).toHaveBeenCalledTimes(1);
     expect(edited()).toHaveLength(2);
-    expect(field(edited()[0], "Reactions")).toContain("6 people reacted");
+    expect(reactionsOf(edited()[0])).toContain("6 people reacted");
     expect(grantHighlightBonus).toHaveBeenCalledTimes(1);
   });
 
@@ -308,13 +329,13 @@ describe("a highlight already posted", () => {
   it("follows removed reactions down", async () => {
     posted();
     await takenBack(makeReacted([{ by: people(3) }]));
-    expect(field(edited()[0], "Reactions")).toBe("🔥 3\n3 people reacted");
+    expect(reactionsOf(edited()[0])).toBe("🔥 3\n3 people reacted");
   });
 
   it("goes up again from three to four after a restart", async () => {
     posted();
     await added(makeReacted([{ by: people(4) }]));
-    expect(field(edited()[0], "Reactions")).toBe("🔥 4\n4 people reacted");
+    expect(reactionsOf(edited()[0])).toBe("🔥 4\n4 people reacted");
     expect(highlights.send).not.toHaveBeenCalled();
   });
 
@@ -323,12 +344,12 @@ describe("a highlight already posted", () => {
     const left = makeReacted([{ by: people(2) }]);
     client.emit(Events.MessageReactionRemoveEmoji, { message: left });
     await settle();
-    expect(field(edited()[0], "Reactions")).toBe("🔥 2\n2 people reacted");
+    expect(reactionsOf(edited()[0])).toBe("🔥 2\n2 people reacted");
 
     const bare = makeReacted([]);
     client.emit(Events.MessageReactionRemoveAll, bare, new Collection());
     await settle();
-    expect(field(edited()[0], "Reactions")).toBe("0 people reacted");
+    expect(reactionsOf(edited()[0])).toBe("0 people reacted");
     expect(syncReactionsToMongo.mock.calls.map(([message]) => message)).toEqual(
       [left, bare],
     );

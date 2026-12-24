@@ -56,9 +56,13 @@ async function challenge(wager = WAGER, opponent?: FakeMember) {
   });
 }
 
-/** Bob accepts and rolls `roll` (of 0..100). */
-async function accept(message: FakeMessage, roll: number) {
-  rigRandom((roll + 0.5) / 101);
+/** What the coin comes to when it picks Bob, who accepted, or Alice. */
+const FOR_BOB = 0;
+const FOR_ALICE = 0.9;
+
+/** Bob accepts, and the one the coin picks rolls `roll` (of 0..100). */
+async function accept(message: FakeMessage, roll: number, coin = FOR_BOB) {
+  rigRandom(coin, (roll + 0.5) / 101);
   const clicked = click(bob, message, "engage");
   await settle();
   return clicked;
@@ -107,6 +111,59 @@ describe("a wagered deathroll", () => {
     click(alice, lastPosted(), "roll");
     await settle();
     expect(lastPosted().allowedMentions).toEqual({ users: ["12"] });
+  });
+});
+
+describe("the first roll", () => {
+  const firstRoller = () =>
+    /<@(\d+)> roll first/.exec(lastPosted().content)?.[1];
+
+  it("falls to either player, by a coin", async () => {
+    await accept(await challenge(), 40);
+    expect(firstRoller()).toBe("12");
+    expect(lastPosted().content).toContain("<@11>, it's your turn");
+
+    await accept(await challenge(0), 60, FOR_ALICE);
+    expect(firstRoller()).toBe("11");
+    expect(lastPosted().content).toContain("<@12>, it's your turn");
+  });
+
+  it("can lose the game for the one who made the challenge", async () => {
+    await accept(await challenge(), 0, FOR_ALICE);
+    expect(lastPosted().content).toContain("🏆 <@12> wins");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(alice.timeouts).toEqual([5 * MINUTE]);
+    expect(balance("12")).toBe(50 + POT + winGold());
+  });
+});
+
+describe("what a game says", () => {
+  it("shows the number, the turn, and who rolled what", async () => {
+    await accept(await challenge(), 40);
+    rigRandom(0.5);
+    click(alice, lastPosted(), "roll");
+    await settle();
+    const { content } = lastPosted();
+    expect(content).toContain("🪙 50g each, winner takes 🪙 90g");
+    expect(content).toMatch(/^# 20$/m);
+    expect(content).toContain("-# From 100. 🪙 The coin had <@12> roll first.");
+    expect(content).toContain("-# <@12> 40\n-# <@11> 20");
+  });
+
+  it("leads its end with the winner, and announces no timeout yet", async () => {
+    const { content } = await lostByBob();
+    expect(content).toMatch(
+      /^## 🏆 <@11> wins 🪙 \d+g\n<@12> rolled \*\*0\*\*/,
+    );
+    expect(content).not.toMatch(/timed out/);
+  });
+
+  it.each([
+    [WAGER, "Double or nothing: 10 min timeout, same 🪙 90g pot"],
+    [0, "Double or nothing: 10 min timeout"],
+  ])("says on the button what is at stake (%sg)", async (wager, label) => {
+    const [row] = (await lostByBob(wager)).components;
+    expect(row.components[0].data).toMatchObject({ label });
   });
 });
 
@@ -367,7 +424,7 @@ describe("a free deathroll", () => {
 describe("Double or Nothing", () => {
   it("plays on with the same stakes and one snapshot", async () => {
     const offer = await lostByBob();
-    rigRandom(0.5);
+    rigRandom(0.49);
     click(bob, offer, "don_agree");
     await settle();
     click(alice, offer, "don_agree");

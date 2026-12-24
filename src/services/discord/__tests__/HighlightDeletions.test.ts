@@ -10,6 +10,9 @@ import {
   OTHER_GUILD_ID,
 } from "#root/services/__tests__/support/fakeDiscord.ts";
 import {
+  PUBLIC_ID,
+  STAFF_ID,
+  THREAD_ID,
   added,
   archive,
   cards,
@@ -18,7 +21,6 @@ import {
   deletedThreads,
   edited,
   fetchChannel,
-  field,
   gateway,
   highlights,
   knows,
@@ -27,14 +29,12 @@ import {
   parent,
   people,
   posted,
-  PUBLIC_ID,
+  quoteIn,
   refusal,
   replyTo,
   sent,
   settle,
-  STAFF_ID,
   start,
-  THREAD_ID,
   threadUnder,
   useHighlightScene,
   user,
@@ -114,7 +114,7 @@ describe("what is deleted leaves #highlights", () => {
     knows(source);
     const reply = makeReacted([{ by: people(5) }], replyTo(PUBLIC_ID));
     await added(reply);
-    expect(field(sent()[0], "Replying To")).toBe("my secret");
+    expect(quoteIn(sent()[0])).toBe("my secret");
 
     knows(channel(PUBLIC_ID, { holds: [reply] }));
     gateway("MESSAGE_DELETE", { id: "77" });
@@ -167,7 +167,7 @@ describe("what is deleted leaves #highlights", () => {
     const below = threadUnder(channel(STAFF_ID), [parent("my secret")]);
     knows(below, channel(PUBLIC_ID, { holds: [reply] }));
     await added(reply);
-    expect(field(sent()[0], "Replying To")).toBe("my secret");
+    expect(quoteIn(sent()[0])).toBe("my secret");
 
     knows(threadUnder(channel(STAFF_ID)));
     gateway("CHANNEL_DELETE", { id: STAFF_ID, type: ChannelType.GuildText });
@@ -396,7 +396,7 @@ describe("a card from before quotes were remembered", () => {
     gateway("MESSAGE_DELETE", { id: "77" });
     await settle();
     expect(highlights.edit).toHaveBeenCalledTimes(1);
-    expect(field(edited()[0], "Replying To")).toBeUndefined();
+    expect(quoteIn(edited()[0])).toBeUndefined();
   });
 
   it("goes with the channel above its thread", async () => {

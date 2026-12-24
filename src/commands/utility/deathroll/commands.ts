@@ -85,7 +85,7 @@ async function postChallenge(
   if (wager > 0) {
     content += `💰 Both players stake **${formatGold(wager)}** — winner takes **${formatGold(computeWagerPot(wager, 2))}** (${Math.round(HOUSE_RAKE * 100)}% house rake).\n`;
   }
-  content += `\n`;
+  content += `🪙 A coin decides who rolls first.\n\n`;
 
   if (targetUser) {
     const targetRecord = formatStatsString(targetStats || {});

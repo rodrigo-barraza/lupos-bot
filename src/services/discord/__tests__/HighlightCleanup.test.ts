@@ -20,13 +20,14 @@ import {
   client,
   edited,
   fetchChannel,
-  field,
   highlights,
   knows,
   makeReacted,
   parent,
   people,
   posted,
+  quoteIn,
+  reactionsOf,
   refusal,
   replyTo,
   threadUnder,
@@ -106,7 +107,7 @@ describe("cleaning up #highlights", () => {
     expect(await clean(true)).toEqual(toRedraw(why));
     expect(highlights.delete).not.toHaveBeenCalled();
     expect(highlights.edit).toHaveBeenCalledTimes(1);
-    expect(field(edited()[0], "Replying To")).toBeUndefined();
+    expect(quoteIn(edited()[0])).toBeUndefined();
     expect(await clean(true)).toEqual(fine);
   });
 
@@ -232,5 +233,5 @@ it("reads a message that Lupos himself reacted to", async () => {
   expect(await cleanHighlights(real, { apply: true })).toEqual(
     toRedraw("deleted"),
   );
-  expect(field(edited()[0], "Reactions")).toBe("🔥 5\n5 people reacted");
+  expect(reactionsOf(edited()[0])).toBe("🔥 5\n5 people reacted");
 });

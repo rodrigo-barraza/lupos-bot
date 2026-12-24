@@ -35,11 +35,9 @@ import { ensureWolfWallet } from "../gold/luposAgentGold.ts";
 import {
   HEIST_BIG_SCORE_PCT,
   HEIST_COOLDOWN_MS,
-  HEIST_DEFAULT_BUYIN,
+  HEIST_BUYIN,
   HEIST_LOBBY_LIFETIME_MS,
-  HEIST_MAX_BUYIN,
   HEIST_MAX_CREW,
-  HEIST_MIN_BUYIN,
   HEIST_MIN_CREW,
   HEIST_MIN_HOARD,
   HEIST_SMALL_SCORE_PCT,
@@ -291,13 +289,6 @@ async function openLobby(
   heistId: string,
 ): Promise<string | null> {
   const guild = interaction.guild!;
-  const buyin = Math.min(
-    HEIST_MAX_BUYIN,
-    Math.max(
-      HEIST_MIN_BUYIN,
-      interaction.options.getInteger("buyin") || HEIST_DEFAULT_BUYIN,
-    ),
-  );
   const scouted = await scoutHoard(guild.id, interaction.client.user!.id);
   if (scouted.refusal !== undefined) return scouted.refusal;
   const { hoardBalance } = scouted;
@@ -314,13 +305,13 @@ async function openLobby(
     guildId: guild.id,
     channelId: interaction.channelId,
     host,
-    buyin,
+    buyin: HEIST_BUYIN,
     now: Date.now(),
   });
   const stake = await takeCrewStake(state, host, heistId);
   if (!stake.ok) {
     return stake.error === "insufficient"
-      ? `🏦 You need ${formatGold(buyin)} to bankroll this job! Check /gold balance.`
+      ? `🏦 You need ${formatGold(HEIST_BUYIN)} to bankroll this job! Check /gold balance.`
       : "🏦 Couldn't take your stake — try again.";
   }
 
@@ -330,7 +321,7 @@ async function openLobby(
     );
     const reply = await interaction.editReply({
       content: formatHeistLobby(state, hoardBalance, expiresAtUnix),
-      components: buildLobbyRow(interaction.id, buyin),
+      components: buildLobbyRow(interaction.id, HEIST_BUYIN),
     });
     state.currentMessageId = reply.id;
     void persistHeistSnapshot(heistId, state);

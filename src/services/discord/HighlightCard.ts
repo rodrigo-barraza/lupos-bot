@@ -6,7 +6,10 @@
 // ============================================================
 
 import {
+  ActionRowBuilder,
   AttachmentFlags,
+  ButtonBuilder,
+  ButtonStyle,
   DiscordAPIError,
   EmbedBuilder,
   MessageReferenceType,
@@ -28,11 +31,13 @@ import {
   mayBeRepeated,
   threadParentId,
 } from "#root/services/discord/ChannelVisibility.ts";
+import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 import { isGone } from "#root/services/discord/ReadErrors.ts";
 import { clipped } from "#root/services/discord/ReplyChunks.ts";
 
 // Discord's limits on embeds.
 const FIELD_LIMIT = 1024;
+const DESCRIPTION_LIMIT = 4096;
 const MESSAGE_EMBEDS_LIMIT = 6000;
 /** Embeds with one url are shown as one, their pictures as a gallery. */
 const GALLERY_LIMIT = 4;
@@ -46,7 +51,7 @@ export interface ReactionTally {
   /** Different people who reacted, whatever they reacted with. */
   people: number;
   /** How many people used each emoji, most used first. */
-  emojis: { text: string; imageUrl: string | null; count: number }[];
+  emojis: { text: string; count: number }[];
 }
 
 async function fetchReactors(
@@ -84,13 +89,9 @@ export async function reactorsOf(reaction: MessageReaction): Promise<User[]> {
   return [...normal, ...burst];
 }
 
-function describeEmoji({ emoji }: MessageReaction) {
-  if (!emoji.id) return { text: emoji.name ?? "", imageUrl: null };
-  const extension = emoji.animated ? "gif" : "png";
-  return {
-    text: `<${emoji.animated ? "a" : ""}:${emoji.name ?? "_"}:${emoji.id}>`,
-    imageUrl: `https://cdn.discordapp.com/emojis/${emoji.id}.${extension}`,
-  };
+function describeEmoji({ emoji }: MessageReaction): string {
+  if (!emoji.id) return emoji.name ?? "";
+  return `<${emoji.animated ? "a" : ""}:${emoji.name ?? "_"}:${emoji.id}>`;
 }
 
 /** Counts the message's reactions as they are now, removed ones gone. */
@@ -115,27 +116,27 @@ export async function tallyReactions(message: Message): Promise<ReactionTally> {
     const ids = new Set(members.map((user) => user.id));
     for (const id of ids) people.add(id);
     if (ids.size === 0) continue;
-    emojis.push({ ...describeEmoji(reaction), count: ids.size });
+    emojis.push({ text: describeEmoji(reaction), count: ids.size });
   }
   emojis.sort((first, second) => second.count - first.count);
   return { people: people.size, emojis };
 }
 
-/** Each emoji with its count, then a line with how many people reacted. */
-function describeTally({ people, emojis }: ReactionTally): string {
-  const summary = `${people} ${people === 1 ? "person" : "people"} reacted`;
-  if (emojis.length === 0) return summary;
-  let line = "";
+/** How many people reacted, over each emoji with its count. */
+function describeTally({ people, emojis }: ReactionTally) {
+  const name = `${people} ${people === 1 ? "person" : "people"} reacted`;
+  let value = "";
   for (const [index, { text, count }] of emojis.entries()) {
-    const next = `${line}${line && "  "}${text} ${count}`;
+    const next = `${value}${value && "  "}${text} ${count}`;
     const rest = `  +${emojis.length - index} more`;
-    if (next.length + rest.length + summary.length >= FIELD_LIMIT) {
-      line += rest;
+    if (next.length + rest.length > FIELD_LIMIT) {
+      value += rest;
       break;
     }
-    line = next;
+    value = next;
   }
-  return `${line}\n${summary}`;
+  // Discord takes no field without a value.
+  return { name, value: value || "\u200b" };
 }
 
 // ─── Pictures and other media ───────────────────────────────────
@@ -205,7 +206,8 @@ function collectMedia(source: MediaSource, sourceUrl: string): CardMedia {
 // ─── The message it answers ─────────────────────────────────────
 
 export interface HighlightQuote extends MediaSource {
-  label: string;
+  /** Whom it answers; null for a forward. */
+  authorName: string | null;
   content: string | null;
   url: string;
   /** The message quoted; null for a forward, which holds its own copy. */
@@ -233,8 +235,8 @@ export async function readQuote(
     if (!snapshot) return null;
     const { content, attachments, stickers } = snapshot;
     const media = { attachments, stickers };
-    const label = "Forwarded";
-    return { label, content, ...media, url: message.url, source: null };
+    const { url } = message;
+    return { authorName: null, content, ...media, url, source: null };
   }
 
   const channel = client.channels.cache.get(reference.channelId);
@@ -250,8 +252,12 @@ export async function readQuote(
       channelId: channel.id,
       parentChannelId: threadParentId(channel),
     };
-    const label = "Replying To";
-    return { label, content, attachments, stickers, url, source };
+    const authorName =
+      DiscordUtilityService.getDisplayNameFromUserOrMember({
+        member: parent.member ?? undefined,
+        user: parent.author,
+      }) || "someone";
+    return { authorName, content, attachments, stickers, url, source };
   } catch (error: unknown) {
     if (!isGone(error)) {
       console.warn(
@@ -274,8 +280,31 @@ export interface HighlightCardParts {
   tenorImage: string | null;
 }
 
+const WOLF_PURPLE = 0x8b6cf0;
+
+/** What it answers is there to be recognised, not to be read in full. */
+const LONGEST_QUOTE = 300;
 /** Room for less than this is not worth a quote. */
 const SHORTEST_QUOTE = 40;
+
+/**
+ * What the message answers, small, in one line above it; or, small, that it
+ * is a forward, above the text forwarded. Empty without either, or without
+ * room.
+ */
+function describeQuote(quote: HighlightQuote | null, room: number): string {
+  if (!quote) return "";
+  const { authorName, content } = quote;
+  if (authorName === null) {
+    const line = "-# Forwarded\n";
+    return line + clipped(content ?? "", room - line.length);
+  }
+  if (!content) return "";
+  const line = `-# Replying to ${escapeMarkdown(authorName)}: `;
+  const space = Math.min(LONGEST_QUOTE, room - line.length - 1);
+  if (space < SHORTEST_QUOTE) return "";
+  return `${line}${clipped(content.replace(/\s+/g, " ").trim(), space)}\n`;
+}
 
 /** The message's own media, or, when it has none, the quoted message's. */
 function cardMedia(parts: HighlightCardParts): CardMedia {
@@ -286,45 +315,49 @@ function cardMedia(parts: HighlightCardParts): CardMedia {
   return collectMedia(quote, quote.url);
 }
 
-export function buildHighlightEmbeds(
-  parts: HighlightCardParts,
-): EmbedBuilder[] {
+function buildEmbeds(parts: HighlightCardParts): EmbedBuilder[] {
   const { message, authorName, avatarUrl, tally, quote } = parts;
   const { pictures, links } = cardMedia(parts);
 
   const card = new EmbedBuilder()
-    .setTitle(`#${(message.channel as TextChannel).name}`)
+    .setColor(WOLF_PURPLE)
     .setURL(message.url)
     .setAuthor({
       name: authorName,
       iconURL: avatarUrl || undefined,
       url: message.url,
     })
-    .setDescription(message.content || null)
-    .setThumbnail(tally.emojis[0]?.imageUrl ?? null)
     .setImage(pictures[0] ?? null)
     .setTimestamp(new Date(message.createdTimestamp))
-    .setFooter({
-      text: message.guild?.name ?? "Highlights",
-      iconURL:
-        "https://cdn.discordapp.com/icons/609471635308937237/cfeccc9c5372c8ae8130b184fd1c5346.png?size=256",
-    });
+    .setFooter({ text: `#${(message.channel as TextChannel).name}` });
   if (links.length > 0) {
     card.addFields({ name: "Attachments", value: links.join("\n") });
   }
-  card.addFields({ name: "Reactions", value: describeTally(tally) });
+  card.addFields(describeTally(tally));
 
-  if (quote?.content) {
-    const room =
-      MESSAGE_EMBEDS_LIMIT - embedLength(card.data) - quote.label.length;
-    if (room >= SHORTEST_QUOTE) {
-      const value = clipped(quote.content, Math.min(FIELD_LIMIT, room));
-      card.spliceFields(0, 0, { name: quote.label, value });
-    }
-  }
+  const room = Math.min(
+    DESCRIPTION_LIMIT,
+    MESSAGE_EMBEDS_LIMIT - embedLength(card.data),
+  );
+  const content = clipped(message.content, room);
+  const quoted = describeQuote(quote, room - content.length);
+  card.setDescription(`${quoted}${content}`.trim() || null);
 
   const gallery = pictures
     .slice(1, GALLERY_LIMIT)
     .map((picture) => new EmbedBuilder().setURL(message.url).setImage(picture));
   return [card, ...gallery];
 }
+
+/** A card as it is sent, or put in the place of an earlier one. */
+export function buildHighlightCard(parts: HighlightCardParts) {
+  const jump = new ButtonBuilder()
+    .setLabel("Jump to message")
+    .setStyle(ButtonStyle.Link)
+    .setURL(parts.message.url);
+  return {
+    embeds: buildEmbeds(parts),
+    components: [new ActionRowBuilder<ButtonBuilder>().addComponents(jump)],
+  };
+}
+export type HighlightCard = ReturnType<typeof buildHighlightCard>;

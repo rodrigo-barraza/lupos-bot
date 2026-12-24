@@ -9,7 +9,6 @@
 import type {
   Channel,
   Client,
-  EmbedBuilder,
   Message,
   PartialMessage,
   TextChannel,
@@ -23,11 +22,14 @@ import {
   threadParentId,
 } from "#root/services/discord/ChannelVisibility.ts";
 import {
-  buildHighlightEmbeds,
+  buildHighlightCard,
   readQuote,
   tallyReactions,
 } from "#root/services/discord/HighlightCard.ts";
-import type { ReactionTally } from "#root/services/discord/HighlightCard.ts";
+import type {
+  HighlightCard,
+  ReactionTally,
+} from "#root/services/discord/HighlightCard.ts";
 import {
   findHighlight,
   findOutdated,
@@ -109,7 +111,7 @@ async function findTenorImage(content: string): Promise<string | null> {
 
 // ─── The cards ──────────────────────────────────────────────────
 
-function highlightsChannel(client: Client): TextChannel {
+export function highlightsChannel(client: Client): TextChannel {
   return DiscordUtilityService.getChannelById(
     client,
     config.CHANNEL_ID_HIGHLIGHTS!,
@@ -123,11 +125,11 @@ function highlightsChannel(client: Client): TextChannel {
 async function editCard(
   client: Client,
   { highlightMessageId }: StoredPost,
-  embeds: EmbedBuilder[],
+  card: HighlightCard,
 ): Promise<boolean> {
   try {
     const { messages } = highlightsChannel(client);
-    await messages.edit(highlightMessageId, { embeds });
+    await messages.edit(highlightMessageId, card);
     return true;
   } catch (error: unknown) {
     if (!isGone(error)) throw error;
@@ -162,7 +164,7 @@ async function draw(
   const tenorImage = await findTenorImage(message.content);
   // Deleted while it waited or was being read: its deletion is next in line.
   if (isDeleted(message)) return;
-  const embeds = buildHighlightEmbeds({
+  const card = buildHighlightCard({
     message,
     authorName,
     avatarUrl: avatarUrlOf(author, message.member) ?? "",
@@ -172,9 +174,9 @@ async function draw(
   });
 
   let highlightMessageId = existing?.highlightMessageId;
-  const isShown = existing && (await editCard(client, existing, embeds));
+  const isShown = existing && (await editCard(client, existing, card));
   if (!isShown && isHighlight) {
-    highlightMessageId = (await highlightsChannel(client).send({ embeds })).id;
+    highlightMessageId = (await highlightsChannel(client).send(card)).id;
   }
   await saveHighlight({
     messageId: message.id,
@@ -228,7 +230,7 @@ export async function removeCard(
 }
 
 /** The message as Discord has it now, or null when it can be read no more. */
-async function readSource(
+export async function readSource(
   client: Client,
   { messageId, channelId }: StoredPost,
 ): Promise<Message | null> {

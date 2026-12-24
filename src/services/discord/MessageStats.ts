@@ -35,7 +35,16 @@ export function formatTimeBlock(block: number): string {
 
 /** "1 message", "2 messages" */
 export function countMessages(count: number): string {
-  return `${count} ${count === 1 ? "message" : "messages"}`;
+  return `${count.toLocaleString("en-US")} ${count === 1 ? "message" : "messages"}`;
+}
+
+/** "Dec 23, 2018 to today": a period that ends now, on Pacific days. */
+export function formatSince(start: Date): string {
+  const day = start.toLocaleDateString("en-US", {
+    dateStyle: "medium",
+    timeZone: TIMEZONE,
+  });
+  return `${day} to today`;
 }
 
 /** Messages in the archive that are not deleted, from counts Mongo keeps. */

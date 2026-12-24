@@ -8,7 +8,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { Client, Events, GuildMemberFlags, Partials } from "discord.js";
-import type { GuildMember } from "discord.js";
+import type { ButtonInteraction, GuildMember } from "discord.js";
 import { createFakeDb } from "#root/services/__tests__/support/fakeMongo.ts";
 
 const db = createFakeDb();
@@ -16,8 +16,14 @@ vi.mock("#root/services/MongoService.ts", () => ({
   default: { getDb: () => db },
 }));
 
-const { default: BirthdayOnboarding } =
+vi.mock("#root/config.ts", () => ({
+  default: { GUILD_ID_PRIMARY: "1", ROLE_ID_BIRTHDAY_MONTH: "role" },
+}));
+
+const { default: BirthdayOnboarding, buildWelcome } =
   await import("#root/services/discord/BirthdayOnboarding.ts");
+const { default: ButtonRouter } =
+  await import("#root/services/discord/ButtonRouter.ts");
 
 const HOUR = 60 * 60_000;
 const NOW = Date.parse("2026-12-24T10:00:00Z");
@@ -158,5 +164,77 @@ describe("sendBirthdayPrompt", () => {
     const { member, send } = makeMember();
     await BirthdayOnboarding.sendBirthdayPrompt(client, member);
     expect(send).not.toHaveBeenCalled();
+  });
+});
+
+describe("the welcome message", () => {
+  const roles = { add: vi.fn(), remove: vi.fn(), cache: new Map() };
+  const guild = {
+    id: "1",
+    name: "Test Guild",
+    systemChannelId: "5",
+    iconURL: () => "https://cdn.test/icon.png",
+    members: { fetch: async () => ({ user: { username: "member" }, roles }) },
+  };
+  const client = {
+    guilds: { cache: new Map([["1", guild]]) },
+  } as unknown as Client;
+
+  type Welcome = ReturnType<typeof buildWelcome>;
+  const read = ({ embeds, components }: Welcome) => {
+    const [menuRow, buttonRow] = components.map((row) => row.toJSON());
+    const [menu] = menuRow.components as { options: { default: boolean }[] }[];
+    return {
+      asks: embeds[0].toJSON().fields![0].name,
+      picked: menu.options.findIndex((option) => option.default) + 1,
+      buttons: buttonRow.components as { label: string; url?: string }[],
+    };
+  };
+
+  /** What the message says after this press of a button or menu choice. */
+  async function answer(customId: string, values?: string[]) {
+    const update = vi.fn(async (_welcome: Welcome) => {});
+    const user = { id: "2", username: "member" };
+    const interaction = { customId, values, user, update };
+    const press = interaction as unknown as ButtonInteraction;
+    expect(await ButtonRouter.dispatch(client, press)).toBe(true);
+    expect(update).toHaveBeenCalledTimes(1);
+    return read(update.mock.calls[0][0]);
+  }
+
+  it("asks for a month, and leads to the server", () => {
+    const { asks, picked, buttons } = read(buildWelcome(guild as never));
+    expect(asks).toBe("What month is your birthday?");
+    expect(picked).toBe(0);
+    expect(buttons.map(({ label }) => label)).toEqual([
+      "Say hello in the server",
+      "No thanks",
+    ]);
+    expect(buttons[0].url).toBe("https://discord.com/channels/1/5");
+  });
+
+  it.each([
+    ["the menu", "birthday-pick", ["12"]],
+    ["a button of an older message", "birthday-month-12", undefined],
+  ])("keeps the month picked from %s", async (_name, id, values) => {
+    roles.add.mockClear();
+    const { asks, picked, buttons } = await answer(id, values);
+    expect(asks).toContain("December");
+    expect(picked).toBe(12);
+    expect(buttons).toHaveLength(1);
+    expect(db.collection("UserBirthdays").documents).toMatchObject([
+      { userId: "2", month: "December", monthNumber: 12 },
+    ]);
+    expect(roles.add).toHaveBeenCalledWith("role");
+  });
+
+  it("remembers a no, and leaves the menu for later", async () => {
+    const { asks, buttons } = await answer("birthday-no-thanks");
+    expect(asks).toBe("No birthday, then");
+    expect(buttons).toHaveLength(1);
+    expect(db.collection("WelcomeMessages").documents).toMatchObject([
+      { _id: "2", declinedAt: new Date(NOW) },
+    ]);
+    expect(db.collection("UserBirthdays").documents).toEqual([]);
   });
 });

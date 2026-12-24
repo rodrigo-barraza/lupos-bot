@@ -2,12 +2,13 @@
 // BirthdayOnboarding — DM month-picker for new members
 // ============================================================
 // When a new member finishes onboarding in the primary guild, Lupos
-// DMs them a one-time prompt with 12 month buttons, noted in the
-// "WelcomeMessages" collection so nobody ever gets it twice. Their
+// DMs them a one-time prompt with a menu of months, noted in the
+// "WelcomeMessages" collection so nobody ever gets it twice; so is a
+// "No thanks". Their
 // pick is stored in the "UserBirthdays" Mongo collection (keyed by Discord user id)
 // and BirthdayJob unions it with the hardcoded birthdays array to
 // assign the birthday role each month. Users can change their
-// answer anytime by clicking a different month — the handler
+// answer anytime by picking a different month — the handler
 // simply upserts and re-renders. This is the ONLY DM surface the
 // bot has: conversational DMs are ignored in processMessage.
 // ============================================================
@@ -18,8 +19,15 @@ import {
   ButtonBuilder,
   ButtonStyle,
   GuildMemberFlags,
+  StringSelectMenuBuilder,
 } from "discord.js";
-import type { ButtonInteraction, Client, GuildMember } from "discord.js";
+import type {
+  ButtonInteraction,
+  Client,
+  Guild,
+  GuildMember,
+  StringSelectMenuInteraction,
+} from "discord.js";
 
 import config from "#root/config.ts";
 import { MONGO_DB_NAME } from "#root/constants.ts";
@@ -43,16 +51,17 @@ export const MONTHS = [
   "December",
 ];
 
+/** The month buttons of the messages sent before there was a menu. */
 export const BIRTHDAY_BUTTON_PREFIX = "birthday-month-";
+export const BIRTHDAY_MENU_ID = "birthday-pick";
+export const BIRTHDAY_DECLINE_ID = "birthday-no-thanks";
 const COLLECTION_NAME = "UserBirthdays";
 const WELCOME_COLLECTION_NAME = "WelcomeMessages";
 
 /** How long after joining a member still counts as new. */
 const NEW_MEMBER_MS = 24 * 60 * 60 * 1000;
 
-// Whitemane guild emoji used to brand the DM (renders in embed
-// descriptions only — Discord doesn't render custom emojis in titles).
-const WHITEMANE_EMOJI = "<:whitemanejudge:880889135555047424>";
+const GOLD = 0xf1c40f;
 
 // Discord API error: "Cannot send messages to this user" (DMs closed)
 const ERROR_CODE_DMS_CLOSED = 50007;
@@ -70,6 +79,8 @@ export interface UserBirthdayDocument {
 interface WelcomeMessageDocument {
   _id: string;
   sentAt: Date;
+  /** When they said they would rather not tell their month. */
+  declinedAt?: Date;
 }
 
 function getCollection() {
@@ -132,62 +143,83 @@ async function claimWelcome(userId: string): Promise<boolean> {
   }
 }
 
-/**
- * Build the 12 month buttons (3 rows of 4). The currently stored
- * month renders green so the picker doubles as confirmation.
- */
-export function buildMonthButtonRows(selectedMonthNumber?: number) {
-  const rows: ActionRowBuilder<ButtonBuilder>[] = [];
-  for (let rowIndex = 0; rowIndex < 3; rowIndex++) {
-    const row = new ActionRowBuilder<ButtonBuilder>();
-    for (let columnIndex = 0; columnIndex < 4; columnIndex++) {
-      const monthNumber = rowIndex * 4 + columnIndex + 1;
-      row.addComponents(
-        new ButtonBuilder()
-          .setLabel(MONTHS[monthNumber - 1])
-          .setCustomId(`${BIRTHDAY_BUTTON_PREFIX}${monthNumber}`)
-          .setStyle(
-            monthNumber === selectedMonthNumber
-              ? ButtonStyle.Success
-              : ButtonStyle.Secondary,
-          ),
-      );
-    }
-    rows.push(row);
-  }
-  return rows;
+/** Where a newcomer can say hello: the channel Discord greets them in. */
+function helloUrl(guild: Guild | undefined): string {
+  const server = `https://discord.com/channels/${guild?.id ?? config.GUILD_ID_PRIMARY}`;
+  return guild?.systemChannelId ? `${server}/${guild.systemChannelId}` : server;
 }
 
-function buildPromptEmbed(selectedMonth?: string) {
-  const embed = new EmbedBuilder().setColor("#FFD700");
-  if (selectedMonth) {
-    embed
-      .setTitle(`🎂 ${selectedMonth} — so it is written.`)
-      .setDescription(
-        `${WHITEMANE_EMOJI} When **${selectedMonth}** arrives, the Monastery ` +
-          `bells will ring and you'll receive the **birthday role** — *arise, ` +
-          `my champion*, it's your month to be celebrated across Whitemane.\n\n` +
-          `Picked the wrong one? Just click another month below.`,
-      );
-  } else {
-    embed
-      .setTitle("Welcome to Classic Whitemane!")
-      .setDescription(
-        `${WHITEMANE_EMOJI} So you made it past the Monastery gates — welcome ` +
-          `to **Classic Whitemane**. I'm **Lupos**, the wolf who prowls these ` +
-          `scarlet halls. The Inquisitor runs her Crusade; the pack answers to me.\n\n` +
-          `Tell me your **birthday month**, and when it arrives you'll be ` +
-          `granted the **🎂 birthday role** — your month to rise as the pack's ` +
-          `champion and be celebrated across the server.\n\n` +
-          `Just the month — no year, no date. The Inquisition keeps records; ` +
-          `I don't. Pick below, and change it anytime by clicking another month.`,
-      )
-      .setFooter({
-        text: "Heads up — I don't reply to DMs. Come find me in the server instead.",
-      });
+type Answer = { monthNumber: number } | "declined" | null;
+
+/** What the message says once it is answered; the question until then. */
+function describeAnswer(answer: Answer): { title: string; text: string } {
+  if (answer === null) {
+    return {
+      title: "What month is your birthday?",
+      text: "You wear the 🎂 birthday role for that whole month. Just the month, no day or year.",
+    };
   }
-  return embed;
+  if (answer === "declined") {
+    return {
+      title: "No birthday, then",
+      text: "I won't ask again. The menu stays here if you change your mind.",
+    };
+  }
+  const month = MONTHS[answer.monthNumber - 1];
+  return {
+    title: `🎂 ${month}, got it`,
+    text: `You wear the birthday role all through ${month}. Wrong month? Pick another one.`,
+  };
 }
+
+/** The welcome message, as it stands after `answer`. */
+export function buildWelcome(guild: Guild | undefined, answer: Answer = null) {
+  const { title, text } = describeAnswer(answer);
+  const picked = typeof answer === "object" ? answer?.monthNumber : undefined;
+  const embed = new EmbedBuilder()
+    .setColor(GOLD)
+    .setTitle(`Welcome to ${guild?.name ?? "Classic Whitemane"}`)
+    .setDescription(
+      "I'm **Lupos**, the wolf who prowls these scarlet halls. Talk to me in the server. I don't reply here.",
+    )
+    .setThumbnail(guild?.iconURL({ size: 256 }) ?? null)
+    .addFields({ name: title, value: text });
+
+  const menu = new StringSelectMenuBuilder()
+    .setCustomId(BIRTHDAY_MENU_ID)
+    .setPlaceholder("Pick your month")
+    .addOptions(
+      MONTHS.map((label, index) => ({
+        label,
+        value: String(index + 1),
+        default: index + 1 === picked,
+      })),
+    );
+  const buttons = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setLabel("Say hello in the server")
+      .setStyle(ButtonStyle.Link)
+      .setURL(helloUrl(guild)),
+  );
+  if (answer === null) {
+    buttons.addComponents(
+      new ButtonBuilder()
+        .setLabel("No thanks")
+        .setCustomId(BIRTHDAY_DECLINE_ID)
+        .setStyle(ButtonStyle.Secondary),
+    );
+  }
+  return {
+    embeds: [embed],
+    components: [
+      new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu),
+      buttons,
+    ],
+  };
+}
+
+const primaryGuild = (client: Client) =>
+  client.guilds.cache.get(config.GUILD_ID_PRIMARY ?? "");
 
 /**
  * Immediately add/remove the birthday role after a pick so the user
@@ -295,10 +327,7 @@ const BirthdayOnboarding = {
     }
 
     try {
-      await member.send({
-        embeds: [buildPromptEmbed()],
-        components: buildMonthButtonRows(),
-      });
+      await member.send(buildWelcome(primaryGuild(client)));
       console.log(
         `🎂 [${functionName}] Sent birthday onboarding DM to ${member.user.username}`,
       );
@@ -334,14 +363,13 @@ const BirthdayOnboarding = {
   },
 };
 
-async function handleBirthdayMonthButton(
+/** Keeps the month they picked, from the menu or from an older button. */
+async function saveMonth(
   client: Client,
-  interaction: ButtonInteraction,
+  interaction: ButtonInteraction | StringSelectMenuInteraction,
+  monthNumber: number,
 ) {
-  const functionName = "handleBirthdayMonthButton";
-  const monthNumber = Number(
-    interaction.customId.slice(BIRTHDAY_BUTTON_PREFIX.length),
-  );
+  const functionName = "saveMonth";
   if (!Number.isInteger(monthNumber) || monthNumber < 1 || monthNumber > 12) {
     return;
   }
@@ -381,12 +409,40 @@ async function handleBirthdayMonthButton(
 
   await syncBirthdayRole(client, interaction.user.id, monthNumber);
 
-  await interaction.update({
-    embeds: [buildPromptEmbed(month)],
-    components: buildMonthButtonRows(monthNumber),
-  });
+  await interaction.update(buildWelcome(primaryGuild(client), { monthNumber }));
 }
 
-ButtonRouter.register(BIRTHDAY_BUTTON_PREFIX, handleBirthdayMonthButton);
+/** They would rather not say: noted, and the question goes. */
+async function decline(client: Client, interaction: ButtonInteraction) {
+  await getWelcomeCollection()
+    .updateOne(
+      { _id: interaction.user.id },
+      {
+        $set: { declinedAt: new Date() },
+        $setOnInsert: { sentAt: new Date() },
+      },
+      { upsert: true },
+    )
+    .catch((error: unknown) =>
+      // The welcome itself is on file, and that alone keeps it from
+      // being sent again.
+      console.warn("[BirthdayOnboarding] Could not note a no:", error),
+    );
+  await interaction.update(buildWelcome(primaryGuild(client), "declined"));
+}
+
+ButtonRouter.register(BIRTHDAY_BUTTON_PREFIX, (client, interaction) =>
+  saveMonth(
+    client,
+    interaction,
+    Number(interaction.customId.slice(BIRTHDAY_BUTTON_PREFIX.length)),
+  ),
+);
+ButtonRouter.register<StringSelectMenuInteraction>(
+  BIRTHDAY_MENU_ID,
+  (client, interaction) =>
+    saveMonth(client, interaction, Number(interaction.values[0])),
+);
+ButtonRouter.register(BIRTHDAY_DECLINE_ID, decline);
 
 export default BirthdayOnboarding;

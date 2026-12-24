@@ -38,7 +38,7 @@ const { getHeistCooldownRemaining, recoverHeists } =
 const { settleGold } = await import("../../gold/settlement.ts");
 
 const MINUTE = 60_000;
-const BUYIN = 20;
+const BUYIN = 5;
 const HOARD = 200;
 /** Everything in the guild: the hoard and three members with 100g. */
 const ALL_GOLD = HOARD + 300;
@@ -53,8 +53,7 @@ let bob: FakeMember;
 let carol: FakeMember;
 
 /** Alice's lobby, on the table. */
-const lobby = () =>
-  runCommand(executeHeist, alice, { integers: { buyin: BUYIN } });
+const lobby = () => runCommand(executeHeist, alice, {});
 
 /** Alice and Bob's job, with the first stage on the table. */
 async function job() {
@@ -130,7 +129,7 @@ describe("the lobby", () => {
   });
 
   it("can be opened again after one that was refused", async () => {
-    wallet("11")!.balance = 5;
+    wallet("11")!.balance = BUYIN - 1;
     expect((await lobby()).content).toContain("You need");
     wallet("11")!.balance = 100;
     expect((await lobby()).content).toContain("assembling a crew");

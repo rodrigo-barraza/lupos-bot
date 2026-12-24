@@ -3,7 +3,7 @@
 // ============================================================
 // Supports exactly what the agent-action code uses: equality (null
 // matches missing), $lt/$lte/$gt/$gte/$in/$nin/$ne/$not/$or/$and,
-// $set/$inc/$unset updates, upserts, sort/limit, async-iterable find cursors, and UNIQUE
+// $set/$setOnInsert/$inc/$unset updates, upserts, sort/limit, async-iterable find cursors, and UNIQUE
 // indexes registered through createIndex (so the capped-upsert 11000
 // path is exercised for real). aggregate() only records its pipeline.
 // ============================================================
@@ -124,12 +124,18 @@ function parentOf(document: Document, path: string): [Document, string] {
   return [parent, last];
 }
 
-function applyUpdate(document: Document, update: Document): void {
+function applyUpdate(
+  document: Document,
+  update: Document,
+  { isInsert = false } = {},
+): void {
   for (const [operator, fields] of Object.entries(update)) {
+    if (operator === "$setOnInsert" && !isInsert) continue;
     for (const [path, value] of Object.entries(fields as Document)) {
       const [parent, key] = parentOf(document, path);
-      if (operator === "$set") parent[key] = value;
-      else if (operator === "$unset") delete parent[key];
+      if (operator === "$set" || operator === "$setOnInsert") {
+        parent[key] = value;
+      } else if (operator === "$unset") delete parent[key];
       else if (operator === "$inc") {
         parent[key] = ((parent[key] as number) ?? 0) + (value as number);
       } else throw new Error(`fakeMongo: unsupported update ${operator}`);
@@ -264,7 +270,7 @@ export class FakeCollection {
       if (!key.startsWith("$") && !isOperatorObject(condition))
         created[key] = condition;
     }
-    applyUpdate(created, update);
+    applyUpdate(created, update, { isInsert: true });
     if (this.#violatesUnique(created)) throw duplicateKeyError();
     this.documents.push(created);
     return structuredClone(created);

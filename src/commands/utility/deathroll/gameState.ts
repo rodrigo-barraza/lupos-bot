@@ -32,7 +32,8 @@ import {
 import {
   buildDoubleOrNothingRow,
   buildRollRow,
-  formatGameMessage,
+  formatGameOverMessage,
+  formatTurnMessage,
 } from "./render.ts";
 import { payGame, persistGameSnapshot, refundGame } from "./persistence.ts";
 import {
@@ -95,6 +96,17 @@ function stopCollector(gameId: string) {
 
 function otherPlayer(game: GameState, userId: string) {
   return userId === game.initiator ? (game.opponent as string) : game.initiator;
+}
+
+/**
+ * Makes the first roll of a game, for whichever player a coin picks: from a
+ * small number the one who rolls first loses more often than not.
+ */
+function openGame(game: GameState): GameRoll {
+  const isOpponent = Math.random() < 0.5;
+  return isOpponent
+    ? takeTurn(game, game.opponent as string, game.opponentName)
+    : takeTurn(game, game.initiator, game.initiatorName);
 }
 
 /**
@@ -296,14 +308,7 @@ async function showRoll(
     game.opponent as string,
   );
   const message = await postGameMessage(buttonInteraction, {
-    content: formatGameMessage(
-      game,
-      roll.roll,
-      roll.username,
-      roll.userId,
-      false,
-      stats,
-    ),
+    content: formatTurnMessage(game, stats),
     components: buildRollRow(gameId, roll.roll),
     allowedMentions: { users: [game.currentTurn as string] },
   });
@@ -350,14 +355,7 @@ async function showGameOver(
     buildEndGameData(guild.id, game, winnerId, loserId),
   ]);
   const message = await postGameMessage(buttonInteraction, {
-    content: formatGameMessage(
-      game,
-      roll.roll,
-      roll.username,
-      loserId,
-      true,
-      endGameData,
-    ),
+    content: formatGameOverMessage(game, { winnerId, loserId }, endGameData),
     components: buildDoubleOrNothingRow(game, winnerId, loserId),
     allowedMentions: { users: [winnerId] },
   });
@@ -486,7 +484,7 @@ function canBeTimedOut(member: GuildMember | null): member is GuildMember {
 
 /**
  * Starts the rematch in place of the first result: same game, same stakes,
- * doubled timeout, the winner rolling first. Resolves with false when it
+ * doubled timeout, a coin deciding who rolls first. Resolves with false when it
  * cannot be played. The snapshot keeps the first result until the rematch
  * is on the board, and replaces it in one write.
  */
@@ -518,7 +516,7 @@ async function startDoubleOrNothing(
     opponentName: winner.user.username,
     targetUserId: winnerId,
     currentNumber: game.startingNumber,
-    currentTurn: winnerId,
+    currentTurn: null,
     messageId: buttonInteraction.message.id,
     channelId: buttonInteraction.channelId,
     startingNumber: game.startingNumber,
@@ -533,7 +531,7 @@ async function startDoubleOrNothing(
     h2h: await fetchHeadToHead(guild.id, loserId, winnerId),
   };
   activeGames.set(gameId, rematch);
-  const roll = takeTurn(rematch, winnerId, winner.user.username);
+  const roll = openGame(rematch);
 
   await updateClicked(buttonInteraction, {
     content: agreement,
@@ -761,13 +759,12 @@ async function handleEngageButton(
   stopCollector(gameId);
   game.opponent = userId;
   game.opponentName = username;
-  game.currentTurn = userId;
   game.h2h = await fetchHeadToHead(
     buttonInteraction.guild!.id,
     game.initiator,
     userId,
   );
-  const roll = takeTurn(game, userId, username);
+  const roll = openGame(game);
 
   await buttonInteraction.deferUpdate().catch(() => {});
   await buttonInteraction.message.delete().catch(() => {});

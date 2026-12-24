@@ -171,6 +171,7 @@ export function makeMember(options: FakeMemberOptions = {}) {
     user: {
       id,
       username: options.username ?? `user-${id.slice(-2)}`,
+      displayName: options.username ?? `user-${id.slice(-2)}`,
       bot: false,
     },
     nickname: options.nickname ?? null,

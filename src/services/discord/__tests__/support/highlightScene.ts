@@ -63,6 +63,7 @@ export const highlights = {
   send: vi.fn(),
   edit: vi.fn(),
   delete: vi.fn(),
+  fetch: vi.fn(),
 };
 export const grantHighlightBonus = vi.fn();
 export const syncReactionsToMongo = vi.fn();
@@ -90,7 +91,11 @@ vi.mock("#root/services/DiscordUtilityService.ts", async (importOriginal) => ({
     syncReactionsToMongo,
     getChannelById: () => ({
       send: highlights.send,
-      messages: { edit: highlights.edit, delete: highlights.delete },
+      messages: {
+        edit: highlights.edit,
+        delete: highlights.delete,
+        fetch: highlights.fetch,
+      },
     }),
     getDisplayNameFromUserOrMember: () => "Ana",
   },
@@ -233,6 +238,7 @@ export function media(...files: [name: string, contentType?: string][]) {
 export const emptyMedia = () => ({
   attachments: media(),
   stickers: new Collection<string, object>(),
+  messageSnapshots: new Collection<string, object>(),
 });
 
 /** The message of the test that runs. */
@@ -330,6 +336,18 @@ export function field(embed: APIEmbed, name: string): string | undefined {
   return embed.fields?.find((candidate) => candidate.name === name)?.value;
 }
 
+/** Each emoji with its count, then on a line of its own how many people. */
+export function reactionsOf(card: APIEmbed): string | undefined {
+  const tally = card.fields?.find(({ name }) => name.endsWith(" reacted"));
+  if (!tally) return undefined;
+  return `${tally.value.replace("\u200b", "")}\n${tally.name}`.trim();
+}
+
+/** What the card says its message answers. */
+export function quoteIn(card: APIEmbed): string | undefined {
+  return /^-# Replying to Ana: (.*)$/m.exec(card.description ?? "")?.[1];
+}
+
 /** Starts the bot, or starts it again. */
 export let start = () => {};
 
@@ -357,6 +375,7 @@ export function useHighlightScene(listen: (client: Client) => void = () => {}) {
     highlights.send.mockReset().mockResolvedValue({ id: "900" });
     highlights.edit.mockReset();
     highlights.delete.mockReset();
+    highlights.fetch.mockReset();
     for (const level of ["log", "warn", "error"] as const) {
       vi.spyOn(console, level)
         .mockReset()

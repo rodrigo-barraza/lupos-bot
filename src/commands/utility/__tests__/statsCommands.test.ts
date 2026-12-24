@@ -252,51 +252,46 @@ describe("/mentions", () => {
 });
 
 describe("/heatmap", () => {
+  const cell = (overrides: Row = {}): Row => ({
+    year: 2026,
+    month: 3,
+    day: 1,
+    block: 41,
+    count: 48,
+    firstTimestamp: Date.now() - DAY / 2,
+    ...overrides,
+  });
   beforeEach(() => {
+    archive.rows = [cell()];
+  });
+
+  it("says how much, when most, and what was counted", async () => {
     archive.rows = [
-      {
-        year: 2026,
-        month: 3,
-        day: 1,
-        block: 41,
-        count: 48,
-        firstTimestamp: Date.now() - DAY / 2,
-      },
+      cell({ block: 42, count: 30 }),
+      cell({ block: 43, count: 30 }),
+      cell({ block: 10, count: 1000 / 25 }),
     ];
-  });
-
-  it("averages over a chosen period whole, and over the lifetime from the join", async () => {
-    const average = "📊 Average Messages/Hour";
-    expect(fieldsOf(await run("heatmap", { days: 2 }))[average]).toBe("1.00");
-    expect(fieldsOf(await run("heatmap"))[average]).toBe("2.00");
-  });
-
-  it.each([
-    ["47 hours when the clocks went forward", "2026-03-09T19:00Z", 47],
-    ["49 hours when they went back", "2026-11-02T20:00Z", 49],
-  ])("two days are %s", async (_name, now, hours) => {
-    vi.setSystemTime(new Date(now));
-    archive.rows[0].count = hours * 3;
-    const fields = fieldsOf(await run("heatmap", { days: 2 }));
-    expect(fields["📊 Average Messages/Hour"]).toBe("3.00");
-  });
-
-  it("names only half hours somebody wrote in", async () => {
-    const fields = fieldsOf(await run("heatmap"));
-    expect(fields["⏰ Most Active Times"]).toBe("8:30 PM");
-    expect(fields["🔥 Peak Activity"]).toBe("Tuesday at 8:30 PM (48 messages)");
+    const reply = await run("heatmap", { days: 2 });
+    const { title, description, footer } = reply.embeds![0].data;
+    expect(title).toBe("When ana chats");
+    // Two half hours together outdo the busiest one.
+    expect(description).toBe("**100 messages**, most on Tuesdays around 9 pm");
+    expect(footer?.text).toBe(
+      "Pacific Time · all public channels · Jun 13, 2026 to today",
+    );
   });
 
   describe("the picture", () => {
     type Shape = Record<string, string>;
-    const GRAY = "#23272A";
+    const GRAY = "#303238";
+    const WEEK = 7 * 24;
 
-    /** The shapes drawn, in order, and the size of the picture. */
+    /** The shapes drawn, in order, and the size they are laid out in. */
     async function readPicture() {
       await run("heatmap");
-      const [html, { height }] = draw.mock.calls.at(-1) as [
+      const [html, size] = draw.mock.calls.at(-1) as [
         string,
-        { height: number },
+        { width: number; height: number },
       ];
       const shapesOf = (tag: string): Shape[] =>
         [...html.matchAll(new RegExp(`<${tag} ([^>]*?)/?>([^<]*)`, "g"))].map(
@@ -309,12 +304,11 @@ describe("/heatmap", () => {
             ),
           }),
         );
-      const surface = /background: (#\w{6})/.exec(html)?.[1] ?? "";
       return {
         boxes: shapesOf("rect"),
         texts: shapesOf("text"),
-        surface,
-        height,
+        surface: /background: (#\w{6})/.exec(html)?.[1] ?? "",
+        height: (400 * size.height) / size.width,
       };
     }
 
@@ -323,13 +317,13 @@ describe("/heatmap", () => {
       texts.find((candidate) => candidate.text === text)!;
 
     it("names the hour and the day of a cell where the cell stands", async () => {
-      archive.rows[0].block = 40;
+      archive.rows = [cell({ block: 37 })];
       const { boxes, texts } = await readPicture();
-      const cell = boxes.find(({ fill }) => fill !== GRAY)!;
-      expect(find(texts, "8 PM").x).toBe(cell.x);
-      const row = Number(find(texts, "Tuesday").y);
-      expect(row).toBeGreaterThan(Number(cell.y));
-      expect(row).toBeLessThan(bottomOf(cell));
+      const drawn = boxes.find(({ fill }) => fill !== GRAY)!;
+      expect(Number(find(texts, "6 pm").x)).toBeCloseTo(Number(drawn.x), 0);
+      const row = Number(find(texts, "Tue").y);
+      expect(row).toBeGreaterThan(Number(drawn.y));
+      expect(row).toBeLessThan(bottomOf(drawn));
     });
 
     it("can be read on any page: every word stands out from its own surface", async () => {
@@ -342,43 +336,51 @@ describe("/heatmap", () => {
         return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
       };
       const { texts, surface } = await readPicture();
-      expect(texts.length).toBeGreaterThan(40);
+      expect(texts.length).toBeGreaterThan(14);
       for (const { fill } of texts) {
         const contrast = (luminance(fill) + 0.05) / (luminance(surface) + 0.05);
         expect(contrast).toBeGreaterThan(7);
       }
     });
 
-    it("explains the gray of an empty cell, apart from the colors' scale", async () => {
-      const { boxes, texts } = await readPicture();
-      const scale = boxes.findIndex(({ fill }) => fill === "url(#scale)");
-      const key = boxes[scale - 1];
-      expect(boxes[1].fill).toBe(GRAY);
-      expect(key.fill).toBe(GRAY);
-      const legend = texts.filter(
-        ({ y }) => Number(y) > Number(key.y) && Number(y) < bottomOf(key),
+    it("gives every color in the grid a place in the legend, zero too", async () => {
+      archive.rows = [1, 3, 9, 27, 81, 2430].map((count, day) =>
+        cell({ count, day }),
       );
-      expect(legend.map(({ text }) => text)).toEqual([
-        "Messages",
-        "0",
-        "1",
-        "48",
-      ]);
+      const { boxes, texts } = await readPicture();
+      const used = new Set(boxes.slice(0, WEEK).map(({ fill }) => fill));
+      // After the cells and the ring around the busiest one.
+      const keys = boxes
+        .slice(WEEK + 1)
+        .filter(({ width, height }) => width === height)
+        .map(({ fill }) => fill);
+      expect(new Set(keys).size).toBe(keys.length);
+      expect(keys[0]).toBe(GRAY);
+      for (const color of used) expect(keys).toContain(color);
+      expect(find(texts, "0")).toBeDefined();
     });
 
-    it("keeps the legends clear of the grids, and is as high as it needs", async () => {
-      const oneYear = await readPicture();
-      const { boxes, texts, height } = oneYear;
-      const words = texts.filter(({ text }) => text === "Messages");
-      const legendTop = Number(words[0].y) - 28;
-      const week = boxes.slice(0, 7 * 48);
-      expect(Math.max(...week.map(bottomOf))).toBeLessThan(legendTop);
+    it("keeps large numbers inside the picture", async () => {
+      archive.rows = Array.from({ length: 100 }, (_, index) =>
+        cell({ day: index % 7, block: index % 48, count: 9999 * index + 1 }),
+      );
+      const { texts } = await readPicture();
+      for (const { x, text, "text-anchor": anchor } of texts) {
+        if (anchor === "end") continue;
+        expect(Number(x) + text.length * 6.7).toBeLessThan(400);
+      }
+    });
 
-      const lowest = Math.max(...boxes.map(bottomOf));
-      expect(height).toBeGreaterThan(lowest);
-      expect(height).toBeLessThan(lowest + 40);
-      archive.rows.push({ ...archive.rows[0], year: 2024 });
-      expect((await readPicture()).height).toBeGreaterThan(height);
+    it("keeps one busy month from flattening the others", async () => {
+      archive.rows = [
+        cell({ month: 1, count: 100 }),
+        cell({ month: 2, count: 90 }),
+        cell({ month: 3, count: 5000 }),
+      ];
+      const { boxes, texts } = await readPicture();
+      const bars = boxes.slice(-4, -1).map(({ height }) => Number(height));
+      expect(bars[0]).toBeGreaterThan(bars[2] / 2);
+      expect(find(texts, "most in Mar 2026: 5,000")).toBeDefined();
     });
   });
 
@@ -387,8 +389,9 @@ describe("/heatmap", () => {
     const reply = await run("heatmap");
     expect(reply.files).toEqual([]);
     expect(reply.embeds?.[0].data.image?.url).toBeUndefined();
-    expect(reply.embeds?.[0].data.description).toContain("could not be drawn");
-    expect(fieldsOf(reply)["💬 Total Messages"]).toBe("48");
+    expect(reply.embeds?.[0].data.description).toMatch(
+      /48 messages[^]*could not be drawn/,
+    );
   });
 });
 
@@ -403,7 +406,10 @@ describe("/wordcloud", () => {
     say(MANY, `${MANY} apple`, "!play something", "https://a.test/link", "ok");
     const reply = await run("wordcloud", { days: 7 });
     expect(reply.files).toHaveLength(1);
-    expect(reply.content).toMatch(/^.*\nBased on 2 messages from \w+ \d+, /);
+    const { title, description, footer } = reply.embeds![0].data;
+    expect(title).toBe("What ana talks about");
+    expect(description).toMatch(/^\*\*apple\*\* 3 · \*\*banana\*\* 2 · /);
+    expect(footer?.text).toMatch(/^2 messages · all public channels · Jun 8/);
     const [html] = draw.mock.calls[0] as [string];
     expect(html).toContain(".font(font)");
     expect(html).toContain(".fontWeight('bold')");
@@ -416,15 +422,16 @@ describe("/wordcloud", () => {
     say("pizza pizza tonight");
     const reply = await run("wordcloud");
     expect(draw).not.toHaveBeenCalled();
-    expect(reply.files).toBeUndefined();
-    expect(reply.content).toContain("Based on 1 message from");
-    expect(reply.content).toContain("pizza ×2, tonight ×1");
+    expect(reply.files).toEqual([]);
+    expect(reply.embeds?.[0].data.footer?.text).toMatch(/^1 message · /);
+    expect(reply.embeds?.[0].data.description).toBe("pizza ×2, tonight ×1");
   });
 
   it("names them when the picture cannot be drawn, too", async () => {
     say(MANY);
     draw.mockResolvedValue(null);
-    expect((await run("wordcloud")).content).toContain("apple ×1, banana ×1");
+    const reply = await run("wordcloud");
+    expect(reply.embeds?.[0].data.description).toContain("apple ×1, banana ×1");
   });
 
   it("draws words in any script, with a font that has their letters", async () => {
@@ -443,18 +450,27 @@ describe("/wordcloud", () => {
 describe("sizeWords", () => {
   const words = (...values: number[]) =>
     values.map((value, index) => ({ text: `word${index}`, value }));
+  const sizes = (...args: Parameters<typeof sizeWords>) =>
+    sizeWords(...args).map(({ size }) => size);
 
   it("gives words used equally often one size, smaller the more there are", () => {
-    const few = sizeWords(words(3, 3)).map(({ size }) => size);
-    const many = sizeWords(words(...Array<number>(150).fill(1)));
-    expect(few).toEqual([58, 58]);
-    expect(new Set(many.map(({ size }) => size)).size).toBe(1);
-    expect(many[0].size).toBeGreaterThan(16);
-    expect(many[0].size).toBeLessThan(58);
+    const [first, second] = sizes(words(3, 3));
+    const many = new Set(sizes(words(...Array<number>(80).fill(1))));
+    expect(first).toBe(second);
+    expect(many.size).toBe(1);
+    expect([...many][0]).toBeLessThan(first);
   });
 
-  it("spans the whole range otherwise", () => {
-    const [most, middle, least] = sizeWords(words(100, 10, 1));
-    expect([most.size, middle.size, least.size]).toEqual([100, 58, 16]);
+  it("spans the whole range otherwise, a word's area saying how often", () => {
+    const [most, middle, least] = sizes(words(100, 25, 0));
+    expect([most, middle, least]).toEqual([180, 111, 42]);
+  });
+
+  it("keeps a long word narrower than the picture", () => {
+    const [size] = sizes([
+      { text: "a".repeat(34), value: 9 },
+      { text: "short", value: 1 },
+    ]);
+    expect(size * 34 * 0.6).toBeLessThan(1200);
   });
 });

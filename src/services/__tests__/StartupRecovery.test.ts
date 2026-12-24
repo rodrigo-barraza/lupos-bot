@@ -166,6 +166,7 @@ describe("a command that fails half-way", () => {
       commandName: "shock",
       user: { id: "2", username: "member" },
       isButton: () => false,
+      isStringSelectMenu: () => false,
       isChatInputCommand: () => true,
       isMessageContextMenuCommand: () => false,
       reply,

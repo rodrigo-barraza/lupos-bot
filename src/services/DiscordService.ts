@@ -1789,7 +1789,7 @@ async function luposOnInteractionCreate(
   interaction: Interaction,
 ) {
   const functionName = "luposOnInteractionCreate";
-  if (interaction.isButton()) {
+  if (interaction.isButton() || interaction.isStringSelectMenu()) {
     await ButtonRouter.dispatch(client, interaction);
   } else if (interaction.isChatInputCommand()) {
     console.log(
