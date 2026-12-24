@@ -143,7 +143,7 @@ async function buildPickerSections(guild: Guild) {
   return { classes, factions, videogames };
 }
 
-export async function generateRolesEmbedMessage(client: Client) {
+async function refreshRolePickers(client: Client) {
   // get the original message and edit it to show the new role count on the button
   // re-render the buttons with the new role count
   const guildId = config.GUILD_ID_PRIMARY;
@@ -236,6 +236,18 @@ export async function generateRolesEmbedMessage(client: Client) {
         components: videogames.rows,
       });
     return;
+  }
+}
+
+/**
+ * Bring the role pickers up to date. A failure is only logged: startup and
+ * onboarding wait for this, and neither may stop at a stale number.
+ */
+export async function generateRolesEmbedMessage(client: Client): Promise<void> {
+  try {
+    await refreshRolePickers(client);
+  } catch (error: unknown) {
+    console.error("❌ [RolePicker] Role pickers not refreshed:", error);
   }
 }
 

@@ -1937,10 +1937,7 @@ async function luposOnGuildMemberUpdate(
     console.log(
       ...LogFormatter.memberUpdateOnboardingComplete(functionName, newMember),
     );
-    // Only refreshes the counts on the role buttons, so it never stops the rest
-    await generateRolesEmbedMessage(client).catch((error: unknown) =>
-      console.error(`[${functionName}] Role picker not refreshed:`, error),
-    );
+    await generateRolesEmbedMessage(client);
   } else if (!oldMember.partial || !BirthdayOnboarding.isFinished(newMember)) {
     return;
   }

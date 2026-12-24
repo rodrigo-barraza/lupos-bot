@@ -134,13 +134,6 @@ describe("member update", () => {
     expect(sendBirthdayPrompt).not.toHaveBeenCalled();
   });
 
-  it("still checks and welcomes when the role picker cannot be refreshed", async () => {
-    refreshRolePicker.mockRejectedValue(new Error("no network"));
-    await update(makeMember({ finished: false }), makeMember());
-    expect(kickIfTooNew).toHaveBeenCalledTimes(1);
-    expect(sendBirthdayPrompt).toHaveBeenCalledTimes(1);
-  });
-
   it("does not welcome someone it kicks", async () => {
     kickIfTooNew.mockResolvedValue(true);
     await update(makeMember({ finished: false }), makeMember());
