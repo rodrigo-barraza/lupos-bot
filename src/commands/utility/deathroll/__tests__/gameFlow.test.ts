@@ -358,6 +358,8 @@ describe("a free deathroll", () => {
     expect(history()).toHaveLength(2);
     const winners = history().map(({ winnerId }) => winnerId);
     expect(winners).toEqual(["13", "11"]);
+    const loser = stats.documents.find(({ userId }) => userId === "12")!;
+    expect(loser.currentStreak).toBe(-2);
     expect(ledger("deathroll_win")).toHaveLength(2);
   });
 });
