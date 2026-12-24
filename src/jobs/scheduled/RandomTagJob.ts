@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
-import AIService from "#root/services/AIService.ts";
 import PrismService from "#root/services/PrismService.ts";
 import { MessageConstant } from "#root/constants.ts";
 import config from "#root/config.ts";
