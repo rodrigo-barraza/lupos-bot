@@ -129,6 +129,7 @@ import BoundedMap from "#root/utilities/BoundedMap.ts";
 import { commandFor, isMessageCommand } from "#root/commands/types.ts";
 import type { RegisteredCommand } from "#root/commands/types.ts";
 import ReactionHighlights from "#root/services/discord/ReactionHighlights.ts";
+import DeletedThreads from "#root/services/discord/DeletedThreads.ts";
 import PresenceTracker from "#root/services/discord/PresenceTracker.ts";
 import { deleteIfLaugh } from "#root/services/discord/LaughOnlyMessages.ts";
 import LaughOnlyAutoMod from "#root/services/discord/LaughOnlyAutoMod.ts";
@@ -2209,6 +2210,7 @@ const DiscordService = {
     ];
     const interactionEvents: [string, ...unknown[]][] = [
       ["onEventsOf", mongo, ReactionHighlights],
+      ["onEventsOf", mongo, DeletedThreads],
       ["onEventInteractionCreate", mongo, luposOnInteractionCreate],
       ["onEventMessageDelete", mongo, luposOnMessageDelete],
       ["onEventPresenceUpdate", luposOnPresenceUpdate],

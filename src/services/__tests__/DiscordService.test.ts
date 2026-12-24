@@ -92,6 +92,9 @@ vi.mock("../AccountGuardService", () => ({
 vi.mock("../discord/ReactionHighlights", () => ({
   default: {},
 }));
+vi.mock("../discord/DeletedThreads", () => ({
+  default: {},
+}));
 
 // ── Jobs ─────────────────────────────────────────────────────────────────────
 vi.mock("../../jobs/scheduled/BirthdayJob", () => ({
