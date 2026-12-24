@@ -1,5 +1,5 @@
 import sharp from "sharp";
-import { MILLISECONDS_PER_DAY } from "@rodrigo-barraza/utilities-library";
+import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 
 // ─── Types ──────────────────────────────────────────────────────
 
@@ -120,34 +120,26 @@ async function overlayCountdownNumber({
  * Calculate the number of calendar days remaining until the target date.
  * Returns 0 if the target date is today or in the past.
  *
- * Both ends are LOCAL midnights, so a span that crosses a daylight-saving
- * change is a whole number of days plus or minus one hour. Rounding to the
- * nearest day absorbs that hour; a ceiling counted the autumn hour as a
- * whole extra day (Sept 12 → Nov 4 read 54 instead of 53).
+ * Both ends are days in the bot's timezone, whatever zone the process runs
+ * in, and are counted as dates: midnights a daylight-saving change apart
+ * are not a whole number of days.
  */
 function calculateDaysUntilTarget(targetDate: Date): number {
-  const now = new Date();
-  const todayMidnight = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate(),
-  );
-  const targetMidnight = new Date(
-    targetDate.getFullYear(),
-    targetDate.getMonth(),
-    targetDate.getDate(),
-  );
-  const differenceMilliseconds =
-    targetMidnight.getTime() - todayMidnight.getTime();
-  return Math.max(0, Math.round(differenceMilliseconds / MILLISECONDS_PER_DAY));
+  const today = TemporalHelpers.fromMillis(Date.now()).toPlainDate();
+  const target = TemporalHelpers.fromJSDate(targetDate).toPlainDate();
+  return Math.max(0, today.until(target).days);
 }
 
 /**
- * Parse a YYYY-MM-DD date string into a Date object.
+ * Parse a YYYY-MM-DD date string into the start of that day in the bot's
+ * timezone. Noon UTC falls on the same date there.
  */
 function parseTargetDateString(dateString: string): Date {
   const [year, month, day] = dateString.split("-").map(Number);
-  return new Date(year, month - 1, day);
+  const startOfDay = TemporalHelpers.fromMillis(
+    Date.UTC(year, month - 1, day, 12),
+  ).startOfDay();
+  return new Date(startOfDay.epochMilliseconds);
 }
 
 export {

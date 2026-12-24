@@ -48,7 +48,7 @@ describe("CountdownIconOverlay", () => {
       expect(daysRemaining).toBeLessThanOrEqual(366);
     });
 
-    describe("across a daylight-saving change", () => {
+    describe("across a daylight-saving change or another timezone", () => {
       const originalTimezone = process.env.TZ;
 
       afterEach(() => {
@@ -72,6 +72,16 @@ describe("CountdownIconOverlay", () => {
         vi.useFakeTimers();
         vi.setSystemTime(new Date(2026, 2, 7, 12, 0, 0));
         expect(calculateDaysUntilTarget(parseTargetDateString("2026-03-10"))).toBe(3);
+      });
+
+      it("counts the bot's days, not those of the machine it runs on", () => {
+        // Half an hour before midnight in Los Angeles, tomorrow in Tokyo.
+        process.env.TZ = "Asia/Tokyo";
+        vi.useFakeTimers();
+        vi.setSystemTime("2026-12-24T07:30:00Z");
+        const target = parseTargetDateString("2026-12-24");
+        expect(target.toISOString()).toBe("2026-12-24T08:00:00.000Z");
+        expect(calculateDaysUntilTarget(target)).toBe(1);
       });
     });
   });
