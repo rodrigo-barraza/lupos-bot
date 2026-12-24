@@ -1,17 +1,8 @@
-import {
-  SlashCommandBuilder,
-  EmbedBuilder,
-  ActionRowBuilder,
-  ButtonBuilder,
-  ButtonStyle,
-  Collection,
-} from "discord.js";
+import { SlashCommandBuilder } from "discord.js";
 import type {
   ChatInputCommandInteraction,
-  ButtonInteraction,
   Guild,
   SlashCommandIntegerOption,
-  MessageComponentInteraction,
 } from "discord.js";
 import type { Document } from "mongodb";
 import {
@@ -20,78 +11,16 @@ import {
   resolvePeriod,
   shuffleArray,
 } from "./commandUtils.ts";
-import { WRONG_GUESS_ROASTS } from "../../constants/GuessWhoConstants.ts";
 import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
 import { computeVisibleChannels } from "#root/services/discord/ChannelVisibility.ts";
-import { replyPrivately } from "./deathroll/posting.ts";
-import { payFromHouse } from "./gold/goldEscrow.ts";
-import { GUESSWHO_CORRECT_GOLD } from "./gold/goldMath.ts";
-
-interface GuessOption {
-  userId: string;
-  displayName: string;
-  isCorrect: boolean;
-}
-
-interface GuessData {
-  guessedUserId: string;
-  isCorrect: boolean;
-  guessedName: string;
-  pointsChange: number;
-  /** The player's total right after this guess. */
-  score: number;
-}
+import { playRound } from "./guesswhoRound.ts";
+import type { GuessOption } from "./guesswhoRound.ts";
 
 /** The channels and threads whose messages may be repeated in public. */
 function publicChannelIds(guild: Guild): string[] {
   const { channelIds, threadIds } = computeVisibleChannels(guild, null);
   return [...channelIds, ...threadIds];
 }
-
-/** Discord refuses an embed whose field holds more than this. */
-const FIELD_VALUE_LIMIT = 1024;
-
-/** The latest guesses that fit one embed field, and how many came before. */
-function fitGuesses(lines: string[]): string {
-  for (let hidden = 0; hidden < lines.length; hidden++) {
-    const shown = lines.slice(hidden).join("\n");
-    const text =
-      hidden === 0
-        ? shown
-        : `-# +${hidden} earlier guess${hidden === 1 ? "" : "es"}\n${shown}`;
-    if (text.length <= FIELD_VALUE_LIMIT) return text;
-  }
-  return (lines.at(-1) ?? "").slice(0, FIELD_VALUE_LIMIT);
-}
-
-function quoteLines(text: string): string {
-  return text
-    .split("\n")
-    .map((line) => `> ${line}`)
-    .join("\n");
-}
-
-/** Adds a guess to the player's total and returns the new total. */
-async function addPoints(
-  guildId: string,
-  user: { id: string; username: string },
-  points: number,
-): Promise<number> {
-  const updated = await getMongoDb()
-    .collection("GuessWhoGameScore")
-    .findOneAndUpdate(
-      { userId: user.id, guildId },
-      {
-        $inc: { score: points },
-        $set: { username: user.username, lastUpdated: new Date() },
-      },
-      { upsert: true, returnDocument: "after" },
-    );
-  return updated?.score ?? points;
-}
-
-/** How a round ends by itself; anything else took its message away. */
-const ROUND_END_REASONS = ["time", "correct_answer", "all_eliminated"];
 
 export default {
   data: addTimePeriodOptions(
@@ -117,7 +46,7 @@ export default {
 
     // The quote comes from the channel the game is played in, and only when
     // @everyone can read it; the names to choose from follow the same rule.
-    const { channel, channelId } = interaction;
+    const { channelId } = interaction;
     const publicChannels = publicChannelIds(interaction.guild!);
     if (!publicChannels.includes(channelId)) {
       return interaction.editReply({
@@ -378,345 +307,15 @@ export default {
       displayContent = displayContent.substring(0, 497) + "...";
     }
 
-    // ─── Live Guess Feed State ────────────────────────────────────
-    const guesses = new Map<string, GuessData>();
-    const guessLog: string[] = []; // Public log of all guesses as they happen
-    const eliminatedOptionIds = new Set<string>(); // Track eliminated wrong choices
-
-    // Build the embed with live guess feed
-    const createEmbed = (
-      timeRemaining: number,
-      status: "active" | "correct" | "timeout" = "active",
-    ) => {
-      const color =
-        status === "correct"
-          ? 0x57f287
-          : status === "timeout"
-            ? 0xed4245
-            : 0x5865f2;
-      const titleSuffix =
-        status === "active" ? `⏱️ ${timeRemaining}s` : "⏱️ ENDED";
-
-      const embed = new EmbedBuilder()
-        .setTitle(`❓ Guess Who? ${titleSuffix}`)
-        .setDescription(`**Guess who said this:**\n\n${quoteLines(displayContent)}`)
-        .setColor(color)
-        .setFooter({
-          text: `Message from ${new Date(message.createdTimestamp).toLocaleDateString()} • Time period: ${periodLabel}`,
-        });
-
-      if (channel) {
-        embed.addFields({
-          name: "Channel",
-          value: channel.toString(),
-          inline: true,
-        });
-      }
-
-      // Live guess feed — the spectacle
-      if (guessLog.length > 0) {
-        const remaining = allOptions.filter(
-          (o: GuessOption) => !eliminatedOptionIds.has(o.userId),
-        ).length;
-        embed.addFields({
-          name: `📋 Guesses (${remaining} option${remaining !== 1 ? "s" : ""} remaining)`,
-          value: fitGuesses(guessLog),
-        });
-      }
-
-      return embed;
-    };
-
-    // Build buttons across two rows (Discord max 5 per ActionRow)
-    const createButtons = () => {
-      const buttons = allOptions.map((option: GuessOption) => {
-        const eliminated = eliminatedOptionIds.has(option.userId);
-        return new ButtonBuilder()
-          .setCustomId(`whosthat_${option.userId}_${option.isCorrect}`)
-          .setLabel(eliminated ? `✕ ${option.displayName}` : option.displayName)
-          .setStyle(eliminated ? ButtonStyle.Secondary : ButtonStyle.Primary)
-          .setDisabled(eliminated);
-      });
-      const row1 = new ActionRowBuilder<ButtonBuilder>().addComponents(
-        buttons.slice(0, 4),
-      );
-      const row2 = new ActionRowBuilder<ButtonBuilder>().addComponents(
-        buttons.slice(4),
-      );
-      return [row1, row2];
-    };
-
-    const response = await interaction.editReply({
-      embeds: [createEmbed(60)],
-      components: createButtons(),
-    });
-
-    // Timer update logic — update every 5s instead of 1s to reduce API spam
-    const startTime = Date.now();
-    const timeLimit = 60000;
-    const timerState: { interval: ReturnType<typeof setInterval> | null } = {
-      interval: null,
-    };
-
-    const updateTimer = async () => {
-      const elapsed = Date.now() - startTime;
-      const remaining = Math.max(0, Math.ceil((timeLimit - elapsed) / 1000));
-
-      if (remaining > 0) {
-        try {
-          await response.edit({
-            embeds: [createEmbed(remaining)],
-            components: createButtons(),
-          });
-        } catch (error: unknown) {
-          // 50027 = token expired, stop polling entirely
-          if ((error as { code?: number }).code === 50027) {
-            if (timerState.interval) clearInterval(timerState.interval);
-          }
-        }
-      }
-    };
-
-    // Update every 5 seconds to reduce rate limit pressure
-    timerState.interval = setInterval(updateTimer, 5000);
-
-    // Create collector for button interactions
-    const collector = response.createMessageComponentCollector({
-      time: timeLimit,
-    });
-
-    collector.on("collect", async (i: ButtonInteraction) => {
-      // Check if user already guessed
-      if (guesses.has(i.user.id)) {
-        await i.reply({
-          content: "You already made a guess!",
-          ephemeral: true,
-        });
-        return;
-      }
-
-      const [, userId, isCorrectStr] = i.customId.split("_");
-      const isCorrect = isCorrectStr === "true";
-
-      // Calculate points change
-      const pointsChange = isCorrect ? 1 : -2;
-
-      // The guess is taken before the score is written, so a second click
-      // meanwhile cannot count twice.
-      const guess: GuessData = {
-        guessedUserId: userId,
-        isCorrect,
-        guessedName: userDisplayNames.get(userId) ?? "Unknown",
-        pointsChange,
-        score: pointsChange,
-      };
-      guesses.set(i.user.id, guess);
-      try {
-        guess.score = await addPoints(
-          interaction.guildId!,
-          i.user,
-          pointsChange,
-        );
-      } catch (error: unknown) {
-        guesses.delete(i.user.id);
-        console.error("Failed to save a guesswho guess:", error);
-        return replyPrivately(i, "❓ Couldn't save your guess — try again!");
-      }
-      const currentScore = guess.score;
-
-      if (isCorrect) {
-        // Correct guessers also earn gold (not awaited — the game must
-        // not stall on the economy).
-        void payFromHouse(
-          interaction.guildId!,
-          i.user.id,
-          GUESSWHO_CORRECT_GOLD,
-          "guesswho_correct",
-          interaction.id,
-          {
-            userInfo: {
-              username: i.user.username,
-              displayName: i.user.username,
-            },
-          },
-        );
-
-        // Add winning guess to the live feed
-        guessLog.push(
-          `${guessLog.length + 1}. <@${i.user.id}> guessed **${userDisplayNames.get(userId)}** ✅ (+1 → **${currentScore}** pts · 🪙 +${GUESSWHO_CORRECT_GOLD}g)`,
-        );
-
-        // Acknowledge the button press (required by Discord)
-        await i.deferUpdate().catch(() => {});
-        collector.stop("correct_answer");
-      } else {
-        // Eliminate the wrong option
-        eliminatedOptionIds.add(userId);
-
-        // Add wrong guess to the live feed — PUBLIC, not ephemeral!
-        const roast =
-          WRONG_GUESS_ROASTS[
-            Math.floor(Math.random() * WRONG_GUESS_ROASTS.length)
-          ];
-        guessLog.push(
-          `${guessLog.length + 1}. <@${i.user.id}> guessed ~~${userDisplayNames.get(userId)}~~ ❌ (-2 → **${currentScore}** pts)\n-# *${roast}*`,
-        );
-
-        // Check if only the correct answer remains (process of elimination)
-        const remainingOptions = allOptions.filter(
-          (o: GuessOption) => !eliminatedOptionIds.has(o.userId),
-        );
-        if (remainingOptions.length === 1) {
-          await i.deferUpdate().catch(() => {});
-          collector.stop("all_eliminated");
-          return;
-        }
-
-        // The round may have ended while the score was written: the
-        // revealed answer must stay.
-        if (collector.ended) return i.deferUpdate();
-
-        // Update embed with new guess log and eliminated buttons
-        await i.update({
-          embeds: [
-            createEmbed(
-              Math.max(
-                0,
-                Math.ceil((timeLimit - (Date.now() - startTime)) / 1000),
-              ),
-            ),
-          ],
-          components: createButtons(),
-        });
-      }
-    });
-
-    collector.on(
-      "end",
-      async (
-        _collected: Collection<string, MessageComponentInteraction>,
-        reason: string,
-      ) => {
-        // Clear timer interval
-        if (timerState.interval) clearInterval(timerState.interval);
-        if (!ROUND_END_REASONS.includes(reason)) return;
-
-        // Disable all buttons and highlight correct answer
-        const disabledButtons = allOptions.map((option: GuessOption) => {
-          const button = new ButtonBuilder()
-            .setCustomId(
-              `whosthat_${option.userId}_${option.isCorrect}_disabled`,
-            )
-            .setLabel(option.displayName)
-            .setDisabled(true);
-
-          if (option.isCorrect) {
-            button.setStyle(ButtonStyle.Success);
-          } else {
-            button.setStyle(ButtonStyle.Secondary);
-          }
-
-          return button;
-        });
-        const disabledRow1 =
-          new ActionRowBuilder<ButtonBuilder>().addComponents(
-            disabledButtons.slice(0, 4),
-          );
-        const disabledRow2 =
-          new ActionRowBuilder<ButtonBuilder>().addComponents(
-            disabledButtons.slice(4),
-          );
-
-        // Determine final status
-        const wasGuessed =
-          reason === "correct_answer" || reason === "all_eliminated";
-        const finalStatus = wasGuessed ? "correct" : "timeout";
-
-        // Create final embed
-        const finalEmbed = createEmbed(0, finalStatus);
-
-        // Clear default fields and rebuild for final state
-        finalEmbed.spliceFields(0, finalEmbed.data.fields?.length || 0);
-
-        if (channel) {
-          finalEmbed.addFields({
-            name: "📎 Message Link",
-            value: messageLink,
-            inline: true,
-          });
-        }
-
-        // Show the full guess log in the final embed
-        if (guessLog.length > 0) {
-          finalEmbed.addFields({
-            name: "📋 Guess Log",
-            value: fitGuesses(guessLog),
-          });
-        }
-
-        // Correct/incorrect summary
-        const correctGuesses: string[] = [];
-        const incorrectGuesses: string[] = [];
-
-        for (const [usrId, data] of guesses.entries() as IterableIterator<
-          [string, GuessData]
-        >) {
-          const pointsDisplay =
-            data.pointsChange > 0 ? `+${data.pointsChange}` : data.pointsChange;
-
-          if (data.isCorrect) {
-            correctGuesses.push(
-              `<@${usrId}> (${pointsDisplay} → **${data.score}** points)`,
-            );
-          } else {
-            incorrectGuesses.push(
-              `<@${usrId}> guessed ${data.guessedName} (${pointsDisplay} → **${data.score}** points)`,
-            );
-          }
-        }
-
-        if (wasGuessed) {
-          if (reason === "all_eliminated") {
-            finalEmbed.addFields({
-              name: "🎯 Process of Elimination!",
-              value: `All wrong answers eliminated — it was **${userDisplayNames.get(correctUserId)}**!`,
-            });
-          } else if (correctGuesses.length > 0) {
-            finalEmbed.addFields({
-              name: "🎉 Winner(s)",
-              value: fitGuesses(correctGuesses),
-            });
-          }
-        } else {
-          finalEmbed.addFields({
-            name: "⏱️ Time's Up!",
-            value: `The correct answer was **${userDisplayNames.get(correctUserId)}**`,
-          });
-        }
-
-        try {
-          await response.edit({
-            embeds: [finalEmbed],
-            components: [disabledRow1, disabledRow2],
-          });
-        } catch (editError: unknown) {
-          // Token expired (50027) — fall back to a regular channel message
-          console.error(
-            "Failed to edit guesswho final embed (token likely expired):",
-            (editError as { code?: number }).code,
-          );
-          try {
-            if (interaction.channel && "send" in interaction.channel) {
-              await interaction.channel.send({
-                embeds: [finalEmbed],
-                components: [disabledRow1, disabledRow2],
-              });
-            }
-          } catch {
-            /* channel send also failed, nothing we can do */
-          }
-        }
+    await playRound(
+      interaction,
+      {
+        content: displayContent,
+        createdTimestamp: message.createdTimestamp,
+        link: messageLink,
+        periodLabel,
       },
+      allOptions,
     );
   },
 };

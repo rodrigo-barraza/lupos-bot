@@ -4,6 +4,8 @@ import {
   balance,
   click,
   collection,
+  failCommit,
+  ledger,
   posted,
   rigRandom,
   runCommand,
@@ -22,6 +24,8 @@ vi.mock(
 );
 
 const { default: guesswho } = await import("../guesswho.ts");
+const { default: guesswholeaderboard } =
+  await import("../guesswholeaderboard.ts");
 
 const PUBLIC = "public";
 const PRIVATE = "private";
@@ -127,15 +131,87 @@ describe("a round", () => {
     expect(score("12")).toBe(-2);
   });
 
-  it("lets a member guess again when their guess was not saved", async () => {
+  it("forgets a guess whose saving broke off half-way, and takes another", async () => {
     const message = await round();
-    collection("GuessWhoGameScore").fail("findOneAndUpdate");
+    collection("GuessWhoGameScore").fail("findOneAndUpdate", 1, "after");
     const lost = click(bob, message, DECOYS[0])!;
     await settle();
     expect(lost[0]).toContain("try again");
     click(bob, message, AUTHOR);
     await settle();
     expect(score("12")).toBe(1);
+  });
+
+  it("counts a guess once whose answer was lost, and shows that one", async () => {
+    const message = await round();
+    failCommit("after");
+    expect(click(bob, message, DECOYS[0])).toEqual([]);
+    await settle();
+    expect(score("12")).toBe(-2);
+    click(bob, message, AUTHOR);
+    await settle();
+    expect(score("12")).toBe(-2);
+    expect(field(message, "Guesses")).toContain(`~~user-${DECOYS[0]}~~`);
+    expect(balance("12")).toBe(100);
+  });
+
+  it("promises no gold that was not paid, and takes the guess again", async () => {
+    const message = await round();
+    collection("GoldTransactions").fail("insertOne");
+    const lost = click(bob, message, AUTHOR)!;
+    await settle();
+    expect(lost[0]).toContain("try again");
+    expect(field(message, "Guess Log")).toBeUndefined();
+    expect(score("12")).toBeUndefined();
+    click(bob, message, AUTHOR);
+    await settle();
+    expect(score("12")).toBe(1);
+    expect(ledger("guesswho_correct")).toHaveLength(1);
+    expect(field(message, "Guess Log")).toContain("🪙 +");
+  });
+
+  it("names the winner whose guess was still being saved at the end", async () => {
+    const message = await round();
+    await vi.advanceTimersByTimeAsync(59_000);
+    collection("GuessWhoGameScore").delay("findOneAndUpdate", 2_000);
+    click(bob, message, AUTHOR);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(embed(message).title).not.toContain("ENDED");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(embed(message).title).toContain("ENDED");
+    expect(field(message, "Winner")).toContain("<@12>");
+    expect(field(message, "Time's Up")).toBeUndefined();
+    expect(balance("12")).toBeGreaterThan(100);
+  });
+
+  it("says that all wrong names are out, whatever ended it", async () => {
+    const message = await round();
+    for (const [index, id] of DECOYS.entries()) {
+      click(guild.join(`7${index}`), message, id);
+      await settle();
+    }
+    expect(field(message, "Process of Elimination")).toContain(
+      `it was **user-${AUTHOR}**`,
+    );
+  });
+
+  it("shows a guess that took longer to save than Discord waits", async () => {
+    const message = await round();
+    collection("GuessWhoGameScore").delay("findOneAndUpdate", 4_000);
+    click(bob, message, DECOYS[0]);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(field(message, "Guesses")).toContain(`~~user-${DECOYS[0]}~~`);
+  });
+
+  it("survives losing its message while a guess is saved", async () => {
+    const message = await round();
+    collection("GuessWhoGameScore").delay("findOneAndUpdate", 4_000);
+    click(bob, message, DECOYS[0]);
+    await settle();
+    await message.delete();
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(score("12")).toBe(-2);
+    expect(posted).toEqual([message]);
   });
 
   it("pays a right guess, and shows the score of that moment", async () => {
@@ -167,5 +243,29 @@ describe("a round", () => {
     await message.delete();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(posted).toEqual([message]);
+  });
+});
+
+describe("/guesswholeaderboard", () => {
+  const stats = async (...scores: number[]) => {
+    collection("GuessWhoGameScore").documents.push(
+      ...scores.map((score, index) => ({
+        userId: `8${index}`,
+        username: `player-${index}`,
+        guildId: guild.id,
+        score,
+      })),
+    );
+    return field(await runCommand(guesswholeaderboard.execute, alice), "Stats");
+  };
+
+  it("does not call its only player the worst one too", async () => {
+    const lone = await stats(3);
+    expect(lone).toContain("**Best:** player-0");
+    expect(lone).not.toContain("Worst");
+  });
+
+  it("names the best and the worst of several", async () => {
+    expect(await stats(3, -2)).toContain("**Worst:** player-1 (-2 pts)");
   });
 });
