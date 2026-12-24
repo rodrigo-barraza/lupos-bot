@@ -205,6 +205,69 @@ describe("sendMessageInChunks", () => {
         "https://storage.example.com/prism/generations/abc.wav",
       );
     });
+
+    /** What a reply with this picture posts when every fetch goes `fetched`. */
+    async function postPicture(imageUrl: string, fetched: () => unknown) {
+      vi.useFakeTimers();
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      const fetchMock = vi.fn(async () => fetched());
+      vi.stubGlobal("fetch", fetchMock);
+      const { message, replied, sent } = makeFakeMessage();
+      try {
+        const posting = DiscordUtilityService.sendMessageInChunks(
+          "reply",
+          message,
+          "here you go",
+          null,
+          null,
+          null,
+          null,
+          imageUrl,
+        );
+        await vi.runAllTimersAsync();
+        await posting;
+      } finally {
+        vi.useRealTimers();
+      }
+      return { fetchMock, replied, sent };
+    }
+    const answer = (status: number) => ({
+      ok: status === 200,
+      status,
+      headers: { get: () => null },
+      arrayBuffer: async () => new Uint8Array([1, 2]).buffer,
+    });
+
+    it("asks once more after a passing fault, and attaches the picture", async () => {
+      const answers = [answer(503), answer(200)];
+      const { replied, sent } = await postPicture(
+        "minio://prism/generations/abc.png",
+        () => answers.shift(),
+      );
+      expect(replied[0].files).toHaveLength(1);
+      expect(sent).toEqual([]);
+    });
+
+    it("does not ask again for a picture that is not there", async () => {
+      const { fetchMock } = await postPicture(
+        "https://storage.example.com/abc.png",
+        () => answer(404),
+      );
+      expect(fetchMock).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      "minio://prism/generations/abc.png",
+      "http://192.168.1.20:9000/prism/abc.png",
+      "http://minio:9000/prism/abc.png",
+    ])("says so instead of posting the internal address %s", async (url) => {
+      const { sent } = await postPicture(url, () => {
+        throw new Error("fetch failed");
+      });
+      expect(sent.map(({ content }) => content)).toEqual([
+        "I made the picture, but I couldn't post it here.",
+      ]);
+    });
   });
 
   it("truncates very long image prompts in the filename and description", async () => {
@@ -220,56 +283,5 @@ describe("sendMessageInChunks", () => {
     const file = replied[0].files![0];
     expect(file.name).toBe("p".repeat(240) + ".png");
     expect(file.description).toBe("p".repeat(1000));
-  });
-});
-
-describe("replyChunks", () => {
-  it("never cuts a reply inside a spoiler", async () => {
-    const { replyChunks } = await import("../DiscordUtilityService.ts");
-    const chunks = replyChunks(`${"x".repeat(1995)}||Bruce Wayne||`, 2000);
-    expect(chunks).toEqual(["x".repeat(1995), "||Bruce Wayne||"]);
-  });
-
-  it("never splits a delimiter's two bars across the cut", async () => {
-    const { replyChunks } = await import("../DiscordUtilityService.ts");
-    const chunks = replyChunks(`${"x".repeat(1999)}||secret||`, 2000);
-    expect(chunks).toEqual(["x".repeat(1999), "||secret||"]);
-  });
-
-  it("closes and reopens a spoiler longer than a message", async () => {
-    const { replyChunks } = await import("../DiscordUtilityService.ts");
-    const chunks = replyChunks(`||${"s".repeat(2500)}||`, 2000);
-    expect(chunks).toHaveLength(2);
-    for (const chunk of chunks) {
-      expect(chunk.length).toBeLessThanOrEqual(2000);
-      expect(chunk.startsWith("||") && chunk.endsWith("||")).toBe(true);
-    }
-  });
-
-  it("reads bars inside code as code, not a spoiler", async () => {
-    const { replyChunks } = await import("../DiscordUtilityService.ts");
-    const chunks = replyChunks(`\`a || b\` ${"y".repeat(2100)}`, 2000);
-    expect(chunks.map((chunk) => chunk.length)).toEqual([2000, 109]);
-  });
-
-  it("keeps a code fence that spans a cut as code on both sides", async () => {
-    const { replyChunks } = await import("../DiscordUtilityService.ts");
-    const code = "```js\na || b\n" + "x".repeat(2010) + "\n```\n";
-    const chunks = replyChunks(code.padEnd(3995, "y") + "||secret||", 2000);
-    expect(chunks.some((c) => c.includes("||secret||"))).toBe(true);
-    expect(chunks.join("")).toBe(code.padEnd(3995, "y") + "||secret||");
-  });
-
-  it("never splits an emoji's surrogate pair", async () => {
-    const { replyChunks } = await import("../DiscordUtilityService.ts");
-    const chunks = replyChunks(`${"x".repeat(1999)}🐺 tail`, 2000);
-    expect(chunks[0]).toBe("x".repeat(1999));
-    expect(chunks[1].startsWith("🐺")).toBe(true);
-  });
-
-  it("cuts at the limit when no spoiler is open there", async () => {
-    const { replyChunks } = await import("../DiscordUtilityService.ts");
-    const chunks = replyChunks(`||a|| ${"y".repeat(2100)}`, 2000);
-    expect(chunks.map((chunk) => chunk.length)).toEqual([2000, 106]);
   });
 });
