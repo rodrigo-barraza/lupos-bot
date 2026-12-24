@@ -634,7 +634,7 @@ describe("acceptAndQueueReply — before the reply is built", () => {
     expect(
       vi.mocked(DiscordUtilityService.fetchMessages).mock.calls[0][2],
     ).toEqual({
-      limit: 500,
+      limit: 100,
       before: fake.id,
     });
     await new Promise((resolve) => setTimeout(resolve, 5));

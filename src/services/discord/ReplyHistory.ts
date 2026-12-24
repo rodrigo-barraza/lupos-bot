@@ -13,8 +13,25 @@ import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 import { isSnowflakeAfter } from "#root/services/discord/ChannelSessionCache.ts";
 import DiscordState from "#root/services/discord/DiscordState.ts";
 import type { QueuedMessageData } from "#root/services/discord/DiscordState.ts";
+import {
+  isAdditiveEditRequest,
+  mightBeImageRequest,
+} from "#root/services/discord/ImageIntent.ts";
 
-const HISTORY_LIMIT = 500;
+/** The most messages an answer reads, and the most Discord gives at once. */
+const HISTORY_LIMIT = 100;
+/**
+ * A drawing of people looks further back, for whoever it names and for who
+ * talks the most: five requests, one after another.
+ */
+const PEOPLE_HISTORY_LIMIT = 500;
+
+function historyLimitFor({ content, reference }: Message): number {
+  const mayDrawPeople =
+    mightBeImageRequest(content) ||
+    (!!reference && isAdditiveEditRequest(content));
+  return mayDrawPeople ? PEOPLE_HISTORY_LIMIT : HISTORY_LIMIT;
+}
 
 /** The channel's messages this process already holds, oldest first. */
 function heldMessages(message: Message): Message[] {
@@ -35,7 +52,7 @@ export async function historyFor(
     const fetched = await DiscordUtilityService.fetchMessages(
       client,
       message.channel.id,
-      { limit: HISTORY_LIMIT, before: message.id },
+      { limit: historyLimitFor(message), before: message.id },
     );
     history = fetched?.reverse();
   } catch (error: unknown) {

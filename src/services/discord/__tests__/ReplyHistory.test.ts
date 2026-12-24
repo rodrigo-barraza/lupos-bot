@@ -57,6 +57,28 @@ describe("historyFor", () => {
   });
 
   it.each([
+    ["what do you all think", undefined, 100],
+    ["draw the top 5 people here", undefined, 500],
+    ["add bob to this", { messageId: id(1) }, 500],
+    ["add bob to the raid", undefined, 100],
+  ])(
+    "for '%s' (replying to %o) reads %d messages back",
+    async (content, reference, limit) => {
+      vi.mocked(DiscordUtilityService.fetchMessages).mockResolvedValue(
+        collected([]),
+      );
+      const message = Object.assign(trigger(3), { content, reference });
+      await historyFor({} as never, message as never);
+      expect(
+        DiscordUtilityService.fetchMessages,
+      ).toHaveBeenCalledExactlyOnceWith(expect.anything(), "channel-1", {
+        limit,
+        before: id(3),
+      });
+    },
+  );
+
+  it.each([
     ["fails", () => Promise.reject(new Error("503"))],
     ["finds no channel", () => Promise.resolve(null)],
   ])(
