@@ -1,14 +1,22 @@
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 import utilities from "#root/utilities.ts";
-import { MONGO_DB_NAME } from "#root/constants.ts";
-import type { Client, GuildMember, Role, Message, User } from "discord.js";
+import { RoleHolders } from "#root/jobs/guildRoles.ts";
+import { runEvery } from "#root/jobs/schedule.ts";
+import { Events, RESTJSONErrorCodes } from "discord.js";
+import type {
+  Client,
+  Guild,
+  Message,
+  MessageReaction,
+  TextChannel,
+} from "discord.js";
 import type { MongoClient } from "mongodb";
 
 const { consoleLog } = utilities;
 
 interface ActivityRoleJobConfig {
   client: Client;
-  mongo: MongoClient;
+  mongo?: MongoClient;
   primaryChannelId: string;
   roleIdYapper: string;
   roleIdReactor: string;
@@ -16,264 +24,199 @@ interface ActivityRoleJobConfig {
   intervalMinutes?: number;
 }
 
-interface AuthorCount {
-  userId: string;
-  userName: string;
-  count: number;
-  earliestTimestamp: number;
+const MESSAGES_PER_PAGE = 100;
+/** Far above the busiest hour; keeps a raid from paging without end. */
+const MAX_PAGES = 10;
+
+/** Discord's answers for a reaction whose emoji or message is gone. */
+const GONE_REACTION_CODES = new Set<unknown>([
+  RESTJSONErrorCodes.UnknownMessage,
+  RESTJSONErrorCodes.UnknownEmoji,
+]);
+
+/** Who wears each activity role, by role id. */
+const holdersByRole = new Map<string, RoleHolders>();
+
+/**
+ * Who reacted, as last read from Discord: message id → emoji → the count at
+ * the time and the people behind it. Every message carries its counts, so
+ * only a reaction whose count moved is read again. A removal drops the
+ * message's entry (forgetReactions), because one person removing and
+ * another adding leaves the count as it was.
+ */
+const knownReactors = new Map<
+  string,
+  Map<string, { count: number; userIds: string[] }>
+>();
+
+function forgetReactions(messageId: string) {
+  knownReactors.delete(messageId);
 }
 
-interface ReactorCount {
-  userId: string;
-  userName: string;
-  count: number;
+function holdersOf(roleId: string): RoleHolders {
+  let holders = holdersByRole.get(roleId);
+  if (!holders) {
+    holders = new RoleHolders(roleId);
+    holdersByRole.set(roleId, holders);
+  }
+  return holders;
 }
 
-let previousTopAuthorId: string | undefined;
-let previousTopReactorId: string | undefined;
+/** The channel's messages newer than `sinceMs`, newest first. */
+async function fetchMessagesSince(
+  channel: TextChannel,
+  sinceMs: number,
+): Promise<Message[]> {
+  const messages: Message[] = [];
+  let before: string | undefined;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const batch = await channel.messages.fetch({
+      limit: MESSAGES_PER_PAGE,
+      ...(before ? { before } : {}),
+    });
+    const recent = [...batch.values()].filter(
+      (message) => message.createdTimestamp > sinceMs,
+    );
+    messages.push(...recent);
+    // An older message on the page means everything after it is older too.
+    if (batch.size < MESSAGES_PER_PAGE || recent.length < batch.size) break;
+    before = recent[recent.length - 1].id;
+  }
+  return messages;
+}
 
-async function assignActivityRoles({
+/** The people (not bots) behind one reaction. */
+async function readReactors(reaction: MessageReaction): Promise<string[]> {
+  try {
+    const users = await reaction.users.fetch();
+    return [...users.values()].filter((user) => !user.bot).map((user) => user.id);
+  } catch (error: unknown) {
+    if (GONE_REACTION_CODES.has((error as { code?: unknown })?.code)) return [];
+    throw error;
+  }
+}
+
+/** One entry per reaction anyone put on these messages: who put it there. */
+async function collectReactors(messages: Message[]): Promise<string[]> {
+  const messageIds = new Set(messages.map((message) => message.id));
+  for (const messageId of knownReactors.keys()) {
+    if (!messageIds.has(messageId)) forgetReactions(messageId);
+  }
+
+  const reactorIds: string[] = [];
+  for (const message of messages) {
+    for (const reaction of message.reactions.cache.values()) {
+      const emoji = reaction.emoji.identifier;
+      let known = knownReactors.get(message.id)?.get(emoji);
+      if (known?.count !== reaction.count) {
+        known = {
+          count: reaction.count,
+          userIds: await readReactors(reaction),
+        };
+        const byEmoji = knownReactors.get(message.id) ?? new Map();
+        byEmoji.set(emoji, known);
+        knownReactors.set(message.id, byEmoji);
+      }
+      reactorIds.push(...known.userIds);
+    }
+  }
+  return reactorIds;
+}
+
+/**
+ * Whoever appears most often. A current holder keeps a tie; otherwise it
+ * goes to the tied person who appears first.
+ */
+export function pickTop(
+  userIds: string[],
+  currentHolders: ReadonlySet<string>,
+): string | undefined {
+  const counts = new Map<string, number>();
+  for (const userId of userIds) {
+    counts.set(userId, (counts.get(userId) ?? 0) + 1);
+  }
+  const most = Math.max(0, ...counts.values());
+  const tied = [...counts.keys()].filter((id) => counts.get(id) === most);
+  return tied.find((userId) => currentHolders.has(userId)) ?? tied[0];
+}
+
+/** Give the role to the top person and take it from everyone else. */
+async function passRole(guild: Guild, roleId: string, userIds: string[]) {
+  const holders = holdersOf(roleId);
+  const current = await holders.current(guild);
+  const top = pickTop(userIds, current);
+  if (!top) return;
+
+  if (!current.has(top)) {
+    // Not reachable, or no longer in the server: the role stays put.
+    if ((await holders.add(guild, top)) !== "done") return;
+    const user = guild.client.users.cache.get(top);
+    const name = user
+      ? utilities.getCombinedNamesFromUserOrMember({ user })
+      : top;
+    consoleLog(
+      "=",
+      `${name} has been given the role ${guild.roles.cache.get(roleId)?.name}`,
+    );
+  }
+  for (const userId of current) {
+    if (userId !== top) await holders.remove(guild, userId);
+  }
+}
+
+export async function assignActivityRoles({
   client,
-  mongo,
   primaryChannelId,
   roleIdYapper,
   roleIdReactor,
   periodMinutes,
-}: ActivityRoleJobConfig) {
+}: ActivityRoleJobConfig): Promise<void> {
   const channel = DiscordUtilityService.getChannelById(
     client,
     primaryChannelId,
-  ) as import("discord.js").TextChannel | undefined;
+  ) as TextChannel | undefined;
   if (!channel) return;
   const guild = channel.guild;
-  const msgs = await DiscordUtilityService.fetchMessages(
-    client,
-    primaryChannelId,
-    { limit: 500 },
-  );
-  if (!msgs) return;
-  const allMessages: Message[] = Array.from(msgs.values());
+  if (!guild.roles.cache.has(roleIdYapper)) return;
+  if (!guild.roles.cache.has(roleIdReactor)) return;
 
-  if (!allMessages.length) return;
-
-  // Filter messages from the last time period
-  const periodMinutesAgo = Date.now() - periodMinutes * 60 * 1000;
-  const messages = allMessages.filter(
-    (message: Message) => message.createdTimestamp > periodMinutesAgo,
+  // Asked before anything can end the run early, so both roles share the
+  // member list the other jobs read at startup.
+  await Promise.all(
+    [roleIdYapper, roleIdReactor].map((id) => holdersOf(id).current(guild)),
   );
 
-  // Exit early if no messages in the last time period
-  if (messages.length === 0) {
-    return;
-  }
-
-  const topAuthorRole = guild.roles.cache.find(
-    (role: Role) => role.id === roleIdYapper,
+  const messages = await fetchMessagesSince(
+    channel,
+    Date.now() - periodMinutes * 60 * 1000,
   );
-  const topReactorRole = guild.roles.cache.find(
-    (role: Role) => role.id === roleIdReactor,
-  );
+  const authorIds = messages
+    .filter((message) => !message.author.bot)
+    .map((message) => message.author.id);
+  if (authorIds.length === 0) return;
 
-  if (!topAuthorRole || !topReactorRole) return;
-
-  const authorCounts = messages.reduce((accumulator: AuthorCount[], currentMessage: Message) => {
-    if (currentMessage.author.bot) return accumulator; // Skip bot messages
-    const userId = currentMessage.author.id;
-    const userName = utilities.getCombinedNamesFromUserOrMember({
-      user: currentMessage.author,
-    });
-    let authorObj = accumulator.find((object: AuthorCount) => object.userId === userId);
-    if (!authorObj) {
-      authorObj = {
-        userId: userId,
-        userName: userName,
-        count: 0,
-        earliestTimestamp: currentMessage.createdTimestamp,
-      };
-      accumulator.push(authorObj);
-    }
-    authorObj.count++;
-    authorObj.earliestTimestamp = Math.min(
-      authorObj.earliestTimestamp,
-      currentMessage.createdTimestamp,
-    );
-
-    return accumulator;
-  }, []);
-
-  const reactionUsers = await Promise.all(
-    messages.map((message: Message) =>
-      Promise.all(
-        Array.from(message.reactions.cache.values()).map(async (reaction) => {
-          try {
-            return await reaction.users.fetch();
-          } catch (error: unknown) {
-            // Skip reactions with unknown/deleted emojis
-            if ((error as { code?: number }).code === 10014) {
-              return new Map<string, User>(); // Return empty Map to maintain structure
-            }
-            throw error; // Re-throw other errors
-          }
-        }),
-      ),
-    ),
-  );
-
-  const reactorCounts = reactionUsers.reduce(
-    (accumulator: ReactorCount[], reactionMapsForMessage) => {
-      for (const reactionUserMap of reactionMapsForMessage) {
-        for (const user of reactionUserMap.values()) {
-          if (user.bot) continue; // Skip bot reactions
-          const userId = user.id;
-          const userName = utilities.getCombinedNamesFromUserOrMember({
-            user: user,
-          });
-          let userStats = accumulator.find((object: ReactorCount) => object.userId === userId);
-          if (!userStats) {
-            userStats = {
-              userId: userId,
-              userName: userName,
-              count: 0,
-            };
-            accumulator.push(userStats);
-          }
-          userStats.count++;
-        }
-      }
-      return accumulator;
-    },
-    [],
-  );
-
-  // Exit if no authors found
-  if (authorCounts.length === 0) {
-    return;
-  }
-
-  const topAuthorCounts = authorCounts
-    .sort((a: AuthorCount, b: AuthorCount) => b.count - a.count)
-    .slice(0, 5);
-
-
-  const topReactorCounts = reactorCounts
-    .sort((a: ReactorCount, b: ReactorCount) => b.count - a.count)
-    .slice(0, 5);
-
-  // Get the top author
-  const topAuthor = topAuthorCounts[0];
-  const topReactor = topReactorCounts[0];
-
-  try {
-    const topAuthorMember = await guild.members.fetch(topAuthor.userId);
-    const membersWithYapperRole = guild.members.cache.filter((member: GuildMember) =>
-      member.roles.cache.some((role: Role) => role.id === roleIdYapper),
-    );
-
-    if (previousTopAuthorId !== topAuthor.userId) {
-      // Remove the role from all current holders
-      await Promise.all(
-        membersWithYapperRole.map(async (member: GuildMember) => {
-          consoleLog(
-            "=",
-            `Removing ${topAuthorRole.name} role from: ${member.user.tag}`,
-          );
-          return member.roles.remove(topAuthorRole);
-        }),
-      );
-      // Add the role to the new top author
-      await topAuthorMember.roles.add(topAuthorRole);
-      previousTopAuthorId = topAuthor.userId;
-      // log in database
-      const db = mongo.db(MONGO_DB_NAME);
-      const collection = db.collection("ActivityRoles");
-      await collection.insertOne({
-        userId: topAuthor.userId,
-        roleId: roleIdYapper,
-        timestamp: new Date(),
-      });
-      consoleLog(
-        "=",
-        `${topAuthor.userName} has been given the role ${topAuthorRole.name}`,
-      );
-    }
-  } catch (error: unknown) {
-    consoleLog("Error in generateYappers:", utilities.errorMessage(error));
-    console.error(error);
-  }
-
-  try {
-    if (!topReactor) {
-      consoleLog("=", "No reactors found");
-      return;
-    }
-    const topReactorMember = await guild.members.fetch(topReactor.userId);
-    const membersWithOverReactorRole = guild.members.cache.filter((member: GuildMember) =>
-      member.roles.cache.some((role: Role) => role.id === roleIdReactor),
-    );
-
-    if (previousTopReactorId !== topReactor.userId) {
-      // Remove the role from all current holders
-      await Promise.all(
-        membersWithOverReactorRole.map(async (member: GuildMember) => {
-          consoleLog(
-            "=",
-            `Removing ${topReactorRole.name} role from: ${member.user.tag}`,
-          );
-          return member.roles.remove(topReactorRole);
-        }),
-      );
-      // Add the role to the new top reactor
-      await topReactorMember.roles.add(topReactorRole);
-      previousTopReactorId = topReactor.userId;
-      // log in database
-      const db = mongo.db(MONGO_DB_NAME);
-      const collection = db.collection("ActivityRoles");
-      await collection.insertOne({
-        userId: topReactor.userId,
-        roleId: roleIdReactor,
-        timestamp: new Date(),
-      });
-      consoleLog(
-        "=",
-        `${topReactor.userName} has been given the role ${topReactorRole.name}`,
-      );
-    }
-  } catch (error: unknown) {
-    consoleLog("Error in generateYappers:", utilities.errorMessage(error));
-    console.error(error);
-  }
+  await passRole(guild, roleIdYapper, authorIds);
+  await passRole(guild, roleIdReactor, await collectReactors(messages));
 }
 
 const ActivityRoleAssignmentJob = {
   async startJob({
-    client,
-    mongo,
-    primaryChannelId,
-    roleIdYapper,
-    roleIdReactor,
     periodMinutes = 60,
     intervalMinutes = 1,
-  }: ActivityRoleJobConfig) {
-    await assignActivityRoles({
-      client,
-      mongo,
-      primaryChannelId,
-      roleIdYapper,
-      roleIdReactor,
-      periodMinutes,
-    });
-    setInterval(
-      () => {
-        assignActivityRoles({
-          client,
-          mongo,
-          primaryChannelId,
-          roleIdYapper,
-          roleIdReactor,
-          periodMinutes,
-        });
-      },
-      1000 * 60 * intervalMinutes,
+    ...jobConfig
+  }: ActivityRoleJobConfig): Promise<void> {
+    const { client } = jobConfig;
+    client.on(Events.MessageReactionRemove, (reaction) =>
+      forgetReactions(reaction.message.id),
+    );
+    client.on(Events.MessageReactionRemoveAll, (message) =>
+      forgetReactions(message.id),
+    );
+    client.on(Events.MessageReactionRemoveEmoji, (reaction) =>
+      forgetReactions(reaction.message.id),
+    );
+    runEvery("ActivityRoleAssignmentJob", 1000 * 60 * intervalMinutes, () =>
+      assignActivityRoles({ ...jobConfig, periodMinutes }),
     );
   },
 };

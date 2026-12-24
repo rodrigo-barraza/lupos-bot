@@ -1,20 +1,15 @@
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
+import { RoleHolders } from "#root/jobs/guildRoles.ts";
+import { runEvery } from "#root/jobs/schedule.ts";
 import config from "#root/config.ts";
-import {
-  Client,
-  MessageReaction,
-  User,
-  Guild,
-  Role,
-  GuildMember,
-} from "discord.js";
-import { MongoClient } from "mongodb";
+import { MONGO_DB_NAME } from "#root/constants.ts";
+import type { Client, Guild, MessageReaction, User } from "discord.js";
+import type { MongoClient } from "mongodb";
 
-interface Reactor {
-  id: string;
-  name: string;
-  role: string;
-  timestamp: Date;
+/** When each member last reacted with the flag (ms), by user id. */
+interface FlagStateDocument {
+  _id: string;
+  lastFlagAt?: Record<string, number>;
 }
 
 interface QueueItem {
@@ -22,10 +17,76 @@ interface QueueItem {
   user: User;
 }
 
+const FLAG_ROLE_MS = 30 * 60 * 1000;
+const STATE_ID = "flagRole";
+
 let queueIsProcessing = false;
 const queue: QueueItem[] = [];
 
-let reactors: Reactor[] = [];
+/**
+ * The same times as the stored ones, in memory. Stored as well because a
+ * restart would otherwise take the role from people who just got it.
+ */
+const lastFlagAt = new Map<string, number>();
+let isRestored = false;
+
+function stateCollection(mongo: MongoClient) {
+  return mongo.db(MONGO_DB_NAME).collection<FlagStateDocument>("BotState");
+}
+
+async function restoreFlagTimes(mongo: MongoClient): Promise<void> {
+  if (isRestored) return;
+  const state = await stateCollection(mongo).findOne({ _id: STATE_ID });
+  for (const [userId, at] of Object.entries(state?.lastFlagAt ?? {})) {
+    if (!lastFlagAt.has(userId)) lastFlagAt.set(userId, at);
+  }
+  isRestored = true;
+}
+
+async function storeFlag(
+  mongo: MongoClient,
+  userId: string,
+  at: number,
+): Promise<void> {
+  try {
+    await stateCollection(mongo).updateOne(
+      { _id: STATE_ID },
+      { $set: { [`lastFlagAt.${userId}`]: at } },
+      { upsert: true },
+    );
+  } catch (error: unknown) {
+    // Costs that member the rest of their half hour if the bot restarts.
+    console.error("❌ [ReactJob] Could not store a flag reaction:", error);
+  }
+}
+
+async function forgetFlags(
+  mongo: MongoClient,
+  userIds: string[],
+): Promise<void> {
+  if (userIds.length === 0) return;
+  for (const userId of userIds) lastFlagAt.delete(userId);
+  await stateCollection(mongo).updateOne(
+    { _id: STATE_ID },
+    { $unset: Object.fromEntries(userIds.map((id) => [`lastFlagAt.${id}`, ""])) },
+  );
+}
+
+let holders: RoleHolders | null = null;
+
+/** The primary guild and its flag role's wearers, or null without either. */
+function flagRole(
+  client: Client,
+): { guild: Guild; flagHolders: RoleHolders } | null {
+  const guild = DiscordUtilityService.getGuildById(
+    client,
+    config.GUILD_ID_PRIMARY || "",
+  );
+  const roleId = config.ROLE_ID_FLAG;
+  if (!guild || !roleId || !guild.roles.cache.has(roleId)) return null;
+  holders ??= new RoleHolders(roleId);
+  return { guild, flagHolders: holders };
+}
 
 async function generateReactors(
   client: Client,
@@ -37,72 +98,41 @@ async function generateReactors(
     reaction.emoji.id ||
     (reaction as unknown as { _emoji?: { id?: string } })._emoji?.id;
   // if reaction is flag emoji, give flag role
-  if (emojiId === config.EMOJI_ID_FLAG) {
-    const guild = DiscordUtilityService.getGuildById(
-      client,
-      config.GUILD_ID_PRIMARY || "",
-    ) as Guild | undefined;
-    if (!guild) return;
-    const role = guild.roles.cache.find(
-      (role: Role) => role.id === config.ROLE_ID_FLAG,
-    );
-    if (!role) return;
-    const member = await guild.members.fetch(user.id);
-
-    if (member) {
-      await member.roles.add(role);
-      const reactor: Reactor = {
-        id: member.id,
-        name: user.globalName || user.username,
-        role: role.name,
-        timestamp: new Date(),
-      };
-      reactors.push(reactor);
-    }
-    return;
-  }
+  if (emojiId !== config.EMOJI_ID_FLAG) return;
+  const flag = flagRole(client);
+  if (!flag) return;
+  // Noted before the role is given: the sweep takes the role from any
+  // wearer without a recent reaction, and may run in between.
+  const now = Date.now();
+  lastFlagAt.set(user.id, now);
+  await flag.flagHolders.add(flag.guild, user.id);
+  await storeFlag(mongo, user.id, now);
 }
 
-async function clearReactors(client: Client, _mongo: MongoClient) {
-  // Clear the reactors and remove the role if their timestamp was more than 30 minutes ago
-  const oneMinuteAgo = new Date(Date.now() - 30 * 60 * 1000);
-  const guild = DiscordUtilityService.getGuildById(
-    client,
-    config.GUILD_ID_PRIMARY || "",
-  ) as Guild | undefined;
-  if (!guild) return;
-  const role = guild.roles.cache.find(
-    (role: Role) => role.id === config.ROLE_ID_FLAG,
-  );
-  if (!role) return;
-  const membersWithRole = guild.members.cache.filter((member: GuildMember) =>
-    member.roles.cache.some((r: Role) => r.id === role.id),
-  );
+/** Take the flag role from everyone whose last flag is over 30 minutes old. */
+export async function clearReactors(
+  client: Client,
+  mongo: MongoClient,
+): Promise<void> {
+  const flag = flagRole(client);
+  if (!flag) return;
+  await restoreFlagTimes(mongo);
+  const isRecent = (userId: string) =>
+    (lastFlagAt.get(userId) ?? 0) >= Date.now() - FLAG_ROLE_MS;
 
-  // Process all members who have the role
-  for (const member of membersWithRole.values()) {
-    const reactor = reactors.find((r: Reactor) => r.id === member.id);
-
-    // Remove role if: member is not in reactors array OR their timestamp is old
-    if (!reactor || reactor.timestamp < oneMinuteAgo) {
-      await member.roles.remove(role);
-    }
+  for (const userId of await flag.flagHolders.current(flag.guild)) {
+    // Asked per member, not once for all: someone may react during the sweep.
+    if (!isRecent(userId)) await flag.flagHolders.remove(flag.guild, userId);
   }
-
-  // Keep only reactors with recent timestamps
-  reactors = reactors.filter(
-    (reactor: Reactor) => reactor.timestamp >= oneMinuteAgo,
+  await forgetFlags(
+    mongo,
+    [...lastFlagAt.keys()].filter((userId) => !isRecent(userId)),
   );
 }
 
 const ReactJob = {
   async startJob(client: Client, mongo: MongoClient): Promise<void> {
-    await clearReactors(client, mongo); // Execute immediately
-    setInterval(() => {
-      clearReactors(client, mongo).catch((error: unknown) => {
-        console.error("❌ [ReactJob] clearReactors failed:", error);
-      });
-    }, 1000 * 60); // every minute
+    runEvery("ReactJob", 1000 * 60, () => clearReactors(client, mongo));
   },
   async processJob(
     client: Client,
