@@ -1,129 +1,38 @@
+// The HTTP surface: the settings and guild routes, and nothing that spends
+// the bot's money for whoever asks.
+
+const router = vi.hoisted(() => ({ get: vi.fn(), use: vi.fn() }));
+
 vi.mock("express", () => {
-  const routerInstance = {
-    get: vi.fn(),
-    use: vi.fn(),
-  };
   // Must be a real function so `new express.Router()` works
-  function RouterConstructor() {
-    return routerInstance;
+  function Router() {
+    return router;
   }
-  const express = {
-    Router: RouterConstructor,
-  };
-  return {
-    default: express,
-    Router: RouterConstructor,
-  };
+  return { default: { Router }, Router };
 });
+// The real modules build their own express Router at import
+const guildRoutes = vi.hoisted(() => vi.fn());
+const settingsRoutes = vi.hoisted(() => vi.fn());
+vi.mock("../../routes/GuildRoutes", () => ({ default: guildRoutes }));
+vi.mock("../../routes/SettingsRoutes", () => ({ default: settingsRoutes }));
 
-vi.mock("../AIService", () => ({
-  default: {
-    transcribeSpeech: vi.fn(),
-  },
-}));
-
-// Mock GuildRoutes — services.js imports it via #root/routes/GuildRoutes.js
-vi.mock("../../routes/GuildRoutes", () => ({
-  default: vi.fn(),
-}));
-
-// Mock SettingsRoutes — real module builds its own express Router at import
-vi.mock("../../routes/SettingsRoutes", () => ({
-  default: vi.fn(),
-}));
-
-const routes = (await import("../services.ts")).default;
-const AIService = (await import("../AIService.ts")).default;
+const { default: routes } = await import("../services.ts");
 
 describe("services.js (Express Routes)", () => {
-  let mockRouter;
-
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
-  test("should register /transcribe/:audioUrl route", () => {
-    mockRouter = routes();
-
-    expect(mockRouter.get).toHaveBeenCalledTimes(1);
-    expect(mockRouter.get.mock.calls[0][0]).toBe("/transcribe/:audioUrl");
+  test("mounts the settings routes before the guild routes", () => {
+    expect(routes()).toBe(router);
+    expect(router.use.mock.calls).toEqual([
+      ["/", settingsRoutes],
+      ["/", guildRoutes],
+    ]);
   });
 
-  test("should register guild routes via router.use", () => {
-    mockRouter = routes();
-
-    expect(mockRouter.use).toHaveBeenCalled();
-  });
-
-  test("route handler should reject if audioUrl is missing", async () => {
-    mockRouter = routes();
-    const routeHandler = mockRouter.get.mock.calls[0][1];
-
-    const mockReq = { params: { audioUrl: undefined } };
-    const mockRes = {
-      status: vi.fn().mockReturnThis(),
-      json: vi.fn(),
-    };
-
-    await routeHandler(mockReq, mockRes);
-
-    expect(mockRes.status).toHaveBeenCalledWith(400);
-    expect(mockRes.json).toHaveBeenCalledWith({
-      error: "audioUrl is required",
-    });
-  });
-
-  test("route handler should call AIService and return transcription", async () => {
-    mockRouter = routes();
-    const routeHandler = mockRouter.get.mock.calls[0][1];
-
-    AIService.transcribeSpeech.mockResolvedValue("Mocked transcription");
-
-    const mockReq = {
-      params: { audioUrl: encodeURIComponent("http://audio.mp3") },
-    };
-    const mockRes = {
-      status: vi.fn().mockReturnThis(),
-      json: vi.fn(),
-    };
-
-    await routeHandler(mockReq, mockRes);
-
-    expect(AIService.transcribeSpeech).toHaveBeenCalledWith("http://audio.mp3", "", 0);
-    expect(mockRes.json).toHaveBeenCalledWith({
-      success: true,
-      transcription: "Mocked transcription",
-    });
-  });
-
-  test("route handler should catch errors and return 500", async () => {
-    mockRouter = routes();
-    const routeHandler = mockRouter.get.mock.calls[0][1];
-
-    AIService.transcribeSpeech.mockRejectedValue(
-      new Error("Transcription failed"),
-    );
-
-    const mockReq = {
-      params: { audioUrl: encodeURIComponent("http://audio.mp3") },
-    };
-    const mockRes = {
-      status: vi.fn().mockReturnThis(),
-      json: vi.fn(),
-    };
-
-    const consoleSpy = vi
-      .spyOn(console, "error")
-      .mockImplementation(() => {});
-
-    await routeHandler(mockReq, mockRes);
-
-    expect(mockRes.status).toHaveBeenCalledWith(500);
-    expect(mockRes.json).toHaveBeenCalledWith({
-      success: false,
-      error: "Transcription failed",
-    });
-
-    consoleSpy.mockRestore();
+  test("offers no route of its own, transcription of any address included", () => {
+    routes();
+    expect(router.get).not.toHaveBeenCalled();
   });
 });

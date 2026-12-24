@@ -68,7 +68,6 @@ lupos-bot/
 | `AlcoholService` | Simulated alcohol trait |
 | `BathroomService` | Simulated bathroom need trait |
 | `CurrentService` | Current state/context tracking |
-| `LightsService` | HTTP client for the Lights API |
 | `ScraperService` | Puppeteer-based web scraping |
 | `StatService` | User/server statistics |
 | `YapperService` | Top chatter ranking and role assignment |
