@@ -20,8 +20,9 @@ import { MongoClient } from "mongodb";
 import type { Collection, Document } from "mongodb";
 import { createVaultClient } from "@rodrigo-barraza/utilities-library/vault";
 import { EXCLUDE_SOFT_DELETED, MONGO_DB_NAME } from "#root/constants.ts";
+import { DISCORD_SNOWFLAKE_PATTERN } from "#root/constants/DiscordActionConstants.ts";
+import { errorMessage } from "#root/services/discord/errors.ts";
 
-const LINE = /^(\d{17,20})\s+(\d{17,20})$/;
 const BATCH_SIZE = 500;
 
 /** channelId → the ids of its messages, each once. */
@@ -37,12 +38,15 @@ export function parseDeletionList(text: string): {
   for (const [index, rawLine] of text.split("\n").entries()) {
     const line = rawLine.trim();
     if (!line) continue;
-    const match = LINE.exec(line);
-    if (!match) {
+    const ids = line.split(/\s+/);
+    if (
+      ids.length !== 2 ||
+      !ids.every((id) => DISCORD_SNOWFLAKE_PATTERN.test(id))
+    ) {
       malformedLines.push(index + 1);
       continue;
     }
-    const [, channelId, messageId] = match;
+    const [channelId, messageId] = ids;
     const messageIds = channels.get(channelId) ?? new Set<string>();
     channels.set(channelId, messageIds.add(messageId));
   }
@@ -84,6 +88,14 @@ export async function markListedDeletions(
   return { listed, marked };
 }
 
+/** The address given for this run; the vault is asked only without one. */
+export async function archiveAddress(): Promise<string> {
+  const mongoUri =
+    process.env.MONGO_URI || (await createVaultClient().fetch()).MONGO_URI;
+  if (!mongoUri) throw new Error("MONGO_URI is not set");
+  return mongoUri;
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const apply = args.includes("--apply");
@@ -101,11 +113,7 @@ async function main(): Promise<void> {
     );
   }
 
-  const secrets = await createVaultClient().fetch();
-  const mongoUri = process.env.MONGO_URI ?? secrets.MONGO_URI;
-  if (!mongoUri) throw new Error("MONGO_URI is not set");
-
-  const mongoClient = new MongoClient(mongoUri);
+  const mongoClient = new MongoClient(await archiveAddress());
   try {
     await mongoClient.connect();
     const { listed, marked } = await markListedDeletions(
@@ -130,7 +138,7 @@ if (
   try {
     await main();
   } catch (error: unknown) {
-    console.error(`❌ ${error instanceof Error ? error.message : error}`);
+    console.error(`❌ ${errorMessage(error)}`);
     process.exitCode = 1;
   }
 }
