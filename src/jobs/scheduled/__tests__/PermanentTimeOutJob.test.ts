@@ -4,6 +4,7 @@
 // ============================================================
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { DiscordAPIError } from "discord.js";
 import type { Client, GuildMember } from "discord.js";
 import {
   discordError,
@@ -65,17 +66,17 @@ afterEach(() => {
 function makeScene(present: string[]) {
   /** When each member may talk again, as Discord has it. */
   const mutedUntil = new Map<string, number>();
-  const timeout = vi.fn(async (userId: string, ms: number | null) => {
-    if (ms === null) mutedUntil.delete(userId);
-    else mutedUntil.set(userId, Date.now() + ms);
+  const timeout = vi.fn(async (userId: string, until: number | null) => {
+    if (until === null) mutedUntil.delete(userId);
+    else mutedUntil.set(userId, until);
   });
   const memberOf = (id: string) => ({
     id,
     guild,
     communicationDisabledUntilTimestamp: mutedUntil.get(id) ?? null,
-    timeout: async (ms: number | null) => {
+    disableCommunicationUntil: async (until: number | null) => {
       if (!present.includes(id)) throw discordError(10007, "Unknown Member");
-      await timeout(id, ms);
+      await timeout(id, until);
       return memberOf(id);
     },
   });
@@ -164,7 +165,7 @@ describe("PermanentTimeOutJob", () => {
     read.mockRestore();
     await vi.advanceTimersByTimeAsync(MINUTE);
     expect(db.collection("BotState").documents).toEqual([
-      { _id: "permanentTimeouts", until: { 1: mutedUntil.get("1") } },
+      { _id: "permanentTimeouts", until: { 1: [mutedUntil.get("1")] } },
     ]);
   });
 });
@@ -194,6 +195,43 @@ describe("PermanentTimeOutJob when someone is taken off the list", () => {
     listed.length = 0;
     await job.startJob(client);
     await vi.advanceTimersByTimeAsync(0);
+    expect(mutedUntil.size).toBe(0);
+  });
+
+  it("lifts a timeout whose answer never came, after a restart too", async () => {
+    listed.push("1");
+    const { client, mutedUntil, timeout } = makeScene(["1"]);
+    timeout.mockImplementationOnce(async (userId, until) => {
+      mutedUntil.set(userId, until!);
+      throw networkError();
+    });
+    await job.startJob(client);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mutedUntil.size).toBe(1);
+    await restart();
+    listed.length = 0;
+    await job.startJob(client);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mutedUntil.size).toBe(0);
+  });
+
+  it("lifts the timeout it gave before Discord refused to renew it", async () => {
+    const { client, mutedUntil, timeout } = await timedOut();
+    await restart();
+    timeout.mockRejectedValueOnce(
+      new DiscordAPIError(
+        { code: 50013, message: "Missing Permissions" },
+        50013,
+        403,
+        "PATCH",
+        "u",
+        {},
+      ),
+    );
+    await job.startJob(client);
+    await vi.waitFor(() => expect(timeout).toHaveBeenCalledTimes(2));
+    listed.length = 0;
+    await vi.advanceTimersByTimeAsync(MINUTE);
     expect(mutedUntil.size).toBe(0);
   });
 

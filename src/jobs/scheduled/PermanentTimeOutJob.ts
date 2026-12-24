@@ -3,6 +3,7 @@ import config from "#root/config.ts";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 import LogFormatter from "#root/formatters/LogFormatter.ts";
 import MongoService from "#root/services/MongoService.ts";
+import { isRefusal } from "#root/services/discord/errors.ts";
 import { isNotInGuild } from "#root/jobs/guildRoles.ts";
 import { runEvery } from "#root/jobs/schedule.ts";
 import type { Client, Guild, GuildMember } from "discord.js";
@@ -21,8 +22,8 @@ const STATE_ID = "permanentTimeouts";
 
 interface TimeoutStateDocument {
   _id: string;
-  /** When the timeout this job gave each user runs out (ms), by user id. */
-  until?: Record<string, number>;
+  /** When the timeouts this job gave each user run out (ms), by user id. */
+  until?: Record<string, number[]>;
 }
 
 /**
@@ -35,9 +36,11 @@ const liftAt = new Map<string, number>();
 /**
  * The stored `until`, in memory. Stored because someone can be taken off
  * the list after a restart, and only a timeout known to be this job's may
- * be lifted: a moderator can have set another since.
+ * be lifted: a moderator can have set another since. Each time is noted
+ * before the timeout is asked for, as Discord's answer can be lost; so
+ * there can be several, one of which Discord has.
  */
-const givenUntil = new Map<string, number>();
+const givenUntil = new Map<string, number[]>();
 let isRestored = false;
 let isStored = true;
 
@@ -61,7 +64,7 @@ async function syncState(): Promise<void> {
     if (!isRestored) {
       const state = await stateCollection().findOne({ _id: STATE_ID });
       for (const [userId, until] of Object.entries(state?.until ?? {})) {
-        if (!givenUntil.has(userId)) givenUntil.set(userId, until);
+        givenUntil.set(userId, [...until, ...(givenUntil.get(userId) ?? [])]);
       }
       isRestored = true;
     }
@@ -87,6 +90,24 @@ function forgetTimeout(userId: string) {
   isStored = false;
 }
 
+/** Note when a timeout asked for now will run out. */
+function planTimeout(userId: string): number {
+  const until = Date.now() + TIMEOUT_MS;
+  const running = (givenUntil.get(userId) ?? []).filter(
+    (earlier) => earlier > Date.now(),
+  );
+  givenUntil.set(userId, [...running, until]);
+  isStored = false;
+  return until;
+}
+
+function dropPlan(userId: string, until: number) {
+  const others = givenUntil.get(userId)?.filter((other) => other !== until);
+  if (others?.length) givenUntil.set(userId, others);
+  else givenUntil.delete(userId);
+  isStored = false;
+}
+
 /**
  * Time one listed user out and note when to do it next: when the timeout
  * runs out, or soon if it failed. Someone who is not in the server is
@@ -96,6 +117,7 @@ async function timeOutUser(
   client: Client,
   guild: Guild,
   userId: string,
+  until: number,
 ): Promise<void> {
   const functionName = "timeOutUsers";
   let member: GuildMember | undefined;
@@ -109,14 +131,10 @@ async function timeOutUser(
         TIMEOUT_MS / 1000,
       ),
     );
-    const { communicationDisabledUntilTimestamp: until } = await member.timeout(
-      TIMEOUT_MS,
-      "Permanent timeout job",
-    );
+    await member.disableCommunicationUntil(until, "Permanent timeout job");
     renewAt.set(userId, Date.now() + RENEW_AFTER_MS);
-    if (until) givenUntil.set(userId, until);
-    isStored = false;
   } catch (error: unknown) {
+    if (isRefusal(error)) dropPlan(userId, until);
     const isGone = isNotInGuild(error);
     renewAt.set(
       userId,
@@ -152,21 +170,27 @@ async function timeOutUser(
 async function liftTimeout(
   guild: Guild,
   userId: string,
-  until: number,
+  given: number[],
 ): Promise<void> {
   try {
     // The copy in memory can predate what a moderator did.
     const member = await guild.members.fetch({ user: userId, force: true });
     const current = member.communicationDisabledUntilTimestamp ?? 0;
-    if (Math.abs(current - until) <= SAME_TIMEOUT_WITHIN_MS) {
-      await member.timeout(null, "No longer on the permanent timeout list");
+    const isOurs = given.some(
+      (until) => Math.abs(current - until) <= SAME_TIMEOUT_WITHIN_MS,
+    );
+    if (isOurs) {
+      await member.disableCommunicationUntil(
+        null,
+        "No longer on the permanent timeout list",
+      );
       console.log(`🔊 [PermanentTimeOutJob] Timeout of ${userId} lifted`);
     }
     forgetTimeout(userId);
   } catch (error: unknown) {
     if (isNotInGuild(error)) {
       // A timeout outlasts leaving, so it is lifted if they come back.
-      liftAt.set(userId, until);
+      liftAt.set(userId, Math.max(...given));
       return;
     }
     liftAt.set(userId, Date.now() + RETRY_AFTER_MS);
@@ -193,17 +217,19 @@ export async function timeOutUsers(client: Client): Promise<void> {
   for (const userId of renewAt.keys()) {
     if (!userIds.includes(userId)) renewAt.delete(userId);
   }
-  for (const userId of userIds) {
-    liftAt.delete(userId);
-    if (Date.now() >= (renewAt.get(userId) ?? 0)) {
-      await timeOutUser(client, guild, userId);
-    }
+  for (const userId of userIds) liftAt.delete(userId);
+  const planned = userIds
+    .filter((userId) => Date.now() >= (renewAt.get(userId) ?? 0))
+    .map((userId) => ({ userId, until: planTimeout(userId) }));
+  await syncState();
+  for (const { userId, until } of planned) {
+    await timeOutUser(client, guild, userId, until);
   }
-  for (const [userId, until] of givenUntil) {
+  for (const [userId, given] of givenUntil) {
     if (userIds.includes(userId)) continue;
-    if (Date.now() >= until) forgetTimeout(userId);
+    if (Date.now() >= Math.max(...given)) forgetTimeout(userId);
     else if (Date.now() >= (liftAt.get(userId) ?? 0)) {
-      await liftTimeout(guild, userId, until);
+      await liftTimeout(guild, userId, given);
     }
   }
   await syncState();
@@ -216,11 +242,13 @@ const PermanentTimeOutJob = {
 
   /** Leaving and coming back does not end a permanent timeout. */
   async applyOnJoin(client: Client, member: GuildMember): Promise<void> {
-    const until = givenUntil.get(member.id);
+    const given = givenUntil.get(member.id);
     if (listedUserIds().includes(member.id)) {
-      await timeOutUser(client, member.guild, member.id);
-    } else if (until) {
-      await liftTimeout(member.guild, member.id, until);
+      const until = planTimeout(member.id);
+      await syncState();
+      await timeOutUser(client, member.guild, member.id, until);
+    } else if (given) {
+      await liftTimeout(member.guild, member.id, given);
     } else return;
     await syncState();
   },
