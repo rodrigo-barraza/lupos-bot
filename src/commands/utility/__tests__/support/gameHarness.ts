@@ -40,6 +40,7 @@ export const discordFailures = {
   update: 0,
   followUp: 0,
   send: 0,
+  sendAnswer: 0,
   editReply: 0,
   timeout: 0,
 };
@@ -123,6 +124,7 @@ interface Payload {
   components?: { components: { data: { custom_id?: string } }[] }[];
   allowedMentions?: { users?: string[] };
   ephemeral?: boolean;
+  nonce?: string;
 }
 
 /** Everything posted, in order. */
@@ -159,6 +161,7 @@ export class FakeMessage {
   }
 
   async edit(changes: Payload) {
+    if (!this.channel.isCached) throw new Error("ChannelNotCached");
     if (this.deleted) throw refusal(RESTJSONErrorCodes.UnknownMessage);
     discordCall("edit");
     refuseTooLong(changes);
@@ -197,6 +200,7 @@ export class FakeMessage {
 /** The bot's own client: who it is, and what the gateway tells it. */
 class FakeClient extends EventEmitter {
   user = { id: BOT_ID };
+  channels = { fetch: async (_id: string): Promise<unknown> => null };
 }
 
 export class FakeChannel {
@@ -205,6 +209,10 @@ export class FakeChannel {
   type = ChannelType.GuildText;
   /** Whether @everyone can read it. */
   isPublic: boolean;
+  /** An archived thread is not, and discord.js edits nothing in it then. */
+  isCached = true;
+  /** The messages by the nonce they were sent with. */
+  #sent = new Map<string, FakeMessage>();
   collectors: FakeCollector[] = [];
   /** Who wrote the channel's latest messages. */
   talkers: FakeMember[] = [];
@@ -240,7 +248,12 @@ export class FakeChannel {
 
   async send(payload: Payload) {
     discordCall("send");
-    return new FakeMessage(payload, this);
+    const { nonce, ...said } = payload;
+    const message = this.#sent.get(nonce ?? "") ?? new FakeMessage(said, this);
+    if (nonce) this.#sent.set(nonce, message);
+    // Discord posted it, and its answer never arrives.
+    discordCall("sendAnswer");
+    return message;
   }
 
   createMessageCollector(options: CollectorOptions) {
@@ -320,6 +333,13 @@ export class FakeGuild {
   channel = new FakeChannel(CHANNEL_ID, true, this.client);
   #members = new Map<string, FakeMember>();
 
+  constructor() {
+    this.client.channels.fetch = async () => {
+      this.channel.isCached = true;
+      return this.channel;
+    };
+  }
+
   channels = {
     cache: new Map([[CHANNEL_ID, this.channel]]),
     fetch: async () => this.channel,
@@ -388,7 +408,9 @@ export async function runCommand(
     guild,
     guildId: guild.id,
     channelId: guild.channel.id,
-    channel: guild.channel,
+    get channel() {
+      return guild.channel.isCached ? guild.channel : null;
+    },
     user: member.user,
     member,
     client: guild.client,
@@ -566,6 +588,7 @@ export function startOver() {
     update: 0,
     followUp: 0,
     send: 0,
+    sendAnswer: 0,
     editReply: 0,
     timeout: 0,
   });

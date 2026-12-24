@@ -10,7 +10,6 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
-  DiscordjsError,
   EmbedBuilder,
   RESTJSONErrorCodes,
 } from "discord.js";
@@ -69,6 +68,8 @@ interface Round {
   guesses: Map<string, Guess>;
   /** What the players read about them. */
   log: string[];
+  /** Whether its ending was sent as a new message. */
+  isPostedAnew: boolean;
 }
 
 const ROUND_MS = 60_000;
@@ -344,21 +345,23 @@ async function askForUnanswered(round: Round) {
   );
 }
 
-/** Refused by Discord, or by discord.js because the channel is gone. */
-const isFinal = (error: unknown) =>
-  isRefusal(error) || error instanceof DiscordjsError;
-
 /**
  * Shows the answer on the round's message, or on a new one when Discord
  * takes no more edits of that. Resolves with the message it is on, and
  * rejects while Discord is out of reach.
  */
 async function postEnding(round: Round, message: Message): Promise<Message> {
+  const { interaction } = round;
   const ended = renderEnded(round);
   try {
+    // An archived thread leaves the cache, and nothing in it can be edited
+    // until it is back there.
+    if (!interaction.channel && interaction.channelId) {
+      await interaction.client.channels.fetch(interaction.channelId);
+    }
     return await message.edit(ended);
   } catch (error: unknown) {
-    if (!isFinal(error)) throw error;
+    if (!isRefusal(error)) throw error;
     const { code } = error as { code?: number };
     if (code === RESTJSONErrorCodes.UnknownMessage) return message;
     console.error(
@@ -366,15 +369,20 @@ async function postEnding(round: Round, message: Message): Promise<Message> {
       code,
     );
   }
-  const { channel } = round.interaction;
+  const { channel } = interaction;
   if (!channel || !("send" in channel)) return message;
-  // A send whose answer was lost is not posted twice when it is repeated.
-  const nonce = `${round.interaction.id}-${round.unanswered.size}`;
-  const anew = { ...ended, nonce, enforceNonce: true };
-  return channel.send(anew).catch((error: unknown) => {
-    if (!isFinal(error)) throw error;
+  // Discord answers a second send of the same nonce with what the first one
+  // posted, which may say less than is known by now.
+  const isRepeated = round.isPostedAnew;
+  round.isPostedAnew = true;
+  const anew = { ...ended, nonce: interaction.id, enforceNonce: true };
+  try {
+    const posted = await channel.send(anew);
+    return isRepeated ? await posted.edit(ended) : posted;
+  } catch (error: unknown) {
+    if (!isRefusal(error)) throw error;
     return message;
-  });
+  }
 }
 
 /**
@@ -413,6 +421,7 @@ export async function playRound(
     unanswered: new Set(),
     guesses: new Map(),
     log: [],
+    isPostedAnew: false,
   };
   const message = await interaction.editReply(renderOpen(round));
   round.endsAt = Date.now() + ROUND_MS;
