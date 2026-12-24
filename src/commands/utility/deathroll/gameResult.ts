@@ -8,7 +8,7 @@ import type { ClientSession, Document } from "mongodb";
 import {
   computeLossStatsUpdate,
   computeWinStatsUpdate,
-  nextStreak,
+  getSeasonMMR,
 } from "./mmr.ts";
 import {
   computeDeathrollWinGold,
@@ -80,46 +80,80 @@ async function payWinner(
   }
 }
 
+type HistoryGame = Pick<
+  ReturnType<typeof buildGameRecord>,
+  "gameId" | "winnerId" | "timeoutMultiplier" | "season" | "endedAt"
+>;
+
+/** A player's numbers after these games, in the order in which they ended. */
+function replay(userId: string, games: HistoryGame[]) {
+  let stats: Partial<UserStats> | null = null;
+  for (const { winnerId, timeoutMultiplier, season, endedAt } of games) {
+    const computeStats =
+      winnerId === userId ? computeWinStatsUpdate : computeLossStatsUpdate;
+    stats = {
+      ...computeStats(stats, timeoutMultiplier, endedAt),
+      mmrSeason: season,
+      lastPlayedAt: endedAt,
+    };
+  }
+  return stats;
+}
+
 /**
- * A player's streaks by the history, in the order in which the games ended.
- * The best one may be older than the history.
+ * A player's numbers when a newer game of theirs was saved before this one:
+ * what they would be if both had been saved in time. A rating or a best
+ * streak that the history does not explain is older than the history. Such
+ * a rating moves on from what it was, and such a streak stays.
  */
-async function recountStreaks(
+async function computeLateStatsUpdate(
   session: ClientSession,
-  guildId: string,
+  record: ReturnType<typeof buildGameRecord>,
   userId: string,
-  storedBest = 0,
+  current: Partial<UserStats>,
+  onTop: ReturnType<typeof computeWinStatsUpdate>,
 ) {
-  const games = await getDeathrollCollections()
+  const { guildId, gameId } = record;
+  const games = (await getDeathrollCollections()
     .gamesCollection.find(
       { guildId, $or: [{ winnerId: userId }, { loserId: userId }] },
-      { session, projection: { winnerId: 1 } },
+      { session, projection: { rolls: 0 } },
     )
     .sort({ endedAt: 1 })
-    .toArray();
-  let currentStreak = 0;
-  let bestStreak = storedBest;
-  for (const { winnerId } of games) {
-    currentStreak = nextStreak(currentStreak, winnerId === userId);
-    bestStreak = Math.max(bestStreak, currentStreak);
-  }
-  return { currentStreak, bestStreak };
+    .toArray()) as unknown as HistoryGame[];
+  const before = replay(
+    userId,
+    games.filter((game) => game.gameId !== gameId),
+  );
+  const after = replay(userId, games)!;
+
+  const had = getSeasonMMR(current);
+  const explained = getSeasonMMR(before);
+  const isExplained =
+    explained.mmr === had.mmr && Math.abs(explained.rd - had.rd) < 1;
+  const { mmr, rd } = isExplained ? getSeasonMMR(after) : onTop;
+  const olderBest =
+    current.bestStreak === before?.bestStreak ? 0 : (current.bestStreak ?? 0);
+  return {
+    mmr,
+    rd,
+    currentStreak: after.currentStreak,
+    bestStreak: Math.max(olderBest, after.bestStreak ?? 0),
+  };
 }
 
 /**
  * Updates MMR, RD, streaks & metadata of both players, once the game is in
  * the history. When a newer one of theirs was saved before it, that one
- * stays their last game, and their streaks are counted anew.
+ * stays their last game.
  */
 async function updateBothStats(
   session: ClientSession,
-  guildId: string,
-  game: GameState,
-  result: GameResult,
+  record: ReturnType<typeof buildGameRecord>,
+  { winnerInfo, loserInfo }: GameResult,
 ) {
   const { statsCollection } = getDeathrollCollections();
-  const { endedAt, winnerId, loserId, winnerInfo, loserInfo } = result;
-  const multiplier = game.timeoutMultiplier || 1;
+  const { guildId, endedAt, winnerId, loserId, timeoutMultiplier } = record;
 
   const update = async (
     userId: string,
@@ -130,16 +164,16 @@ async function updateBothStats(
     const current = (await statsCollection.findOne(player, {
       session,
     })) as Partial<UserStats> | null;
-    const stats = computeStats(current, multiplier, endedAt);
-    const isLate = endedAt < (current?.lastPlayedAt ?? 0);
+    const stats = computeStats(current, timeoutMultiplier, endedAt);
+    const isLate = current && endedAt < (current.lastPlayedAt ?? 0);
     const $set = {
       mmrSeason: config.DEATHROLL_SEASON,
-      ...stats,
       ...(isLate
-        ? await recountStreaks(session, guildId, userId, current?.bestStreak)
+        ? await computeLateStatsUpdate(session, record, userId, current, stats)
         : {
+            ...stats,
             lastPlayedAt: endedAt,
-            lastStartingNumber: game.startingNumber,
+            lastStartingNumber: record.startingNumber,
             ...names,
           }),
     };
@@ -179,10 +213,9 @@ export async function recordGameResult(
   const { gamesCollection } = getDeathrollCollections();
   const gameId = recordIdOf(guildId, game.messageId);
 
-  await gamesCollection.insertOne(
-    buildGameRecord(gameId, guildId, game, result),
-    { session },
-  );
+  const record = buildGameRecord(gameId, guildId, game, result);
+
+  await gamesCollection.insertOne(record, { session });
   await payWinner(session, gameId, guildId, game, result);
-  await updateBothStats(session, guildId, game, result);
+  await updateBothStats(session, record, result);
 }

@@ -94,6 +94,40 @@ describe("a deathroll that is settled after a newer one", () => {
     });
   });
 
+  it("takes back a best streak that a late loss broke", async () => {
+    await save("win", 1);
+    await save("win", 3);
+    expect(statsOf("player").bestStreak).toBe(2);
+    await save("loss", 2);
+    expect(statsOf("player")).toMatchObject({
+      currentStreak: 1,
+      bestStreak: 1,
+    });
+  });
+
+  it("leaves the rating it would have left in time", async () => {
+    const games = [
+      ["loss", 1],
+      ["win", 2],
+      ["win", 5],
+    ] as const;
+    for (const [result, day] of games) await save(result, day);
+    const { mmr, rd } = statsOf("player");
+    startOver();
+    for (const [result, day] of games.toReversed()) await save(result, day);
+    expect(statsOf("player").mmr).toBe(mmr);
+    expect(statsOf("player").rd).toBeCloseTo(rd as number);
+  });
+
+  it("moves a rating on that is older than the history", async () => {
+    played({ mmr: 1200 });
+    await save("win", 2);
+    const { mmr } = statsOf("player");
+    await save("loss", 1);
+    expect(statsOf("player").mmr).toBeLessThan(mmr as number);
+    expect(statsOf("player").mmr).toBeGreaterThan(1100);
+  });
+
   it("keeps a best streak that is older than the history", async () => {
     played({ bestStreak: 7 });
     await save("win", 2);
