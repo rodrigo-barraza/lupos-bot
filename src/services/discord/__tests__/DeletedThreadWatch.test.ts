@@ -20,6 +20,7 @@ const fakes = vi.hoisted(() => ({
   running: [] as Promise<void>[],
   sleep: vi.fn(),
   archivableChannels: vi.fn(),
+  withdraw: vi.fn(),
 }));
 vi.mock("#root/services/MongoService.ts", () => ({
   default: { getDb: () => fakes.db },
@@ -33,6 +34,9 @@ vi.mock("#root/services/DiscordUtilityService.ts", () => ({
 }));
 vi.mock("#root/services/discord/MessageArchive.ts", () => ({
   archivableChannels: fakes.archivableChannels,
+}));
+vi.mock("#root/services/discord/ReactionHighlights.ts", () => ({
+  default: { withdraw: fakes.withdraw },
 }));
 vi.mock("@rodrigo-barraza/utilities-library", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -74,6 +78,7 @@ beforeEach(() => {
   const db = createFakeDb();
   fakes.db = db;
   messages = db.collection("Messages");
+  fakes.withdraw.mockReset().mockResolvedValue(undefined);
   fakes.sleep.mockReset().mockResolvedValue(undefined);
   fakes.archivableChannels.mockReset().mockResolvedValue(new Map());
   get.mockReset().mockRejectedValue(refusal(UnknownChannel));
@@ -103,6 +108,17 @@ it("lists a thread when Discord reports its deletion, and nothing else", async (
   await settle();
   expect(await readDeletedThreadIds(GUILD_ID)).toEqual(["22"]);
   expect(messages.documents).toMatchObject([{ isDeleted: true }]);
+});
+
+it("lists a deleted thread once its cards are marked", async () => {
+  fakes.withdraw.mockImplementation(async () => {
+    expect(await readDeletedThreadIds(GUILD_ID)).toEqual([]);
+  });
+  const thread = { id: "22", guild_id: GUILD_ID, parent_id: "21", type: 11 };
+  client.emit(Events.Raw, { t: "THREAD_DELETE", d: thread });
+  await settle();
+  expect(fakes.withdraw.mock.calls).toEqual([[client, "channel", ["22"]]]);
+  expect(await readDeletedThreadIds(GUILD_ID)).toEqual(["22"]);
 });
 
 describe("after the bot was away", () => {

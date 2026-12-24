@@ -2,16 +2,20 @@
 // HighlightDeletions.test.ts — what is deleted leaves #highlights
 // ============================================================
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChannelType, Events, MessageReferenceType } from "discord.js";
 import type { MongoClient } from "mongodb";
-import { OTHER_GUILD_ID } from "#root/services/__tests__/support/fakeDiscord.ts";
+import {
+  GUILD_ID,
+  OTHER_GUILD_ID,
+} from "#root/services/__tests__/support/fakeDiscord.ts";
 import {
   added,
   archive,
   cards,
   channel,
   client,
+  deletedThreads,
   edited,
   fetchChannel,
   field,
@@ -38,10 +42,13 @@ import {
 
 const { default: ReactionHighlights } =
   await import("../ReactionHighlights.ts");
+const { default: DeletedThreadWatch } =
+  await import("../DeletedThreadWatch.ts");
 
-useHighlightScene((client) =>
-  ReactionHighlights.listen(client, {} as MongoClient),
-);
+useHighlightScene((client) => {
+  ReactionHighlights.listen(client, {} as MongoClient);
+  DeletedThreadWatch.listen(client);
+});
 
 describe("what is deleted leaves #highlights", () => {
   const deletions: [name: string, delete_: (id: string) => void][] = [
@@ -297,6 +304,74 @@ describe("a card whose quote was deleted", () => {
     expect(highlights.send).not.toHaveBeenCalled();
     expect(cards.documents).toMatchObject([{ quotedMessageId: null }]);
     expect(cards.documents[0]).not.toHaveProperty("outdated");
+  });
+});
+
+describe("what was deleted while the bot was away", () => {
+  beforeEach(() => vi.useFakeTimers({ toFake: ["setTimeout"] }));
+  afterEach(() => vi.useRealTimers());
+
+  /** A new session, in which Discord knows only the public channel. */
+  async function comesBack() {
+    const general = channel(PUBLIC_ID, {
+      holds: [makeReacted([{ by: people(5) }])],
+    });
+    knows(general);
+    const guild = {
+      id: GUILD_ID,
+      available: true,
+      channels: {
+        cache: new Map([[PUBLIC_ID, general]]),
+        fetchActiveThreads: async () => ({ threads: new Map() }),
+      },
+    };
+    const get = vi.fn().mockRejectedValue(refusal("UnknownChannel"));
+    const guilds = { cache: new Map([[GUILD_ID, guild]]) };
+    Object.assign(client, { guilds, rest: { get } });
+    client.emit(Events.ShardReady, 0);
+    await vi.advanceTimersByTimeAsync(10_000);
+  }
+
+  /** One card about a message in it, and one that quotes another. */
+  function cardsFrom(channelId: string, type: ChannelType) {
+    posted({ quotedMessageId: "77", quotedChannelId: channelId });
+    posted({ messageId: "in it", highlightMessageId: "901", channelId });
+    archive.documents.push({
+      guildId: GUILD_ID,
+      channelId,
+      channel: { type, parentId: PUBLIC_ID },
+    });
+  }
+
+  it.each([
+    ["thread", THREAD_ID, ChannelType.PublicThread, [{ _id: THREAD_ID }]],
+    ["channel", STAFF_ID, ChannelType.GuildText, []],
+  ])("leaves #highlights, too: a %s", async (_name, id, type, recorded) => {
+    cardsFrom(id, type);
+    await comesBack();
+    await settle();
+    expect(highlights.delete.mock.calls).toEqual([["901"]]);
+    expect(highlights.edit).toHaveBeenCalledTimes(1);
+    expect(cards.documents).toMatchObject([
+      { messageId, quotedMessageId: null },
+    ]);
+    expect(deletedThreads.documents).toMatchObject(recorded);
+    expect(deletedThreads.documents).toHaveLength(recorded.length);
+  });
+
+  it("is not settled before the cards are marked", async () => {
+    cardsFrom(THREAD_ID, ChannelType.PublicThread);
+    const noPrimary = new Error("no primary");
+    vi.spyOn(cards, "updateMany").mockRejectedValueOnce(noPrimary);
+    await comesBack();
+    expect(deletedThreads.documents).toEqual([]);
+    expect(console.error).toHaveBeenCalledTimes(1);
+    vi.mocked(console.error).mockClear();
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle();
+    expect(deletedThreads.documents).toHaveLength(1);
+    expect(highlights.delete.mock.calls).toEqual([["901"]]);
   });
 });
 

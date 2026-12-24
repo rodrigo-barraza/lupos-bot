@@ -82,7 +82,9 @@ vi.mock("#root/services/MongoService.ts", () => ({
 vi.mock("#root/services/DiscordUtilityService.ts", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   runEventHandler: (_name: string, handler: () => Promise<void>) => {
-    running.push(handler());
+    const run = handler();
+    running.push(run);
+    return run;
   },
   default: {
     syncReactionsToMongo,
@@ -146,9 +148,11 @@ export function channel(id: string, options: ChannelOptions = {}) {
     const messageId = typeof wanted === "string" ? wanted : wanted.message;
     const found = holds.find((held) => (held as Message).id === messageId);
     if (!found) throw refusal("UnknownMessage");
+    if (!("channel" in found)) Object.assign(found, { channel: self });
     return found;
   });
-  return Object.assign(base, { guild, messages: { fetch } });
+  const self = Object.assign(base, { guild, messages: { fetch } });
+  return self;
 }
 
 export const threadUnder = (parent: FakeChannel, holds: object[] = []) =>
@@ -270,9 +274,14 @@ export const replyTo = (channelId: string) => ({
 
 // ─── What happens ───────────────────────────────────────────────
 
-/** Waits for everything the events so far have set going. */
+const { setImmediate } = globalThis;
+
+/** Waits for everything the events so far have set going, cards included. */
 export async function settle() {
   while (running.length > 0) await running.shift();
+  // Nothing here waits for a clock or a network: a turn is enough.
+  await new Promise((resolve) => setImmediate(resolve));
+  if (running.length > 0) await settle();
 }
 
 export const user = { id: "1001", username: "ben" };

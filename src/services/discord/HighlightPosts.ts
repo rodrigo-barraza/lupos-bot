@@ -101,6 +101,16 @@ export async function listHighlights(): Promise<StoredPost[]> {
   return collection().find().toArray();
 }
 
+/** The channels and threads that cards of this server show or quote. */
+export async function listShownChannels(guildId: string): Promise<string[]> {
+  const shown = await Promise.all(
+    ["channelId", "quotedChannelId"].map((field) =>
+      collection().distinct(field, { guildId }),
+    ),
+  );
+  return [...new Set<string>(shown.flat().filter(Boolean))];
+}
+
 // ─── What was deleted ───────────────────────────────────────────
 
 /**

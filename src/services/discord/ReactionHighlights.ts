@@ -54,31 +54,35 @@ function inLineUntilDone(work: () => Promise<void>, retryMs = FIRST_RETRY_MS): P
 
 /**
  * Something was deleted: messages, or a channel or thread with all it held.
- * Cards that show it go, and cards that quote it are drawn without it.
+ * Cards that show it go, and cards that quote it are drawn without it. Done
+ * once those cards are marked, for the marks outlast a restart.
  */
-function handleDeleted(client: Client, kind: DeletedKind, ids: string[]): Promise<void> {
+function withdraw(client: Client, kind: DeletedKind, ids: string[]): Promise<void> {
   noteDeleted(kind, ids);
-  return inLineUntilDone(async () => {
-    if (await markOutdated(kind, ids)) await redrawOutdated(client);
+  return new Promise((resolve) => {
+    void inLineUntilDone(async () => {
+      const isShown = await markOutdated(kind, ids);
+      resolve();
+      if (isShown) await redrawOutdated(client);
+    });
   });
 }
 
 /**
- * The deletions in Discord's own words, by id alone. discord.js reports
- * one only when it holds the channel or thread, and an archived thread has
- * left its cache.
+ * The deletions in Discord's own words, by id alone. discord.js reports a
+ * message only when it holds the channel or thread, and an archived thread
+ * has left its cache. Of a deleted thread, DeletedThreadWatch hears.
  */
 async function handleGatewayEvent(client: Client, { t: type, d: data }: GatewayDispatchPayload) {
   switch (type) {
     case GatewayDispatchEvents.MessageDelete:
-      if (data.guild_id === config.GUILD_ID_PRIMARY) await handleDeleted(client, "message", [data.id]);
+      if (data.guild_id === config.GUILD_ID_PRIMARY) await withdraw(client, "message", [data.id]);
       break;
     case GatewayDispatchEvents.MessageDeleteBulk:
-      if (data.guild_id === config.GUILD_ID_PRIMARY) await handleDeleted(client, "message", data.ids);
+      if (data.guild_id === config.GUILD_ID_PRIMARY) await withdraw(client, "message", data.ids);
       break;
-    case GatewayDispatchEvents.ThreadDelete:
     case GatewayDispatchEvents.ChannelDelete:
-      if (data.guild_id === config.GUILD_ID_PRIMARY) await handleDeleted(client, "channel", [data.id]);
+      if (data.guild_id === config.GUILD_ID_PRIMARY) await withdraw(client, "channel", [data.id]);
       break;
   }
 }
@@ -151,4 +155,4 @@ function listen(client: Client, mongo: MongoClient) {
     void runEventHandler("outdatedHighlights", () => inLineUntilDone(() => redrawOutdated(client))));
 }
 
-export default { listen };
+export default { listen, withdraw };
