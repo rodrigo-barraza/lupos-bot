@@ -19,12 +19,17 @@ const { noteMessageChanged, openSteerableTurn, resetTurnSteering } =
   await import("../TurnSteering.ts");
 
 type AgentRun = Parameters<Parameters<typeof runAgentTurn>[0]["ask"]>[0];
-type Step = Parameters<NonNullable<AgentRun["onEvent"]>>[0] | (() => void);
+type Steering = ReturnType<typeof openSteerableTurn>;
+type Step =
+  | Parameters<NonNullable<AgentRun["onEvent"]>>[0]
+  | ((steering: Steering) => void);
 
 const CHANNEL = "600000000000000001";
 const TRIGGER = "700000000000000001";
 const FIRST = "700000000000000002";
 const SECOND = "700000000000000003";
+const THIRD = "700000000000000004";
+const FOURTH = "700000000000000005";
 
 const START: Step = { type: "user_message", conversationId: "conv-1" };
 const DONE: Step = { type: "done" };
@@ -38,6 +43,23 @@ const uses = (name: string, result: object = {}): Step[] => [
   { type: "tool_execution", status: "calling", tool: { name } },
   { type: "tool_execution", status: "done", tool: { name, result } },
 ];
+const draws = (): Step[] => {
+  const [calling, done] = uses("generate_image");
+  return [calling, { type: "image", minioRef: "minio://gen/wolf.png" }, done];
+};
+const followUp = (id: string, posted?: Promise<string>) => ({
+  message: { id } as never,
+  replyMode: "name" as const,
+  turn: { role: "user", name: "alice", content: `follow-up ${id}` },
+  images: [`https://example.org/${id}.png`],
+  posted: posted ?? Promise.resolve(`input-${id}`),
+  ...(!posted && { inputId: `input-${id}` }),
+});
+const takes =
+  (id: string, posted?: Promise<string>) =>
+  ({ folds }: Steering) => {
+    folds.push(followUp(id, posted));
+  };
 const deletes = (id: string) => () => {
   DiscordState.cancelledMessageIds.add(id);
   noteMessageChanged(CHANNEL, id);
@@ -50,16 +72,7 @@ async function turnOf(...scripts: Step[][]) {
     channelId: CHANNEL,
     author: { id: "800000000000000001", username: "alice" },
   } as never);
-  for (const id of [FIRST, SECOND]) {
-    steering.folds.push({
-      message: { id } as never,
-      replyMode: "name",
-      turn: { role: "user", name: "alice", content: `follow-up ${id}` },
-      images: [`https://example.org/${id}.png`],
-      posted: Promise.resolve(`input-${id}`),
-      inputId: `input-${id}`,
-    });
-  }
+  for (const id of [FIRST, SECOND]) takes(id)(steering);
   const runs: AgentRun[] = [];
   const response = await runAgentTurn({
     triggerId: TRIGGER,
@@ -71,7 +84,7 @@ async function turnOf(...scripts: Step[][]) {
       const events = [];
       for (const step of scripts[runs.length - 1]) {
         if (typeof step === "function") {
-          step();
+          step(steering);
         } else {
           events.push(step);
           run.onEvent!(step);
@@ -81,7 +94,7 @@ async function turnOf(...scripts: Step[][]) {
       return { interrupted: false, ...aggregateAgentEvents(events) } as never;
     },
   });
-  steering.delivered = true;
+  steering.delivered = response !== null;
   // Whoever queues what is handed back passes over deleted messages.
   const handedBack = (await steering.settle())
     .map(({ message }) => message.id)
@@ -111,7 +124,7 @@ describe("runAgentTurn — a follow-up deleted while he answers", () => {
       ],
       [START, say("Without the first."), DONE],
     );
-    expect(response.text).toBe("Without the first.");
+    expect(response?.text).toBe("Without the first.");
     expect(runs).toHaveLength(2);
     expect(runs[1].messages).toEqual([
       { role: "user", content: "the question" },
@@ -126,14 +139,57 @@ describe("runAgentTurn — a follow-up deleted while he answers", () => {
     expect(handedBack).toEqual([]);
   });
 
-  it("starts over once, however many are deleted", async () => {
-    const { response, runs, steering } = await turnOf(
+  it("starts over again when another is deleted while he answers anew", async () => {
+    const { response, runs, handedBack } = await turnOf(
       [START, joins(FIRST, "iteration_start"), deletes(FIRST)],
-      [START, say("Answers the second too."), deletes(SECOND), DONE],
+      [START, say("Answers the second."), deletes(SECOND), DONE],
+      [START, say("Answers neither."), DONE],
+    );
+    expect(runs).toHaveLength(3);
+    expect(runs[2].messages).toEqual([
+      { role: "user", content: "the question" },
+      { role: "system", content: "" },
+    ]);
+    expect(response?.text).toBe("Answers neither.");
+    expect(handedBack).toEqual([]);
+  });
+
+  it("starts over three times at most, then leaves out what was for a deleted one", async () => {
+    const { response, runs } = await turnOf(
+      [START, joins(FIRST, "iteration_start"), deletes(FIRST)],
+      [START, deletes(SECOND)],
+      [START, takes(THIRD), joins(THIRD, "iteration_start"), deletes(THIRD)],
+      [
+        START,
+        say("Ramen on main."),
+        takes(FOURTH),
+        joins(FOURTH, "before_end"),
+        say("Takeout, yes."),
+        deletes(FOURTH),
+        DONE,
+      ],
+    );
+    expect(runs).toHaveLength(4);
+    expect(response?.text).toBe("Ramen on main.");
+  });
+
+  it("starts over for one Prism had not named yet when the answer was done", async () => {
+    const named = new Promise<string>((resolve) => {
+      setTimeout(() => resolve(`input-${THIRD}`), 5);
+    });
+    const { response, runs } = await turnOf(
+      [
+        START,
+        takes(THIRD, named),
+        joins(THIRD, "after_tools"),
+        say("Both."),
+        deletes(THIRD),
+        DONE,
+      ],
+      [START, say("One."), DONE],
     );
     expect(runs).toHaveLength(2);
-    expect(response.text).toBe("Answers the second too.");
-    expect(steering.quoteChanged).toBe(true);
+    expect(response?.text).toBe("One.");
   });
 
   it("starts over when it was deleted just as the answer was done", async () => {
@@ -142,7 +198,7 @@ describe("runAgentTurn — a follow-up deleted while he answers", () => {
       [START, say("One."), DONE],
     );
     expect(runs).toHaveLength(2);
-    expect(response.text).toBe("One.");
+    expect(response?.text).toBe("One.");
   });
 
   it("keeps an answer that was finished before he could read it", async () => {
@@ -154,7 +210,7 @@ describe("runAgentTurn — a follow-up deleted while he answers", () => {
       DONE,
     ]);
     expect(runs).toHaveLength(1);
-    expect(response.text).toBe("Ramen on main.");
+    expect(response?.text).toBe("Ramen on main.");
   });
 });
 
@@ -175,11 +231,11 @@ describe("runAgentTurn — a follow-up deleted after he acted", () => {
       { type: "done", ...recording },
     ]);
     expect(runs).toHaveLength(1);
-    expect(response.text).toBe("Your wolf.\n\nSundays too.");
-    expect(response.toolResults.map(({ name }) => name)).toEqual([
+    expect(response?.text).toBe("Your wolf.\n\nSundays too.");
+    expect(response?.toolResults.map(({ name }) => name)).toEqual([
       "generate_image",
     ]);
-    expect(response.audioRef).toBeNull();
+    expect(response?.audioRef).toBeNull();
   });
 
   it("posts an answer whole when it is to another follow-up as well", async () => {
@@ -193,11 +249,11 @@ describe("runAgentTurn — a follow-up deleted after he acted", () => {
       deletes(FIRST),
       DONE,
     ]);
-    expect(response.text).toBe("Ramen on main.\n\nTakeout, and Sundays.");
+    expect(response?.text).toBe("Ramen on main.\n\nTakeout, and Sundays.");
   });
 
-  it("posts the answer whole when nothing else would be left of it", async () => {
-    const { response } = await turnOf([
+  it("posts nothing when all he came to say was for the deleted one", async () => {
+    const { response, handedBack } = await turnOf([
       START,
       ...uses("react_to_discord_message"),
       joins(FIRST, "before_end"),
@@ -205,7 +261,45 @@ describe("runAgentTurn — a follow-up deleted after he acted", () => {
       deletes(FIRST),
       DONE,
     ]);
-    expect(response.text).toBe("Takeout, yes.");
+    expect(response).toBeNull();
+    expect(handedBack).toEqual([SECOND]);
+  });
+
+  it("holds to the same rule when he had started over before he acted", async () => {
+    const { response, runs, handedBack } = await turnOf(
+      [START, joins(FIRST, "iteration_start"), deletes(FIRST)],
+      [
+        START,
+        say("Sundays too."),
+        takes(THIRD),
+        joins(THIRD, "before_end"),
+        ...draws(),
+        say("Your wolf."),
+        deletes(THIRD),
+        DONE,
+      ],
+    );
+    expect(runs).toHaveLength(2);
+    expect(response?.text).toBe("Sundays too.");
+    expect(response?.images).toEqual([]);
+    expect(handedBack).toEqual([]);
+  });
+
+  it("posts the answer to two that joined together when one still stands", async () => {
+    const applied: Step = { type: "status", message: "turn_input_applied" };
+    const { response } = await turnOf([
+      START,
+      ...uses("react_to_discord_message"),
+      say("Ramen on main."),
+      joins(FIRST, "before_end"),
+      applied,
+      joins(SECOND, "before_end"),
+      applied,
+      say("Takeout, and Sundays."),
+      deletes(SECOND),
+      DONE,
+    ]);
+    expect(response?.text).toBe("Ramen on main.\n\nTakeout, and Sundays.");
   });
 
   it("counts a tool it does not know as acting", async () => {
@@ -218,5 +312,37 @@ describe("runAgentTurn — a follow-up deleted after he acted", () => {
       DONE,
     ]);
     expect(runs).toHaveLength(1);
+  });
+});
+
+describe("runAgentTurn — a turn that breaks off", () => {
+  it("does not draw again for a follow-up whose drawing was finished", async () => {
+    const { response, handedBack } = await turnOf([
+      START,
+      say("Ramen on main."),
+      joins(FIRST, "before_end"),
+      ...draws(),
+      joins(SECOND, "after_tools"),
+      say("And the wo"),
+    ]);
+    expect(response?.images).toHaveLength(1);
+    expect(handedBack).toEqual([SECOND]);
+  });
+
+  it("hands back what joined after he started over and got no answer", async () => {
+    const { response, handedBack } = await turnOf(
+      [START, joins(FIRST, "iteration_start"), deletes(FIRST)],
+      [
+        START,
+        say("Sundays too."),
+        takes(THIRD),
+        joins(THIRD, "before_end"),
+        takes(FOURTH),
+        joins(FOURTH, "iteration_start"),
+        say("And as for"),
+      ],
+    );
+    expect(response?.text).toBe("Sundays too.");
+    expect(handedBack).toEqual([THIRD, FOURTH]);
   });
 });

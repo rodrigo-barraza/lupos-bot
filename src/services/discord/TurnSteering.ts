@@ -19,12 +19,19 @@
 // the turn ended (`turn_end`), never acknowledged, or its turn failed,
 // was abandoned, or never got its reply posted — is handed back by
 // settle() to be queued as its own turn: 👀 never means "ignored".
-// One deleted by its author is taken back out of the turn (AgentTurn).
+// One deleted by its author is taken back out of the turn, which may run
+// again for it (AgentTurn): the folds stay with the turn, while what a run
+// read and did is read off that run's own events.
 // ============================================================
 
 import { isContextAsk } from "#root/services/discord/ContextAsk.ts";
 import { MessageType, type Message } from "discord.js";
 
+import {
+  answeredInputs,
+  readInputs,
+  withoutAnswersTo,
+} from "#root/services/AgentTurnEvents.ts";
 import PrismService, { conversationIdOf } from "#root/services/PrismService.ts";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 import type { ChatMessage } from "#root/services/AIService.ts";
@@ -51,15 +58,8 @@ import type {
 /** The one reaction a folded follow-up gets. */
 export const FOLDED_REACTION = "👀";
 
-// Boundaries at which Prism applies a mailbox entry BEFORE the model's
-// next pass — the reply that follows has seen it. `turn_end` only files
-// it into the transcript of a turn that is ending anyway.
-const ANSWERING_BOUNDARIES = new Set([
-  "iteration_start",
-  "after_tools",
-  "before_end",
-  "native_steer",
-]);
+/** How often a turn begins again for follow-ups that are deleted. */
+const MOST_RESTARTS = 3;
 
 // Tools that only look something up, by the verb they start with. Any other
 // name, a new one included, counts as acting: a drawing, a reaction, a
@@ -89,6 +89,44 @@ function keyOf(channelId: string, authorId: string): string {
 
 const activeTurns = new Map<string, SteerableTurn>();
 
+/** Something people can see, which a second run would do again. */
+function isAct(event: PrismSseEvent): boolean {
+  return (
+    event.type === "image" ||
+    (event.type === "tool_execution" &&
+      event.status === "calling" &&
+      !LOOKS_ONLY.test(event.tool?.name ?? ""))
+  );
+}
+
+/** One run of the turn's request. */
+class TurnRun {
+  /** Everything its stream has said so far. */
+  readonly events: PrismSseEvent[] = [];
+  /** The follow-ups (input ids) that were in the request from the start. */
+  readonly carried: ReadonlySet<string>;
+  readonly drop = new AbortController();
+
+  constructor(carried: Iterable<string> = []) {
+    this.carried = new Set(carried);
+  }
+
+  /** The follow-ups (input ids) the model has read. */
+  get read(): Set<string> {
+    return readInputs(this.events, this.carried);
+  }
+
+  /** Whether Prism has said what became of this follow-up. */
+  hasHeardOf(inputId: string): boolean {
+    return (
+      this.carried.has(inputId) ||
+      this.events.some(
+        ({ type, id }) => type === "turn_input" && id === inputId,
+      )
+    );
+  }
+}
+
 /** An addressed agent turn that follow-ups by its author may join. */
 export class SteerableTurn {
   readonly channelId: string;
@@ -96,10 +134,6 @@ export class SteerableTurn {
   readonly triggerMessageId: string;
   /** Prism username the turn runs under (the trigger author's). */
   readonly username: string;
-  conversationId: string | null = null;
-  closed = false;
-  /** The model finished the turn without error. */
-  modelReplied = false;
   /** Its reply reached Discord. */
   delivered = false;
   /**
@@ -108,15 +142,11 @@ export class SteerableTurn {
    * not freeze it (PromptBuilder rebaselines instead of committing).
    */
   quoteChanged = false;
-  readonly folds: FoldedMessage[] = [];
-  /** Prism input id → the boundary it was applied at. */
-  readonly applied = new Map<string, string>();
-  /** When the turn broke off: the inputs its finished replies are to. */
-  private answeredInputs = new Set<string>();
-  /** It did something people can see, which a second run would do again. */
-  private acted = false;
-  private startedOver = false;
-  private readonly drop = new AbortController();
+  folds: FoldedMessage[] = [];
+  private run = new TurnRun();
+  private restarts = 0;
+  /** The follow-ups (input ids) its reply answers, once it is over. */
+  private answered: ReadonlySet<string> = new Set();
 
   constructor(trigger: Message) {
     this.channelId = trigger.channelId;
@@ -125,47 +155,51 @@ export class SteerableTurn {
     this.username = trigger.author?.username || "unknown";
   }
 
-  /** Feed every /agent stream event of this turn through here. */
-  observe(event: PrismSseEvent): void {
-    this.conversationId ??= conversationIdOf(event);
-    if (event.type === "turn_input" && typeof event.id === "string") {
-      this.applied.set(event.id, String(event.boundary ?? ""));
+  /** The conversation Prism runs it in, once the stream has named it. */
+  get conversationId(): string | null {
+    for (const event of this.run.events) {
+      const conversationId = conversationIdOf(event);
+      if (conversationId) return conversationId;
     }
-    this.acted ||=
-      event.type === "image" ||
-      (event.type === "tool_execution" &&
-        event.status === "calling" &&
-        !LOOKS_ONLY.test(event.tool?.name ?? ""));
-    // The reply exists — nothing may join it any more.
-    if (event.type === "done") this.close();
+    return null;
+  }
+
+  /** Whether no follow-up may join it (any more). */
+  get closed(): boolean {
+    return activeTurns.get(keyOf(this.channelId, this.authorId)) !== this;
+  }
+
+  /** Accept follow-ups. */
+  open(): void {
+    activeTurns.set(keyOf(this.channelId, this.authorId), this);
   }
 
   /** Stop accepting follow-ups. Idempotent. */
   close(): void {
-    this.closed = true;
-    const key = keyOf(this.channelId, this.authorId);
-    if (activeTurns.get(key) === this) activeTurns.delete(key);
+    if (this.closed) return;
+    activeTurns.delete(keyOf(this.channelId, this.authorId));
   }
 
-  /** Whether the model saw this fold before a pass that could answer it. */
-  private wasRead({ inputId }: FoldedMessage): boolean {
-    return ANSWERING_BOUNDARIES.has(this.applied.get(inputId ?? "") ?? "");
+  /** Stop accepting follow-ups, and wait for those still on their way. */
+  async seal(): Promise<void> {
+    this.close();
+    await Promise.all(
+      this.folds.map(async (fold) => {
+        fold.inputId = await fold.posted;
+      }),
+    );
   }
 
-  /** Whether the model is still going to see this fold. */
-  private isWaiting({ inputId }: FoldedMessage): boolean {
-    return !this.closed && !!inputId && !this.applied.has(inputId);
-  }
-
-  private wasAnsweredInTurn(fold: FoldedMessage): boolean {
-    return this.modelReplied
-      ? this.wasRead(fold)
-      : this.answeredInputs.has(fold.inputId ?? "");
+  /** Feed every /agent stream event of this turn through here. */
+  observe(event: PrismSseEvent): void {
+    this.run.events.push(event);
+    // The reply exists — nothing may join it any more.
+    if (event.type === "done") this.close();
   }
 
   /** Aborts when the run must be dropped for a deleted follow-up. */
   get dropped(): AbortSignal {
-    return this.drop.signal;
+    return this.run.drop.signal;
   }
 
   /**
@@ -173,68 +207,57 @@ export class SteerableTurn {
    * and the turn can still be run again without it.
    */
   mustStartOver(): boolean {
-    if (this.acted || this.startedOver) return false;
+    const { run } = this;
+    if (this.restarts >= MOST_RESTARTS || run.events.some(isAct)) return false;
+    const { read } = run;
     return this.folds.some(
-      (fold) =>
-        DiscordState.isMessageCancelled(fold.message.id) &&
-        (this.wasRead(fold) || this.isWaiting(fold)),
+      ({ inputId, message }) =>
+        !!inputId &&
+        DiscordState.isMessageCancelled(message.id) &&
+        (read.has(inputId) || (!this.closed && !run.hasHeardOf(inputId))),
     );
   }
 
   /** One of its folds was deleted, or was taken when it already had been. */
   reconsider(): void {
     if (this.mustStartOver()) {
-      this.drop.abort(new Error("a follow-up was deleted"));
+      this.run.drop.abort(new Error("a follow-up was deleted"));
     }
   }
 
   /**
-   * Begin again, once: the follow-ups that still stand are part of the new
-   * run from its start, and are returned for it.
+   * Begin a new run, once this one is sealed. The follow-ups that still
+   * stand are in it from its start, and are returned for it; the others
+   * leave the turn.
    */
   startOver(): FoldedMessage[] {
-    this.startedOver = true;
-    this.conversationId = null;
-    this.applied.clear();
-    const standing = this.folds.filter(
+    this.restarts += 1;
+    this.folds = this.folds.filter(
       ({ inputId, message }) =>
         inputId && !DiscordState.isMessageCancelled(message.id),
     );
-    for (const { inputId } of standing) {
-      this.applied.set(inputId!, "iteration_start");
-    }
-    return standing;
+    this.run = new TurnRun(this.folds.map(({ inputId }) => inputId!));
+    this.open();
+    return [...this.folds];
   }
 
   /**
-   * Take in how the turn ended. Returns the inputs of deleted follow-ups
-   * its answer still follows.
+   * The last run is over, broken off when `interrupted`. Returns what it
+   * said and did without the answers only deleted follow-ups had asked for,
+   * or null when there are none to leave out.
    */
-  conclude({
-    text,
-    interrupted,
-    answeredInputs,
-  }: {
-    text?: string | null;
-    interrupted?: boolean;
-    answeredInputs?: string[];
-  }): Set<string> {
-    this.modelReplied = !interrupted;
-    this.answeredInputs = new Set(answeredInputs);
-    // Whatever it had finished answers what it was asked from the start.
-    if (text && this.startedOver) {
-      for (const { inputId } of this.folds) {
-        if (this.applied.get(inputId ?? "") === "iteration_start") {
-          this.answeredInputs.add(inputId!);
-        }
-      }
-    }
-    const deleted = this.folds.filter(
-      (fold) =>
-        this.wasRead(fold) && DiscordState.isMessageCancelled(fold.message.id),
+  conclude(interrupted: boolean): PrismSseEvent[] | null {
+    const { events, carried, read } = this.run;
+    const deleted = new Set(
+      this.folds
+        .filter(({ message }) => DiscordState.isMessageCancelled(message.id))
+        .map(({ inputId }) => inputId ?? "")
+        .filter((inputId) => read.has(inputId)),
     );
-    if (deleted.length) this.quoteChanged = true;
-    return new Set(deleted.map(({ inputId }) => inputId!));
+    if (deleted.size) this.quoteChanged = true;
+    const kept = withoutAnswersTo(events, deleted);
+    this.answered = answeredInputs(kept, carried, interrupted);
+    return kept.length < events.length ? kept : null;
   }
 
   /**
@@ -244,7 +267,7 @@ export class SteerableTurn {
    */
   answeredFoldTurns(): { id: string; turn: ChatMessage; quotedId?: string }[] {
     return this.folds
-      .filter((fold) => this.wasRead(fold))
+      .filter(({ inputId }) => this.answered.has(inputId ?? ""))
       .map((fold) => ({
         id: fold.message.id,
         turn: fold.turn,
@@ -258,14 +281,10 @@ export class SteerableTurn {
    * the caller queues those as their own turns.
    */
   async settle(): Promise<FoldedMessage[]> {
-    this.close();
-    const inputIds = await Promise.all(this.folds.map((fold) => fold.posted));
-    inputIds.forEach((inputId, index) => {
-      this.folds[index].inputId = inputId;
-    });
+    await this.seal();
     return this.folds.filter(
-      (fold) =>
-        fold.inputId && !(this.delivered && this.wasAnsweredInTurn(fold)),
+      ({ inputId }) =>
+        inputId && !(this.delivered && this.answered.has(inputId)),
     );
   }
 }
@@ -277,8 +296,7 @@ export class SteerableTurn {
  */
 export function openSteerableTurn(trigger: Message): SteerableTurn {
   const turn = new SteerableTurn(trigger);
-  activeTurns.get(keyOf(turn.channelId, turn.authorId))?.close();
-  activeTurns.set(keyOf(turn.channelId, turn.authorId), turn);
+  turn.open();
   return turn;
 }
 
@@ -488,7 +506,8 @@ export async function tryFoldIntoRunningTurn(
     quoted = await quotedMessageOf(message);
   }
   if (DiscordState.isMessageCancelled(message.id)) return true;
-  if (turn.closed) return false;
+  const { closed, conversationId } = turn;
+  if (closed || !conversationId) return false;
 
   let text: string;
   let images: string[];
@@ -515,7 +534,7 @@ export async function tryFoldIntoRunningTurn(
     images,
     // postAgentInput never throws — null is "not taken".
     posted: PrismService.postAgentInput(
-      turn.conversationId,
+      conversationId,
       { text, images },
       turn.username,
     ),
@@ -529,7 +548,7 @@ export async function tryFoldIntoRunningTurn(
     return DiscordState.isMessageCancelled(message.id);
   }
   console.log(
-    `🧵 [TurnSteering] Folded ${message.author.username}'s follow-up ${message.id} into running turn ${turn.conversationId} (input ${fold.inputId}).`,
+    `🧵 [TurnSteering] Folded ${message.author.username}'s follow-up ${message.id} into running turn ${conversationId} (input ${fold.inputId}).`,
   );
   if (DiscordState.isMessageCancelled(message.id)) {
     turn.reconsider();

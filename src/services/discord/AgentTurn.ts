@@ -3,14 +3,16 @@
 // ============================================================
 // A request ends early when the message it answers is deleted. When it is
 // a follow-up that joined it (TurnSteering) that gets deleted, the asker
-// has taken that part back, so the answer must not follow it:
-//   - the request is dropped and made again without the deleted message,
-//     once, with the follow-ups that still stand in it from the start;
-//   - unless it has already acted: a picture drawn or a reminder set is
-//     not made twice. It then runs to its end, and what he wrote or made
-//     only for the deleted message is left out where it stands apart,
-//     which it does when that message joined after he had finished what
-//     came before. An answer that mixes the two is posted as it is.
+// has taken that part back, so no answer to it may be posted. One rule
+// holds for every run of the request, the first or a later one:
+//   - while the run has done nothing people can see, it is dropped and the
+//     request is made again from the messages that still stand, up to
+//     three times;
+//   - once it has, or when the three are used up, it runs to its end: a
+//     picture drawn or a reminder set is not made twice. What he wrote or
+//     made after finishing the answer before is then posted only when a
+//     message that still stands had asked for it. An answer that mixes the
+//     two is posted as it is, and when nothing is left, nothing is posted.
 // ============================================================
 
 import { aggregateAgentEvents } from "#root/services/AgentTurnEvents.ts";
@@ -18,7 +20,10 @@ import type { ChatMessage } from "#root/services/AIService.ts";
 import type PrismService from "#root/services/PrismService.ts";
 import DiscordState from "#root/services/discord/DiscordState.ts";
 import { carriesMedia } from "#root/services/discord/TurnMedia.ts";
-import type { SteerableTurn } from "#root/services/discord/TurnSteering.ts";
+import type {
+  FoldedMessage,
+  SteerableTurn,
+} from "#root/services/discord/TurnSteering.ts";
 import type { PrismSseEvent } from "#root/types/prism.ts";
 
 export type AgentResponse = Awaited<
@@ -30,41 +35,6 @@ interface AgentRun {
   messages: ChatMessage[];
   onEvent?: (event: PrismSseEvent) => void;
   signal?: AbortSignal;
-}
-
-/**
- * The events without the answers that were only to `deleted` follow-ups. A
- * new answer begins at each `before_end` a follow-up joined at; it stays
- * when any other follow-up joined it before its end. The inputs stay too,
- * since they mark where the answer before them was finished.
- */
-export function withoutAnswersTo(
-  events: PrismSseEvent[],
-  deleted: ReadonlySet<string>,
-): PrismSseEvent[] {
-  const answers: PrismSseEvent[][] = [[]];
-  let joining = false;
-  for (const event of events) {
-    const joins = event.type === "turn_input";
-    if (joins && !joining && event.boundary === "before_end") answers.push([]);
-    answers[answers.length - 1].push(event);
-    joining = joins;
-  }
-  const isUnwanted = (answer: PrismSseEvent[], index: number) =>
-    index > 0 &&
-    answer.every(
-      ({ type, boundary, id }) =>
-        type !== "turn_input" ||
-        boundary === "turn_end" ||
-        deleted.has(String(id)),
-    );
-  return answers.flatMap((answer, index) =>
-    isUnwanted(answer, index)
-      ? answer.filter(({ type }) =>
-          ["turn_input", "done", "error"].includes(type),
-        )
-      : answer,
-  );
 }
 
 type Outcome = Pick<
@@ -92,28 +62,25 @@ function hasRecording({ toolResults }: Outcome, audioRef: string): boolean {
   );
 }
 
-/**
- * The response as it would be had the deleted follow-ups got no answer, or
- * as it is when that would leave nothing to post.
- */
-function leaveOut(
-  response: AgentResponse,
+/** The response as if `events` were all there was, or null for nothing. */
+function responseFrom(
   events: PrismSseEvent[],
-  deleted: ReadonlySet<string>,
-): AgentResponse {
-  const rest = outcomeOf(withoutAnswersTo(events, deleted));
-  if (!rest) return response;
+  response: AgentResponse,
+): AgentResponse | null {
+  const outcome = outcomeOf(events);
+  if (!outcome) return null;
   // The turn names its last recording as its own, whoever it was for.
-  const { audioRef } = rest;
+  const { audioRef } = outcome;
   if (audioRef && hasRecording(response, audioRef)) {
-    if (!hasRecording(rest, audioRef)) rest.audioRef = null;
+    if (!hasRecording(outcome, audioRef)) outcome.audioRef = null;
   }
-  return { ...response, ...rest };
+  return { ...response, ...outcome };
 }
 
 /**
- * Run the request `ask` makes until it has an answer. `directive` names the
- * message to answer, and the follow-ups that go with it from the start.
+ * Run the request `ask` makes until it has an answer, or null when all it
+ * came to was for follow-ups that are deleted. `directive` names the message
+ * to answer, and the follow-ups that go with it from the start.
  */
 export async function runAgentTurn({
   triggerId,
@@ -129,14 +96,12 @@ export async function runAgentTurn({
   steering?: SteerableTurn | null;
   onEvent?: (event: PrismSseEvent) => void;
   ask: (run: AgentRun) => Promise<AgentResponse>;
-}): Promise<AgentResponse> {
+}): Promise<AgentResponse | null> {
   // A trigger deleted mid-turn abandons the turn: the stream read stops
   // and Prism is told to stop the (otherwise still running) turn.
   const trigger = DiscordState.watchCancellation(triggerId);
-  let events: PrismSseEvent[] = [];
-  const run = (followUps: SteerableTurn["folds"], signals: AbortSignal[]) => {
-    events = [];
-    return ask({
+  const run = (followUps: FoldedMessage[], signals: AbortSignal[]) =>
+    ask({
       messages: [
         ...conversation,
         ...followUps.map(({ turn, images }) =>
@@ -150,30 +115,33 @@ export async function runAgentTurn({
       // return shape is identical either way.
       ...((onEvent || steering) && {
         onEvent: (event: PrismSseEvent) => {
-          events.push(event);
           steering?.observe(event);
           onEvent?.(event);
         },
         signal: AbortSignal.any(signals),
       }),
     });
-  };
   try {
     if (!steering) return await run([], [trigger.signal]);
-    let response = await run([], [trigger.signal, steering.dropped]).catch(
-      (error: unknown) => {
-        if (trigger.signal.aborted || !steering.dropped.aborted) throw error;
-        return null;
-      },
-    );
-    if (!response || steering.mustStartOver()) {
+    let followUps: FoldedMessage[] = [];
+    for (;;) {
+      const { dropped } = steering;
+      const response = await run(followUps, [trigger.signal, dropped]).catch(
+        (error: unknown) => {
+          if (trigger.signal.aborted || !dropped.aborted) throw error;
+          return null;
+        },
+      );
+      await steering.seal();
+      if (response && !steering.mustStartOver()) {
+        const kept = steering.conclude(!!response.interrupted);
+        return kept ? responseFrom(kept, response) : response;
+      }
       console.log(
         `🧵 [AgentTurn] A follow-up to ${triggerId} was deleted: answering again without it.`,
       );
-      response = await run(steering.startOver(), [trigger.signal]);
+      followUps = steering.startOver();
     }
-    const deleted = steering.conclude(response);
-    return deleted.size ? leaveOut(response, events, deleted) : response;
   } finally {
     trigger.dispose();
     // The stream is over — a follow-up from now on is its own turn.

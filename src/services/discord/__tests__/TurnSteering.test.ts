@@ -233,6 +233,22 @@ describe("tryFoldIntoRunningTurn — a follow-up deleted on the way", () => {
     expect(turn.folds).toEqual([]);
   });
 
+  it("is not posted to a run that began while what it quotes was fetched", async () => {
+    const { turn } = streamingTurn();
+    const quoted = fakeMessage({ authorId: BOB });
+    const followUp = Object.assign(fakeMessage({ referenceId: quoted.id }), {
+      channel: { messages: { cache: new Collection() } },
+      fetchReference: async () => {
+        turn.startOver();
+        return quoted;
+      },
+    });
+    expect(await tryFoldIntoRunningTurn(followUp as never, "reply")).toBe(
+      false,
+    );
+    expect(PrismService.postAgentInput).not.toHaveBeenCalled();
+  });
+
   it("drops the run when it went while the turn was taking it", async () => {
     const { turn } = streamingTurn();
     const followUp = fakeMessage();
@@ -263,10 +279,10 @@ describe("SteerableTurn.settle — folds the turn did not answer are handed back
       "native_steer",
     ]) {
       const { turn, followUp } = await foldOne(boundary);
+      turn.conclude(false);
       expect(turn.answeredFoldTurns().map((fold) => fold.id)).toEqual([
         followUp.id,
       ]);
-      turn.modelReplied = true;
       turn.delivered = true;
       await expect(turn.settle()).resolves.toEqual([]);
     }
@@ -275,8 +291,8 @@ describe("SteerableTurn.settle — folds the turn did not answer are handed back
   it("hands back a fold that only joined as the turn ended, or was never acknowledged", async () => {
     for (const boundary of ["turn_end", undefined]) {
       const { turn, followUp } = await foldOne(boundary);
+      turn.conclude(false);
       expect(turn.answeredFoldTurns()).toEqual([]);
-      turn.modelReplied = true;
       turn.delivered = true;
       const unanswered = await turn.settle();
       expect(unanswered.map((fold) => fold.message.id)).toEqual([followUp.id]);
@@ -290,7 +306,7 @@ describe("SteerableTurn.settle — folds the turn did not answer are handed back
     expect(await failed.turn.settle()).toHaveLength(1);
 
     const undelivered = await foldOne("before_end");
-    undelivered.turn.modelReplied = true; // e.g. trigger deleted before posting
+    undelivered.turn.conclude(false); // e.g. trigger deleted before posting
     expect(await undelivered.turn.settle()).toHaveLength(1);
   });
 
@@ -302,10 +318,11 @@ describe("SteerableTurn.settle — folds the turn did not answer are handed back
     const [answered, waiting] = [fakeMessage(), fakeMessage()];
     for (const [index, message] of [answered, waiting].entries()) {
       await tryFoldIntoRunningTurn(message, "name");
+      turn.observe({ type: "chunk", content: "Answers what was there." });
       const id = `input-${index + 1}`;
       turn.observe({ type: "turn_input", id, boundary: "before_end" });
     }
-    turn.conclude({ interrupted: true, answeredInputs: ["input-1"] });
+    turn.conclude(true);
     turn.delivered = true;
     const unanswered = await turn.settle();
     expect(unanswered.map((fold) => fold.message.id)).toEqual([waiting.id]);
@@ -327,7 +344,7 @@ describe("SteerableTurn.settle — folds the turn did not answer are handed back
     );
     const { turn } = streamingTurn();
     const folding = tryFoldIntoRunningTurn(fakeMessage(), "name");
-    turn.modelReplied = true;
+    turn.conclude(false);
     turn.delivered = true;
     const settled = turn.settle();
     answer("input-9"); // taken just as the turn sealed — never acknowledged

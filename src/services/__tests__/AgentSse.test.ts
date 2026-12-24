@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { aggregateAgentEvents } from "../AgentTurnEvents.ts";
+import { aggregateAgentEvents, answeredInputs } from "../AgentTurnEvents.ts";
 import { readSseEvents } from "../PrismService.ts";
 import type { PrismSseEvent } from "#root/types/prism.ts";
 
@@ -256,26 +256,28 @@ describe("aggregateAgentEvents — a turn that broke off", () => {
   });
 
   it("names the follow-ups its finished replies are to, not the one it broke off on", () => {
-    const turn = aggregateAgentEvents([
+    const events = [
       { type: "chunk", content: "Ramen on main." },
       { type: "turn_input", id: "input-1", boundary: "before_end" },
       { type: "chunk", content: "And takeout, yes." },
       { type: "turn_input", id: "input-2", boundary: "before_end" },
       { type: "chunk", content: "Sundays they" },
       { type: "error", message: "provider exploded" },
-    ]);
-    expect(turn.text).toBe("Ramen on main.\n\nAnd takeout, yes.");
-    expect(turn.answeredInputs).toEqual(["input-1"]);
+    ];
+    expect(aggregateAgentEvents(events).text).toBe(
+      "Ramen on main.\n\nAnd takeout, yes.",
+    );
+    expect([...answeredInputs(events, [], true)]).toEqual(["input-1"]);
   });
 
   it("counts no follow-up as answered when nothing was said between two", () => {
-    const turn = aggregateAgentEvents([
+    const events = [
       { type: "chunk", content: "Ramen on main." },
       { type: "turn_input", id: "input-1", boundary: "before_end" },
       { type: "turn_input", id: "input-2", boundary: "before_end" },
       { type: "error", message: "provider exploded" },
-    ]);
-    expect(turn.answeredInputs).toEqual([]);
+    ];
+    expect([...answeredInputs(events, [], true)]).toEqual([]);
   });
 
   it("keeps the reply finished before a follow-up joined, not the one begun after", () => {

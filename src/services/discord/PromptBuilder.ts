@@ -650,8 +650,9 @@ export interface GeneratedReply {
   /** The model, tokens and cost of the turn, for the reply's metrics. */
   spent?: TurnUsage;
   /**
-   * An ambient turn chose silence ([[pass]]): post nothing. The channel
-   * session was not committed.
+   * An ambient turn chose silence ([[pass]]), or whoever asked for what an
+   * addressed one came to has deleted it: post nothing. The channel session
+   * was not committed.
    */
   passed?: boolean;
   /**
@@ -1615,6 +1616,12 @@ export async function buildAndGenerateReply({
         }),
     });
 
+    if (!agentResponse) {
+      console.log(
+        `🗑️ [DiscordService] All ${(message as Message).id} came to was for follow-ups that are deleted: posting nothing.`,
+      );
+      return { ...NO_REPLY, passed: true };
+    }
     if (agentResponse.interrupted) {
       console.warn(
         `⚠️ [DiscordService] The turn for ${(message as Message).id} broke off — posting only what it had finished.`,

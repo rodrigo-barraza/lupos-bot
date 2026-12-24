@@ -569,7 +569,7 @@ describe("replyMessage — follow-ups folded into the turn", () => {
       if (boundary) {
         steering.observe({ type: "turn_input", id: "input-1", boundary });
       }
-      if (outcome === "replied") steering.modelReplied = true;
+      if (outcome === "replied") steering.conclude(false);
       if (outcome === "abandoned") DiscordState.markCancelled(trigger!.id);
       steering.close();
       return generated(
@@ -634,6 +634,17 @@ describe("replyMessage — follow-ups folded into the turn", () => {
         ).queuedDatum.message.id,
       ).toBe(followUp.id);
     }
+  });
+
+  it("nothing left to say to anyone still asking: posts nothing, not even that it failed", async () => {
+    vi.mocked(buildAndGenerateReply).mockResolvedValue(
+      generated({ generatedText: null, passed: true }) as never,
+    );
+    const trigger = fakeMessage();
+    await processMessage(client, mongoClients, trigger as never, "CREATE");
+    expect(buildAndGenerateReply).toHaveBeenCalledOnce();
+    expect(trigger.reply).not.toHaveBeenCalled();
+    expect(DiscordUtilityService.sendMessageInChunks).not.toHaveBeenCalled();
   });
 
   it("an ambient turn takes no follow-ups", async () => {

@@ -38,6 +38,7 @@ const PrismService = (await import("#root/services/PrismService.ts")).default;
 const ChannelSessionCache = (
   await import("#root/services/discord/ChannelSessionCache.ts")
 ).default;
+const DiscordState = (await import("../DiscordState.ts")).default;
 const { buildAndGenerateReply, pictureOf } =
   await import("../PromptBuilder.ts");
 const { aggregateAgentEvents } =
@@ -414,7 +415,7 @@ describe("buildAndGenerateReply — folded follow-ups", () => {
     expect(sentRequest().signal).toBeInstanceOf(AbortSignal);
     expect(steering.conversationId).toBe("conv-1");
     expect(steering.closed).toBe(true);
-    expect(steering.modelReplied).toBe(true);
+    expect(steering.answeredFoldTurns()).toHaveLength(1);
   });
 
   it("freezes an answered follow-up after the conversation and before the reply", async () => {
@@ -484,6 +485,28 @@ describe("buildAndGenerateReply — folded follow-ups", () => {
     } as never);
     expect(reply.generatedText).toBeNull();
     expect(steering.closed).toBe(true);
-    expect(steering.modelReplied).toBe(false);
+    expect(steering.answeredFoldTurns()).toEqual([]);
+  });
+
+  it("keeps quiet when all he came to was for a deleted follow-up", async () => {
+    const input = turnInput("mention");
+    const steering = steeringFor(input);
+    vi.mocked(PrismService.generateAgentResponse).mockImplementation(
+      async ({ onEvent }) => {
+        const tool = { name: "react_to_discord_message" };
+        onEvent?.({ type: "tool_execution", status: "calling", tool });
+        onEvent?.({ type: "turn_input", id: "input-1", boundary: "before_end" });
+        DiscordState.cancelledMessageIds.add(FOLLOW_UP_ID);
+        onEvent?.({ type: "chunk", content: "And takeout, yes." });
+        return { text: "And takeout, yes." } as never;
+      },
+    );
+    const reply = await buildAndGenerateReply({
+      ...(input as object),
+      steering,
+    } as never);
+    DiscordState.cancelledMessageIds.clear();
+    expect(reply).toMatchObject({ generatedText: null, passed: true });
+    expect(ChannelSessionCache.get("500000000000000001")).toBeUndefined();
   });
 });
