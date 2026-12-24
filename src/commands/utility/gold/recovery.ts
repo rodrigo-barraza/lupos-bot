@@ -8,6 +8,7 @@ import { recoverDeathrolls } from "../deathroll/persistence.ts";
 import { recoverRoyales } from "../deathroll/royalePersistence.ts";
 import { recoverHeists } from "../heist/heistPersistence.ts";
 import { returnAbandonedStakes } from "./goldEscrow.ts";
+import { checkTransactions } from "./goldTransaction.ts";
 import { settleGold } from "./settlement.ts";
 
 /**
@@ -16,6 +17,7 @@ import { settleGold } from "./settlement.ts";
  * Must run in the one process that plays the games. Never throws.
  */
 export function startGoldRecovery(client: Client) {
+  void checkTransactions();
   void settleGold("interrupted deathrolls", () => recoverDeathrolls(client));
   void settleGold("interrupted royales", () => recoverRoyales(client));
   void settleGold("interrupted heists", () => recoverHeists(client));

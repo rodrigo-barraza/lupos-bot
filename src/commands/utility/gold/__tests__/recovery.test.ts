@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   balance,
   collection,
+  hello,
   openHolds,
   playBeforeRestart,
   runCommand,
@@ -66,6 +67,27 @@ describe("the recovery at the start of the bot", () => {
     expect([balance("11"), balance("12")]).toEqual([100, 100]);
     expect(openHolds()).toEqual([]);
   });
+
+  it("says that a standalone Mongo moves no gold, and stops nothing", async () => {
+    await playBeforeRestart(goldInTheAir);
+    const complaint = expect.stringContaining("standalone server");
+    delete hello.setName;
+    startGoldRecovery(guild.asClient());
+    await settle();
+    expect(console.error).toHaveBeenCalledWith(complaint);
+    expect([balance("11"), balance("12")]).toEqual([100, 100]);
+  });
+
+  it.each([{ setName: "rs0" }, { msg: "isdbgrid" }])(
+    "says nothing of transactions to a Mongo that has them: %o",
+    async (answer) => {
+      delete hello.setName;
+      Object.assign(hello, answer);
+      startGoldRecovery(guild.asClient());
+      await settle();
+      expect(console.error).not.toHaveBeenCalled();
+    },
+  );
 
   it("returns a ransom while a game cannot be settled", async () => {
     await playBeforeRestart(goldInTheAir);

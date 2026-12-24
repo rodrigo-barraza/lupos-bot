@@ -72,31 +72,63 @@ const INDEXES: Record<
   ShockGameStatistics: [[PLAYER, UNIQUE]],
 };
 
-let prepared: Promise<void> | null = null;
+let prepared: Promise<unknown> | null = null;
 
-async function createIndexes() {
-  const db = getMongoDb();
-  await Promise.all(
-    Object.entries(INDEXES).flatMap(([name, indexes]) =>
-      indexes.map(([keys, options]) =>
-        db
-          .collection(name)
-          .createIndex(keys, { ...options, timeoutMS: GOLD_TIMEOUT_MS }),
-      ),
-    ),
-  );
-}
-
-/** Never rejects; after a failure the next transaction tries again. */
-function prepareCollections() {
-  prepared ??= createIndexes().catch((error: unknown) => {
-    prepared = null;
+async function createIndex(
+  name: string,
+  keys: IndexSpecification,
+  options?: CreateIndexesOptions,
+) {
+  try {
+    await getMongoDb()
+      .collection(name)
+      .createIndex(keys, { ...options, timeoutMS: GOLD_TIMEOUT_MS });
+  } catch (error: unknown) {
+    // Two first writes would make two wallets for one member without it.
+    if (options?.unique) throw error;
     console.error(
-      "[gold] Failed to ensure the indexes:",
+      `[gold] Failed to ensure an index of ${name}:`,
       utilities.errorMessage(error),
     );
+  }
+}
+
+/**
+ * Rejects while a unique index is missing, and with it the transaction
+ * that needed it; the next one tries again.
+ */
+function prepareCollections() {
+  prepared ??= Promise.all(
+    Object.entries(INDEXES).flatMap(([name, indexes]) =>
+      indexes.map(([keys, options]) => createIndex(name, keys, options)),
+    ),
+  ).catch((error: unknown) => {
+    prepared = null;
+    throw error;
   });
   return prepared;
+}
+
+/**
+ * Says in the log when this Mongo has no transactions: then no gold moves,
+ * and each command only knows that its own part failed. Never rejects.
+ */
+export async function checkTransactions() {
+  try {
+    const hello = await getMongoDb().command(
+      { hello: 1 },
+      { timeoutMS: GOLD_TIMEOUT_MS },
+    );
+    if (hello.setName || hello.msg === "isdbgrid") return;
+    console.error(
+      "[gold] This MongoDB is a standalone server, which has no transactions: no gold will move, and no finished game or guess will be saved. Run it as a replica set (one member is enough).",
+    );
+  } catch (error: unknown) {
+    console.error(
+      "[gold] Could not ask MongoDB whether it has transactions:",
+      utilities.errorMessage(error),
+    );
+  }
 }
 
 function isDuplicateKeyError(error: unknown) {
@@ -209,10 +241,15 @@ export async function resolveUnanswered<Outcome>(
     if (!isDuplicateKeyError(error)) return { ok: false, error: "unknown" };
   }
   try {
-    const receipt = await receipts().findOne({ _id: key }, options);
-    return receipt?.cancelled
+    // A receipt that a failover could still take back says nothing yet.
+    const receipt = await receipts().findOne(
+      { _id: key },
+      { ...options, readConcern: "majority", readPreference: "primary" },
+    );
+    if (!receipt) return { ok: false, error: "unknown" };
+    return receipt.cancelled
       ? { ok: false, error: "failed" }
-      : { ok: true, ...(receipt?.outcome as Outcome) };
+      : { ok: true, ...(receipt.outcome as Outcome) };
   } catch {
     return { ok: false, error: "unknown" };
   }

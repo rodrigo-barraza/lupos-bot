@@ -92,7 +92,7 @@ lupos-bot/
 
 - **Node.js** v20+ (ES Modules)
 - **Discord Bot Token** — with Message Content and Server Members privileged intents
-- **MongoDB** — for tracking users, messages, and personality state
+- **MongoDB** — for tracking users, messages, and personality state. It must be a replica set (one member is enough) or a sharded cluster: gold, games and guesses are saved in transactions, which a standalone server does not have
 - **MinIO** — for media archival (optional — graceful degradation)
 - **Prism Service** — accessible on the local network for AI capabilities
 - **Tools Service** — accessible on the local network for context pulling
@@ -170,7 +170,7 @@ npm run rescrape:channels  # Re-scrape channel data
 lupos-bot
 ├── prism-service (required) — AI gateway for chat, image gen, vision, TTS, STT
 │                              (every call sends PRISM_SERVICE_API_SECRET as x-api-secret)
-├── mongodb (required)       — Message storage, user tracking, personality state
+├── mongodb (required)       — Message storage, user tracking, personality state, gold (a replica set)
 ├── minio (optional)         — Media archival (avatars, attachments, banners)
 ├── tools-service (optional) — Context pulling, data enrichment
 └── vault-service (optional) — Centralized secret management
