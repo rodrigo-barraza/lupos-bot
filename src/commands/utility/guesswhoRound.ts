@@ -26,6 +26,7 @@ import { GUESSWHO_CORRECT_GOLD } from "./gold/goldMath.ts";
 import { creditGold, userInfoFromMember } from "./gold/goldRepository.ts";
 import { resolveUnanswered, tryOnce } from "./gold/goldTransaction.ts";
 import type { GoldAttempt } from "./gold/goldTransaction.ts";
+import { settleGold } from "./gold/settlement.ts";
 
 export interface GuessOption {
   userId: string;
@@ -203,7 +204,7 @@ function describeEnding(round: Round) {
 
 /** The message once the answer is out. */
 function renderEnded(round: Round) {
-  const { interaction, options, quote, log } = round;
+  const { interaction, options, quote, log, unanswered } = round;
   const { color, ...ending } = describeEnding(round);
   const embed = buildEmbed(round, "⏱️ ENDED", color);
   if (interaction.channel) {
@@ -217,6 +218,12 @@ function renderEnded(round: Round) {
     embed.addFields({ name: "📋 Guess Log", value: fitGuesses(log) });
   }
   embed.addFields(ending);
+  if (unanswered.size > 0) {
+    const pending = [...unanswered].map(
+      (userId) => `Couldn't tell yet whether <@${userId}>'s guess was saved`,
+    );
+    embed.addFields({ name: "❓ Pending", value: fitGuesses(pending) });
+  }
   const components = buildRows(options, ({ userId, displayName, isCorrect }) =>
     new ButtonBuilder()
       .setCustomId(`whosthat_${userId}_${isCorrect}_disabled`)
@@ -321,28 +328,52 @@ async function takeGuess(
   if (!collector.ended) await message.edit(renderOpen(round)).catch(() => {});
 }
 
-/** Reveals the answer once it is known which guesses are saved. */
-async function reveal(round: Round, message: Message) {
-  await Promise.all(round.claims.values());
+/** Asks what became of every guess whose answer was lost. Never rejects. */
+async function askForUnanswered(round: Round) {
   await Promise.all(
     [...round.unanswered].map(async (userId) => {
       const saved = await resolveUnanswered<Guess>(guessKey(round, userId));
+      if (!saved.ok && saved.error === "unknown") return;
+      round.unanswered.delete(userId);
       if (saved.ok) recordGuess(round, userId, saved);
     }),
   );
+}
+
+/** Shows the answer. Resolves with the message it is on. Never rejects. */
+async function postEnding(round: Round, message: Message): Promise<Message> {
   const ended = renderEnded(round);
   try {
-    await message.edit(ended);
+    return await message.edit(ended);
   } catch (error: unknown) {
     console.error(
       "Failed to edit guesswho final embed (token likely expired):",
       (error as { code?: number }).code,
     );
     const { channel } = round.interaction;
-    if (channel && "send" in channel) {
-      await channel.send(ended).catch(() => {});
-    }
+    if (!channel || !("send" in channel)) return message;
+    return channel.send(ended).catch(() => message);
   }
+}
+
+/**
+ * Reveals the answer once every guess was saved or not. One that nobody can
+ * tell of yet is said to be pending, and asked for until it is known.
+ */
+async function reveal(round: Round, message: Message) {
+  await Promise.all(round.claims.values());
+  await askForUnanswered(round);
+  const ending = await postEnding(round, message);
+  const { unanswered } = round;
+  if (unanswered.size === 0) return;
+  await settleGold(`guesses of ${round.interaction.id}`, async () => {
+    const pending = unanswered.size;
+    await askForUnanswered(round);
+    if (unanswered.size < pending) {
+      await ending.edit(renderEnded(round)).catch(() => {});
+    }
+    if (unanswered.size > 0) throw new Error("some are still unknown");
+  });
 }
 
 /** Posts a round and lets everyone guess until it ends. */

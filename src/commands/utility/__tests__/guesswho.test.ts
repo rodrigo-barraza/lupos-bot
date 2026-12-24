@@ -175,6 +175,40 @@ describe("a round", () => {
     expect(ledger("guesswho_correct")).toHaveLength(1);
   });
 
+  describe("whose last guess is still unknown at the reveal", () => {
+    /** Mongo answers again at the second time it is asked afterwards. */
+    async function endInOutage(commit: "before" | "after") {
+      const message = await round();
+      await vi.advanceTimersByTimeAsync(59_000);
+      failCommit(commit);
+      collection("GoldReceipts").fail("insertOne", 3, "before", 1);
+      click(bob, message, AUTHOR);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(embed(message).title).toContain("ENDED");
+      expect(field(message, "Time's Up")).toContain(`user-${AUTHOR}`);
+      expect(field(message, "Pending")).toBe(
+        "Couldn't tell yet whether <@12>'s guess was saved",
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(field(message, "Pending")).toBeUndefined();
+      return message;
+    }
+
+    it("names the winner as soon as the guess is known to be saved", async () => {
+      const message = await endInOutage("after");
+      expect(field(message, "Winner")).toBe("<@12> (+1 → **1** points)");
+      expect(field(message, "Time's Up")).toBeUndefined();
+      expect(ledger("guesswho_correct")).toHaveLength(1);
+    });
+
+    it("drops the guess once it is known that it never was", async () => {
+      const message = await endInOutage("before");
+      expect(field(message, "Time's Up")).toContain(`user-${AUTHOR}`);
+      expect(field(message, "Winner")).toBeUndefined();
+      expect(score("12")).toBeUndefined();
+    });
+  });
+
   it("goes by the guess that was saved when the next click asks for it", async () => {
     const message = await round();
     loseTheAnswer();
