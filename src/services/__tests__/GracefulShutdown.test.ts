@@ -1,6 +1,8 @@
 // The process ends inside Docker's ten seconds with nothing lost that could
 // still be written.
 
+import ecosystem from "../../../ecosystem.config.cjs";
+
 const order = vi.hoisted(() => [] as string[]);
 const settle = vi.hoisted(() => vi.fn());
 
@@ -87,5 +89,11 @@ describe("shutDown", () => {
     expect(exit).toHaveBeenCalledTimes(1);
     expect(exit).toHaveBeenCalledWith(1);
     expect(shutdown.SHUTDOWN_LIMIT_MS).toBeLessThan(10_000);
+  });
+
+  it("is given its time by PM2 too", () => {
+    for (const { kill_timeout } of ecosystem.apps) {
+      expect(kill_timeout).toBeGreaterThan(shutdown.SHUTDOWN_LIMIT_MS);
+    }
   });
 });
