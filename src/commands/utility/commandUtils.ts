@@ -330,7 +330,7 @@ function getGameTimeoutsCollection() {
 export interface GameTimeoutRecord {
   userId: string;
   guildId: string;
-  /** Epoch ms when the timeout ends. */
+  /** Epoch ms when the timeout ends, exactly as Discord has it. */
   until: number;
   reason: string;
   at: number;
@@ -359,9 +359,6 @@ export function clearGameTimeoutRecord(guildId: string, userId: string) {
     );
 }
 
-/** How far a member's timeout may end from the recorded end of a game's. */
-const GAME_TIMEOUT_SLACK_MS = 5_000;
-
 /** Whether the member is serving a timeout, whoever issued it. */
 export function isTimedOut(member: GuildMember, now = Date.now()): boolean {
   return (member.communicationDisabledUntilTimestamp ?? 0) > now;
@@ -369,13 +366,13 @@ export function isTimedOut(member: GuildMember, now = Date.now()): boolean {
 
 /**
  * Whether a game issued the timeout the member is serving. One that ends
- * earlier or later than the record says was set by a moderator since.
+ * at any other moment than the recorded one was set by a moderator since.
  */
 export async function isGameTimeout(member: GuildMember): Promise<boolean> {
-  const until = member.communicationDisabledUntilTimestamp ?? 0;
   const record = await fetchGameTimeout(member.guild.id, member.id);
   return (
-    record !== null && Math.abs(until - record.until) <= GAME_TIMEOUT_SLACK_MS
+    record !== null &&
+    record.until === member.communicationDisabledUntilTimestamp
   );
 }
 
@@ -425,9 +422,11 @@ export async function tryTimeoutMember(
       const servedUntil = member.communicationDisabledUntilTimestamp!;
       if (servedUntil >= Date.now() + clampedDuration) return { ok: true };
     }
-    const until = Date.now() + clampedDuration;
-    await member.timeout(clampedDuration, reason);
-    recordGameTimeout(member, until, reason);
+    const { communicationDisabledUntilTimestamp: until } = await member.timeout(
+      clampedDuration,
+      reason,
+    );
+    if (until) recordGameTimeout(member, until, reason);
     return { ok: true };
   } catch (error: unknown) {
     if ((error as { code?: number }).code === 50013) {

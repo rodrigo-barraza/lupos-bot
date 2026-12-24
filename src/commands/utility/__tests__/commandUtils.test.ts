@@ -315,7 +315,7 @@ describe("commandUtils", () => {
 
   describe("tryTimeoutMember", () => {
     it("times out a moderatable member with the clamped duration", async () => {
-      const timeout = vi.fn().mockResolvedValue(undefined);
+      const timeout = vi.fn().mockResolvedValue({});
       const member = { moderatable: true, timeout } as unknown as GuildMember;
 
       const result = await tryTimeoutMember(member, 60000, "test reason");
@@ -324,7 +324,7 @@ describe("commandUtils", () => {
     });
 
     it("clamps the duration to Discord's 28-day maximum", async () => {
-      const timeout = vi.fn().mockResolvedValue(undefined);
+      const timeout = vi.fn().mockResolvedValue({});
       const member = { moderatable: true, timeout } as unknown as GuildMember;
 
       await tryTimeoutMember(member, MAX_TIMEOUT_DURATION_MS * 2, "too long");
