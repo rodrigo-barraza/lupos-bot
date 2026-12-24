@@ -32,6 +32,7 @@ import {
   guardedFetch,
   readCapped,
 } from "#root/utilities/GuardedFetch.ts";
+import { inferExtension } from "#root/utilities/MediaExtensions.ts";
 import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
 const { default: MinioWrapper } = await import("../wrappers/MinioWrapper.ts");
 
@@ -56,24 +57,6 @@ const CONCURRENCY = 3;
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25MB
 const FETCH_TIMEOUT_MS = 30_000;
 
-const MIME_TO_EXT = {
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/gif": "gif",
-  "image/webp": "webp",
-  "image/svg+xml": "svg",
-  "image/apng": "apng",
-  "image/avif": "avif",
-  "video/mp4": "mp4",
-  "video/webm": "webm",
-  "video/quicktime": "mov",
-  "audio/mpeg": "mp3",
-  "audio/ogg": "ogg",
-  "audio/wav": "wav",
-  "audio/webm": "webm",
-  "application/pdf": "pdf",
-};
-
 interface ArchiveRef {
   hash: string;
   minioKey: string;
@@ -85,19 +68,6 @@ interface ArchiveRef {
 interface ExpiredResult {
   status: "expired";
   statusCode: number;
-}
-
-function inferExtension(contentType: string | null, url: string) {
-  if (contentType) {
-    const mimeBase = contentType.split(";")[0].trim().toLowerCase();
-    if (MIME_TO_EXT[mimeBase as keyof typeof MIME_TO_EXT]) return MIME_TO_EXT[mimeBase as keyof typeof MIME_TO_EXT];
-  }
-  try {
-    const pathname = new URL(url).pathname;
-    const ext = pathname.split(".").pop()?.toLowerCase();
-    if (ext && ext.length <= 5 && /^[a-z0-9]+$/.test(ext)) return ext;
-  } catch { /* ignore */ }
-  return "bin";
 }
 
 // ─── Stats ──────────────────────────────────────────────────────

@@ -12,6 +12,7 @@
 import type { Message } from "discord.js";
 import crypto from "crypto";
 import { guardedFetch, readCapped } from "#root/utilities/GuardedFetch.ts";
+import { inferExtension } from "#root/utilities/MediaExtensions.ts";
 import MinioWrapper from "#root/wrappers/MinioWrapper.ts";
 import ScraperService from "#root/services/ScraperService.ts";
 import utilities from "#root/utilities.ts";
@@ -37,47 +38,6 @@ const COLLECTION_NAME = "MediaHashes";
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25MB
 const FETCH_TIMEOUT_MS = 30_000;
 const CONCURRENCY_LIMIT = 3;
-
-/**
- * MIME type → file extension map for common media types.
- */
-const MIME_TO_EXT = {
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/gif": "gif",
-  "image/webp": "webp",
-  "image/svg+xml": "svg",
-  "image/apng": "apng",
-  "image/avif": "avif",
-  "video/mp4": "mp4",
-  "video/webm": "webm",
-  "video/quicktime": "mov",
-  "audio/mpeg": "mp3",
-  "audio/ogg": "ogg",
-  "audio/wav": "wav",
-  "audio/webm": "webm",
-  "application/pdf": "pdf",
-};
-
-/**
- * Infer file extension from content-type header or URL.
-
-
- */
-function inferExtension(contentType: string | null, url: string) {
-  if (contentType) {
-    // Strip parameters (e.g. "image/png; charset=utf-8" → "image/png")
-    const mimeBase = contentType.split(";")[0].trim().toLowerCase();
-    if (MIME_TO_EXT[mimeBase as keyof typeof MIME_TO_EXT]) return MIME_TO_EXT[mimeBase as keyof typeof MIME_TO_EXT];
-  }
-  // Fall back to URL extension
-  try {
-    const pathname = new URL(url).pathname;
-    const ext = pathname.split(".").pop()?.toLowerCase();
-    if (ext && ext.length <= 5 && /^[a-z0-9]+$/.test(ext)) return ext;
-  } catch { /* ignore */ }
-  return "bin";
-}
 
 // ─── In-memory hash cache ───────────────────────────────────────
 // Prevents redundant MongoDB lookups within the same process lifetime.
