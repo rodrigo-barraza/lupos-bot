@@ -10,8 +10,8 @@
 //   node src/scripts/clean-old-highlights.ts            # count only
 //   node src/scripts/clean-old-highlights.ts --apply    # remove or redraw
 //
-// It asks Discord about every card, so it takes about a second for each.
-// The bot may keep running, and running this again is safe.
+// It asks Discord about every card, one after the other: minutes, for some
+// hundreds. The bot may keep running, and running this again is safe.
 // ============================================================
 
 import { bootstrapEnvironment } from "@rodrigo-barraza/utilities-library/vault";
