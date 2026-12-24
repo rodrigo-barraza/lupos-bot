@@ -66,7 +66,7 @@ function channel(id: string, lastMessageMs: number | null) {
 
 type FakeChannel = { id: string };
 
-function clientWith(channels: FakeChannel[], guildFields = {}) {
+function clientWith(channels: FakeChannel[]) {
   const guild = {
     id: "guild",
     name: "guild",
@@ -77,7 +77,6 @@ function clientWith(channels: FakeChannel[], guildFields = {}) {
         threads: new Map<string, FakeChannel>(),
       })),
     },
-    ...guildFields,
   };
   const handlers: Record<string, (...args: unknown[]) => void> = {};
   const client = {
@@ -267,17 +266,11 @@ describe("a catch-up that fails", () => {
     expect(markedAt(archive)).toEqual(new Date(NOW + ROUND_DELAY_MS));
   });
 
-  it("is one that could not list the threads, or whose server is down", async () => {
-    const { client, guild } = clientWith([channel("general", NOW)], {
-      available: false,
-    });
+  it("is one that could not list the threads", async () => {
+    const { client, guild } = clientWith([channel("general", NOW)]);
+    guild.channels.fetchActiveThreads.mockRejectedValueOnce(new Error("503"));
     const done = catchUp(client, archiveMarkedAt(NOW - 60 * MINUTE).mongo);
     await vi.advanceTimersByTimeAsync(0);
-    expect(scrape).not.toHaveBeenCalled();
-
-    guild.available = true;
-    guild.channels.fetchActiveThreads.mockRejectedValueOnce(new Error("503"));
-    await vi.advanceTimersByTimeAsync(ROUND_DELAY_MS);
     expect(scrape).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(ROUND_DELAY_MS);
     await done;
@@ -375,6 +368,22 @@ describe("start", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(archive.docs("BotState")[0].closedSince).toHaveProperty(event);
     }
+  });
+
+  it("reads a server that was down as soon as it is back", async () => {
+    const archive = archiveMarkedAt(NOW - MINUTE);
+    const { client, guild, handlers } = clientWith([channel("general", NOW)]);
+    await ArchiveCatchUp.start(client, archive.mongo);
+    guild.available = false;
+    handlers.guildUnavailable();
+    await vi.advanceTimersByTimeAsync(60 * MINUTE);
+    expect(scrape).toHaveBeenCalledTimes(1);
+    guild.available = true;
+    guild.channels.cache.set("general", channel("general", Date.now()));
+    handlers.guildAvailable();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(readBackTo(scrape.mock.calls.length - 1)).toBe(NOW - OVERLAP_MS);
+    expect(archive.docs("BotState")[0].closedSince).toEqual({});
   });
 
   it("ensures the unique message id first, and goes on without it", async () => {

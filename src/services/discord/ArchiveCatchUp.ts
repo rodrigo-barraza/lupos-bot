@@ -13,9 +13,10 @@
 // stretch at a time and the mark follows, so an interruption costs one
 // stretch and never the rest.
 //
-// A channel closed to the bot does not hold the mark up. It has a mark of
-// its own instead, left where the channel was last read, and is read on
-// from there once it is open again.
+// What cannot be read does not hold the mark up: a channel closed to the
+// bot, a server that is down on Discord's side. It has a mark of its own
+// instead, left where it was last read, and is read on from there once
+// that works again.
 //
 // Both start from a mark, never from the newest archived message: one
 // write that succeeds after a stall would hide the hole behind it.
@@ -27,7 +28,7 @@ import {
   RESTJSONErrorCodes,
   SnowflakeUtil,
 } from "discord.js";
-import type { Client, GuildTextBasedChannel } from "discord.js";
+import type { Client, Guild, GuildTextBasedChannel } from "discord.js";
 import type { MongoClient, UpdateFilter } from "mongodb";
 import { sleep } from "@rodrigo-barraza/utilities-library";
 import { MONGO_DB_NAME } from "#root/constants.ts";
@@ -35,6 +36,7 @@ import {
   archivableChannels,
   canReadHistory,
   closedChannelIds,
+  isAccessRefused,
 } from "#root/services/discord/ArchivableChannels.ts";
 import {
   keptWriteCount,
@@ -66,7 +68,7 @@ interface ArchiveState {
   _id: string;
   /** The mark: everything said before it is archived... */
   at: Date;
-  /** ...but in these channels, closed to the bot, only up to their own. */
+  /** ...but in these channels and servers, closed to the bot, only up to their own. */
   closedSince?: Record<string, Date>;
 }
 
@@ -90,6 +92,9 @@ interface Reading {
 
 const STATE_ID = "archiveMark";
 
+/** A server's oldest channel can have the id of the server itself. */
+const GUILD_PREFIX = "guild-";
+
 const states = (mongo: MongoClient) =>
   mongo.db(MONGO_DB_NAME).collection<ArchiveState>("BotState");
 
@@ -100,8 +105,10 @@ const iso = (ms: number) => new Date(ms).toISOString();
 
 let catchingUp = false;
 let catchUpAgain = false;
-/** The channels that were closed to the bot when last looked at. */
+/** The channels and servers that were closed to the bot when last looked at. */
 let closedBefore = new Set<string>();
+/** When moveMark tries one again that looks open but could not be read. */
+const retries = new Map<string, { dueMs: number; pauseMs: number }>();
 
 // ─── Marks ──────────────────────────────────────────────────────
 
@@ -136,14 +143,18 @@ async function loadState(mongo: MongoClient): Promise<ArchiveState> {
   return { _id: STATE_ID, at };
 }
 
-/** Leave a mark for each closed channel; one that stands already stays. */
+/** Leave a mark for each closed one; one that stands already stays. */
 function closedMarks(closedIds: Set<string>, ms: number) {
   const marks = [...closedIds].map((id) => [`closedSince.${id}`, new Date(ms)]);
   return marks.length > 0 ? { $min: Object.fromEntries(marks) } : {};
 }
 
 function findClosed(client: Client): Set<string> {
-  return new Set([...client.guilds.cache.values()].flatMap(closedChannelIds));
+  const closed = [...client.guilds.cache.values()].flatMap((guild) => [
+    ...(guild.available === false ? [GUILD_PREFIX + guild.id] : []),
+    ...closedChannelIds(guild),
+  ]);
+  return new Set(closed);
 }
 
 // ─── Reading back ───────────────────────────────────────────────
@@ -248,11 +259,7 @@ async function readFromMark(
   const listing: Listing = new Map();
   let unlisted = 0;
   for (const guild of client.guilds.cache.values()) {
-    // Discord lists no channels of a server that is down on its side.
-    if (guild.available === false) {
-      unlisted++;
-      continue;
-    }
+    if (closed.has(GUILD_PREFIX + guild.id)) continue;
     listing.set(
       guild.id,
       await archivableChannels(guild, new Date(fromMs), () => unlisted++),
@@ -294,37 +301,48 @@ async function openChannel(
     ) {
       return "deleted";
     }
-    if ((error as { status?: number }).status === 403) return null;
+    if (isAccessRefused(error)) return null;
     throw error;
   }
 }
 
-/** Read one channel and its threads on from the mark it was left with. */
+/** The same for a server; one the bot has left counts as deleted. */
+function openGuild(client: Client, guildId: string): Guild | "deleted" | null {
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) return "deleted";
+  return guild.available === false ? null : guild;
+}
+
+/** Read a server, or a channel and its threads, on from its own mark. */
 async function readReopened(
   client: Client,
   mongo: MongoClient,
-  channelId: string,
+  id: string,
   since: Date,
-): Promise<boolean> {
-  const mark = `closedSince.${channelId}`;
-  const channel = await openChannel(client, channelId);
-  if (!channel) return true;
-  if (channel !== "deleted") {
+): Promise<"whole" | "failed" | "closed"> {
+  const mark = `closedSince.${id}`;
+  const place = id.startsWith(GUILD_PREFIX)
+    ? openGuild(client, id.slice(GUILD_PREFIX.length))
+    : await openChannel(client, id);
+  if (!place) return "closed";
+  if (place !== "deleted") {
     const fromMs = since.getTime() - OVERLAP_MS;
     let unlisted = 0;
-    const channels = channel.isThread()
-      ? new Collection([[channelId, channel as GuildTextBasedChannel]])
+    const [guild, channel] = "guild" in place ? [place.guild, place] : [place];
+    const onlyId = channel?.id ?? null;
+    const channels = channel?.isThread()
+      ? new Collection([[channel.id, channel as GuildTextBasedChannel]])
       : await archivableChannels(
-          channel.guild,
+          guild,
           new Date(fromMs),
           () => unlisted++,
-          channelId,
+          onlyId,
         );
     const outcome = await readOn(client, mongo, {
-      listing: new Map([[channel.guild.id, channels]]),
+      listing: new Map([[guild.id, channels]]),
       unlisted,
       fromMs,
-      onlyId: channelId,
+      onlyId,
       moveTo: async (toMs, sinceMs, closedIds) => {
         await updateState(mongo, {
           $set: { [mark]: new Date(toMs) },
@@ -332,10 +350,36 @@ async function readReopened(
         });
       },
     });
-    if (outcome !== "whole") return outcome === "closed";
+    if (outcome !== "whole") return outcome;
   }
   await updateState(mongo, { $unset: { [mark]: "" } });
-  return true;
+  retries.delete(id);
+  return "whole";
+}
+
+/**
+ * Try the marks whose channel or server looks open: a refusal that ends is
+ * announced by nothing. Each waits longer after every try, up to an hour.
+ */
+async function retryMarks(
+  client: Client,
+  mongo: MongoClient,
+  { closedSince = {} }: ArchiveState,
+  closed: Set<string>,
+): Promise<void> {
+  for (const [id, since] of Object.entries(closedSince)) {
+    const last = retries.get(id);
+    if (closed.has(id) || Date.now() < (last?.dueMs ?? 0)) continue;
+    const pauseMs = Math.min(2 * (last?.pauseMs ?? MARK_INTERVAL_MS), HOUR_MS);
+    retries.set(id, { dueMs: Date.now() + pauseMs, pauseMs });
+    try {
+      await readReopened(client, mongo, id, since);
+    } catch (error: unknown) {
+      console.warn(
+        `⚠️ [ArchiveCatchUp] ${id} not read on: ${errorMessage(error)}`,
+      );
+    }
+  }
 }
 
 /** Everything from the marks to now. Returns whether nothing is missing. */
@@ -343,7 +387,8 @@ async function runRound(client: Client, mongo: MongoClient): Promise<boolean> {
   const state = await loadState(mongo);
   let isWhole = await readFromMark(client, mongo, state);
   for (const [id, since] of Object.entries(state.closedSince ?? {})) {
-    if (!(await readReopened(client, mongo, id, since))) isWhole = false;
+    const outcome = await readReopened(client, mongo, id, since);
+    if (outcome === "failed") isWhole = false;
   }
   return isWhole;
 }
@@ -368,9 +413,19 @@ export async function catchUp(
   mongo: MongoClient,
 ): Promise<void> {
   catchUpAgain = true;
+  await readAlone(client, mongo);
+}
+
+/** One read at a time; a catch-up asked for meanwhile comes after it. */
+async function readAlone(
+  client: Client,
+  mongo: MongoClient,
+  readFirst?: () => Promise<void>,
+): Promise<void> {
   if (catchingUp) return;
   catchingUp = true;
   try {
+    await readFirst?.();
     while (catchUpAgain) {
       catchUpAgain = false;
       await readBack(client, mongo);
@@ -396,19 +451,22 @@ export async function moveMark(
   const at = new Date(Math.min(Date.now(), oldestRunningWriteMs() ?? Infinity));
   try {
     // A channel closed since the last look was heard until then at least.
-    const { at: lastAt } = await loadState(mongo);
+    const state = await loadState(mongo);
     await updateState(mongo, {
       $set: { at },
-      ...closedMarks(closed, lastAt.getTime()),
+      ...closedMarks(closed, state.at.getTime()),
     });
     closedBefore = closed;
+    await readAlone(client, mongo, () =>
+      retryMarks(client, mongo, state, closed),
+    );
   } catch (error: unknown) {
     console.warn(`⚠️ [ArchiveCatchUp] Mark not moved: ${errorMessage(error)}`);
   }
 }
 
 /**
- * Leave the marks of channels that just closed. One may open again before
+ * Leave the marks of what just closed. A channel may open again before
  * moveMark looks, and what was said in between is never heard of.
  */
 export async function noteClosed(
@@ -451,6 +509,8 @@ const ArchiveCatchUp = {
       );
     }
     client.on(Events.ShardReady, () => void catchUp(client, mongo));
+    client.on(Events.GuildAvailable, () => void catchUp(client, mongo));
+    client.on(Events.GuildUnavailable, () => void noteClosed(client, mongo));
     // What can close a channel: its own settings, a role, the bot's roles.
     client.on(Events.ChannelUpdate, () => void noteClosed(client, mongo));
     client.on(Events.GuildRoleUpdate, () => void noteClosed(client, mongo));

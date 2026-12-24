@@ -239,6 +239,36 @@ describe("a channel closed to the bot", () => {
     expect(state().closedSince).toEqual({});
   });
 
+  it("is tried again by the periodic step alone when a refusal may have ended", async () => {
+    const mods = fakeChannel("mods");
+    const discord = fakeDiscord(mods);
+    const { archive, contents, state } = archiveMarkedAt(START - MINUTE);
+    mods.say("unread", START - 1);
+    mods.state.refuses = true;
+    await catchUp(discord as never, archive.mongo);
+    const ask = vi
+      .spyOn(discord.channels, "fetch")
+      .mockRejectedValue(
+        Object.assign(new Error("Missing Access"), { status: 403 }),
+      );
+    const triedAt = new Set<number>();
+    for (let minute = 1; minute <= 200; minute++) {
+      vi.setSystemTime(START + minute * MINUTE);
+      const { length } = ask.mock.calls;
+      await moveMark(discord as never, archive.mongo);
+      if (ask.mock.calls.length > length) triedAt.add(minute);
+    }
+    expect([...triedAt]).toEqual([1, 3, 7, 15, 31, 63, 123, 183]);
+    expect(state().at).toEqual(new Date(START + 200 * MINUTE));
+
+    ask.mockRestore();
+    mods.state.refuses = false;
+    vi.setSystemTime(START + 243 * MINUTE);
+    await moveMark(discord as never, archive.mongo);
+    expect(contents()).toEqual(["unread"]);
+    expect(state().closedSince).toEqual({});
+  });
+
   it("is forgotten when it is deleted", async () => {
     const mods = fakeChannel("mods");
     const discord = fakeDiscord(mods);
@@ -248,6 +278,33 @@ describe("a channel closed to the bot", () => {
     expect(state().closedSince).toHaveProperty(mods.channel.id);
     discord.channels.cache.delete(mods.channel.id);
     await moveMark(discord as never, archive.mongo);
+    expect(state().closedSince).toEqual({});
+  });
+});
+
+describe("a server that is down while the gateway is up", () => {
+  it("is read on from the moment it went away", async () => {
+    const general = fakeChannel("general");
+    const discord = fakeDiscord(general);
+    const guild = discord.guilds.cache.get("guild")!;
+    const { archive, contents, state } = archiveMarkedAt(START - MINUTE);
+    await moveMark(discord as never, archive.mongo);
+    guild.available = false;
+    general.say("unheard", START + MINUTE);
+    for (let minute = 1; minute <= 90; minute++) {
+      vi.setSystemTime(START + minute * MINUTE);
+      await moveMark(discord as never, archive.mongo);
+    }
+    // A gateway session that starts over does not bring the server back.
+    await catchUp(discord as never, archive.mongo);
+    expect(state()).toEqual({
+      _id: "archiveMark",
+      at: new Date(START + 90 * MINUTE),
+      closedSince: { "guild-guild": new Date(START) },
+    });
+    guild.available = true;
+    await catchUp(discord as never, archive.mongo);
+    expect(contents()).toEqual(["unheard"]);
     expect(state().closedSince).toEqual({});
   });
 });
