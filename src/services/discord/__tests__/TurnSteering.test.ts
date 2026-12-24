@@ -233,21 +233,32 @@ describe("tryFoldIntoRunningTurn — a follow-up deleted on the way", () => {
     expect(turn.folds).toEqual([]);
   });
 
-  it("is not posted to a run that began while what it quotes was fetched", async () => {
-    const { turn } = streamingTurn();
-    const quoted = fakeMessage({ authorId: BOB });
-    const followUp = Object.assign(fakeMessage({ referenceId: quoted.id }), {
-      channel: { messages: { cache: new Collection() } },
-      fetchReference: async () => {
-        turn.startOver();
-        return quoted;
-      },
-    });
-    expect(await tryFoldIntoRunningTurn(followUp as never, "reply")).toBe(
-      false,
-    );
-    expect(PrismService.postAgentInput).not.toHaveBeenCalled();
-  });
+  it.each([
+    ["is queued while that run has no conversation yet", undefined],
+    ["joins that run once it has its conversation", "conv-2"],
+  ])(
+    "quotes something fetched while the turn began again: %s",
+    async (_what, conversationId) => {
+      const { turn } = streamingTurn();
+      const quoted = fakeMessage({ authorId: BOB });
+      const followUp = Object.assign(fakeMessage({ referenceId: quoted.id }), {
+        channel: { messages: { cache: new Collection() } },
+        fetchReference: async () => {
+          turn.startOver();
+          if (conversationId) {
+            turn.observe({ type: "user_message", conversationId });
+          }
+          return quoted;
+        },
+      });
+      expect(await tryFoldIntoRunningTurn(followUp as never, "reply")).toBe(
+        !!conversationId,
+      );
+      expect(
+        vi.mocked(PrismService.postAgentInput).mock.calls.map(([id]) => id),
+      ).toEqual(conversationId ? [conversationId] : []);
+    },
+  );
 
   it("drops the run when it went while the turn was taking it", async () => {
     const { turn } = streamingTurn();
