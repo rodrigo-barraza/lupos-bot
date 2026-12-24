@@ -43,22 +43,13 @@ export interface AgentTurnResult {
 }
 
 /**
- * Split streamed text at tool-call boundaries: each agentic pass's
- * chunks form one segment. Only the LAST non-empty segment is the
- * reply — models sometimes leak planning/reasoning as content on
- * mid-loop passes, and joining every pass would prepend that noise
- * to the real answer. Last NON-EMPTY (not merely last) so a reply
- * written just before a trailing tool call (e.g.
- * react_to_discord_message) still counts when the final pass is
- * silent.
+ * The reply is the last pass that wrote anything: models leak planning as
+ * content on earlier passes, and a pass after a trailing tool call (a
+ * reaction) may be silent.
  *
- * A follow-up folded in through POST /agent/input and applied at
- * `before_end` is the exception: the pass before it had already
- * written the finished reply to the trigger, and the turn only went
- * on to answer the follow-up — both answers are the reply. (At any
- * other boundary the fold needs no split: `iteration_start` and
- * `after_tools` follow a tool call, `turn_end` has no text after it,
- * and `native_steer` lands mid-stream inside one continuing pass.)
+ * A follow-up applied at `before_end` is the exception: the pass before it
+ * had already finished the reply to the trigger, so both answers are the
+ * reply. The other boundaries follow a tool call or land inside one pass.
  *
  * A turn that broke off has no last pass, only those finished replies.
  */

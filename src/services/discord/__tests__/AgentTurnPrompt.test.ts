@@ -38,7 +38,8 @@ const PrismService = (await import("#root/services/PrismService.ts")).default;
 const ChannelSessionCache = (
   await import("#root/services/discord/ChannelSessionCache.ts")
 ).default;
-const { buildAndGenerateReply } = await import("../PromptBuilder.ts");
+const { buildAndGenerateReply, pictureOf } =
+  await import("../PromptBuilder.ts");
 const { openSteerableTurn, resetTurnSteering } =
   await import("../TurnSteering.ts");
 
@@ -133,6 +134,29 @@ describe("buildAndGenerateReply — agent request", () => {
   });
 });
 
+describe("buildAndGenerateReply — what an answer took", () => {
+  it("hands back the model, tokens and cost Prism reported", async () => {
+    vi.mocked(PrismService.generateAgentResponse).mockResolvedValue({
+      text: "main street",
+      images: [],
+      toolCalls: [],
+      toolResults: [],
+      audioRef: null,
+      model: "some-model",
+      provider: "some-provider",
+      usage: { inputTokens: 1200, outputTokens: 30 },
+      estimatedCost: 0.004,
+    } as never);
+    const { spent } = await buildAndGenerateReply(turnInput("mention"));
+    expect(spent).toEqual({
+      model: "some-model",
+      provider: "some-provider",
+      usage: { inputTokens: 1200, outputTokens: 30 },
+      estimatedCost: 0.004,
+    });
+  });
+});
+
 describe("buildAndGenerateReply — when people last spoke", () => {
   const BOB_ID = "800000000000000002";
   const HOUR = 60 * 60 * 1000;
@@ -203,7 +227,7 @@ describe("buildAndGenerateReply — ambient turns", () => {
     expect(ChannelSessionCache.get("500000000000000001")).toBeUndefined();
   });
 
-  it('an ambient turn that fails is silence, not the "..." fallback', async () => {
+  it("a turn that fails comes back empty, whoever it was for", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.mocked(PrismService.generateAgentResponse).mockRejectedValue(
       new Error("Prism API error: 500"),
@@ -213,7 +237,7 @@ describe("buildAndGenerateReply — ambient turns", () => {
     ).toBeNull();
     expect(
       (await buildAndGenerateReply(turnInput("mention"))).generatedText,
-    ).toBe("...");
+    ).toBeNull();
   });
 
   it("a real ambient reply is posted and committed like any other", async () => {
@@ -223,6 +247,92 @@ describe("buildAndGenerateReply — ambient turns", () => {
     expect(reply.passed).toBeUndefined();
     expect(reply.generatedText).toBe("ramen? the one on main, obviously");
     expect(commit).toHaveBeenCalledOnce();
+  });
+});
+
+describe("buildAndGenerateReply — a turn that broke off", () => {
+  const brokenOff = () =>
+    vi.mocked(PrismService.generateAgentResponse).mockResolvedValue({
+      text: "",
+      images: [{ data: "aW1n", mimeType: "image/png" }],
+      toolCalls: [],
+      toolResults: [],
+      audioRef: null,
+      interrupted: true,
+    } as never);
+
+  it("posts what it had finished and keeps it out of the frozen session", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const commit = vi.spyOn(ChannelSessionCache, "commit");
+    const invalidate = vi.spyOn(ChannelSessionCache, "invalidate");
+    brokenOff();
+    const reply = await buildAndGenerateReply(turnInput("mention"));
+    expect(reply.image).toEqual(Buffer.from("img"));
+    expect(commit).not.toHaveBeenCalled();
+    expect(invalidate).toHaveBeenCalledWith("500000000000000001");
+  });
+
+  it("is silence when nobody had asked", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    brokenOff();
+    const reply = await buildAndGenerateReply(turnInput("ambient"));
+    expect(reply).toMatchObject({ generatedText: null, image: null });
+  });
+});
+
+describe("pictureOf", () => {
+  const drawing = (prompt: string, status = "done") => ({
+    name: "generate_image",
+    args: { prompt },
+    result: {},
+    status,
+  });
+
+  it("takes the last picture with the prompt of the drawing it came from", () => {
+    const first = drawing("a wolf");
+    const second = drawing("a wolf with a hat");
+    const failed = drawing("a wolf with two hats", "error");
+    expect(
+      pictureOf({
+        images: [
+          { data: "Zmlyc3Q=", madeBy: first },
+          { data: "c2Vjb25k", madeBy: second },
+        ],
+        toolCalls: [first, second, failed],
+        toolResults: [first, second, failed],
+      } as never),
+    ).toMatchObject({
+      image: Buffer.from("second"),
+      imageUrl: null,
+      imagePrompt: "a wolf with a hat",
+    });
+  });
+
+  it("passes over a failed drawing when the picture does not say who made it", () => {
+    expect(
+      pictureOf({
+        images: [{ minioRef: "minio://images/a.png" }],
+        toolCalls: [],
+        toolResults: [drawing("a wolf"), drawing("a cat", "error")],
+      } as never),
+    ).toMatchObject({
+      image: null,
+      imageUrl: "minio://images/a.png",
+      imagePrompt: "a wolf",
+    });
+  });
+
+  it("posts a tool's own picture when the turn carried none", () => {
+    const url = "https://files.example.com/qr.png";
+    expect(
+      pictureOf({
+        images: [],
+        toolCalls: [],
+        toolResults: [
+          { name: "generate_qr_code", result: { display: { kind: "image", url } } },
+        ],
+      } as never),
+    ).toMatchObject({ image: null, imageUrl: url, imagePrompt: null });
   });
 });
 
@@ -347,7 +457,7 @@ describe("buildAndGenerateReply — folded follow-ups", () => {
       ...(input as object),
       steering,
     } as never);
-    expect(reply.generatedText).toBe("...");
+    expect(reply.generatedText).toBeNull();
     expect(steering.closed).toBe(true);
     expect(steering.modelReplied).toBe(false);
   });

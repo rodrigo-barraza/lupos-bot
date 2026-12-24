@@ -35,7 +35,7 @@ import PrismService from "#root/services/PrismService.ts";
 import CensorService from "#root/services/CensorService.ts";
 import DiscordState from "#root/services/discord/DiscordState.ts";
 import type { AgentStatusTracker } from "#root/services/discord/AgentStatusTracker.ts";
-import type { PrismSseEvent } from "#root/types/prism.ts";
+import type { AgentUsage, PrismSseEvent } from "#root/types/prism.ts";
 import {
   mightBeImageRequest,
   findUntaggedNameMatches,
@@ -59,7 +59,6 @@ import {
   splitEmojiNameAndId,
 } from "#root/services/discord/ConversationExtractor.ts";
 import {
-  buildReferenceImagesBlock,
   buildRespondToDirective,
   conversationHasWithheldContent,
   isPassReply,
@@ -75,7 +74,16 @@ import PrepTimings from "#root/services/discord/PrepTimings.ts";
 import { prefetch } from "#root/utilities/PromiseMemo.ts";
 import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
 import { presenceVisible } from "#root/services/discord/PresenceVisibility.ts";
-import { earlierChainImages } from "#root/services/discord/ReplyChainImages.ts";
+import {
+  addReference,
+  attachReferences,
+  messageReferences,
+  referencesBlock,
+} from "#root/services/discord/ReferenceImages.ts";
+import type {
+  PicturesByMessage,
+  ReferenceImage,
+} from "#root/services/discord/ReferenceImages.ts";
 
 import utilities from "#root/utilities.ts";
 import LogFormatter from "#root/formatters/LogFormatter.ts";
@@ -251,8 +259,8 @@ export function appendVerbatimCodeResults(
  * Pull a media URL out of tool results tagged with a self-describing
  * display envelope of the given kind — `video` (e.g. trim_video's MinIO
  * downloadUrl) or `image` (e.g. emoji kitchen, QR codes, GIF conversions).
- * First match wins — Discord replies carry at most one attachment per
- * kind. The send path downloads the URL and attaches it, falling back to
+ * The LAST match wins — Discord replies carry at most one attachment per
+ * kind, and a second one is the first one corrected. The send path downloads the URL and attaches it, falling back to
  * posting the URL when the file exceeds the guild's upload cap.
  */
 export function extractDisplayMediaUrl(
@@ -261,8 +269,7 @@ export function extractDisplayMediaUrl(
     | undefined,
   kind: "video" | "image",
 ): string | null {
-  if (!toolResults?.length) return null;
-  for (const toolResult of toolResults) {
+  for (const toolResult of toolResults?.toReversed() ?? []) {
     const resultObject =
       toolResult.result && typeof toolResult.result === "object"
         ? (toolResult.result as Record<string, unknown>)
@@ -281,14 +288,14 @@ export function extractDisplayMediaUrl(
  * Pull the generation prompt out of an agent response's generate_image tool
  * call. Prism's /agent JSON path emits `{ name, args }` entries while the
  * declared client type is OpenAI-style `{ function: { name, arguments } }`
- * (JSON-encoded args) — accept both. Returns null when no generate_image
- * call with a usable prompt exists.
+ * (JSON-encoded args) — accept both. The last call wins: its picture is
+ * the one posted. Returns null when no generate_image call with a usable
+ * prompt exists.
  */
 export function extractGenerateImagePrompt(
   toolCalls: unknown[] | undefined,
 ): string | null {
-  if (!toolCalls?.length) return null;
-  for (const rawToolCall of toolCalls) {
+  for (const rawToolCall of toolCalls?.toReversed() ?? []) {
     const toolCall = rawToolCall as {
       name?: string;
       args?: Record<string, unknown>;
@@ -624,9 +631,16 @@ export function prefetchTriggerReferenceCaptions(
         urls.push(attachment.url);
       }
     }
-    if (urls.length) await AIService.captionImages(urls, localMongo, "SMALL");
+    if (!urls.length) return;
+    await AIService.captionImages(urls, localMongo, "SMALL", {
+      askedBy: message,
+    });
   });
-  prefetch(() => extractEmojisFromAllMessage(message, localMongo, "SMALL"));
+  prefetch(() =>
+    extractEmojisFromAllMessage(message, localMongo, "SMALL", {
+      askedBy: message,
+    }),
+  );
 }
 
 /**
@@ -668,9 +682,86 @@ export function prefetchRepliedImageCaption({
         ? imageAttachment.proxyURL || imageAttachment.url
         : null;
     }
-    if (url) await AIService.captionImages([url], localMongo, "SMALL");
+    if (!url) return;
+    await AIService.captionImages([url], localMongo, "SMALL", {
+      askedBy: message,
+    });
   });
 }
+
+type AgentResponse = Awaited<
+  ReturnType<typeof PrismService.generateAgentResponse>
+>;
+
+/**
+ * The picture a turn's reply carries: the last one made (an earlier one
+ * is a draft he corrected), with the prompt and rules of the drawing it
+ * came from. A drawing that failed after it lends it neither. Tools that
+ * only name a picture (emoji kitchen, QR codes, charts, GIF conversions)
+ * count when no picture came with the turn itself; the raw-image tools
+ * stamp both, and it is posted once.
+ */
+export function pictureOf(
+  response: Pick<AgentResponse, "images" | "toolCalls" | "toolResults">,
+): Pick<GeneratedReply, "image" | "imageUrl" | "imagePrompt" | "imageRules"> {
+  const last = response.images?.at(-1);
+  // A streamed picture is a minio:// reference, resolved as it is posted.
+  const image = last?.data ? Buffer.from(last.data, "base64") : null;
+  const imageUrl = image ? null : last?.minioRef;
+  if (!last || (!image && !imageUrl)) {
+    return {
+      image: null,
+      imageUrl: extractDisplayMediaUrl(response.toolResults, "image"),
+      imagePrompt: null,
+      imageRules: null,
+    };
+  }
+  const drawings =
+    last.madeBy?.name === "generate_image"
+      ? [last.madeBy]
+      : (response.toolResults ?? []).filter(({ status }) => status !== "error");
+  return {
+    image,
+    imageUrl: imageUrl ?? null,
+    // The prompt names the attachment, so a later rebuild of the
+    // conversation can say what the picture shows.
+    imagePrompt:
+      extractGenerateImagePrompt(drawings) ??
+      extractGenerateImagePrompt(response.toolCalls),
+    imageRules: rulesFromToolResults(drawings),
+  };
+}
+
+/**
+ * The recording a turn's reply carries: its own, else the last one a tool
+ * made. Tracker sessions emit preview renders before the final one, and
+ * the reply describes the most recent.
+ */
+function audioOf({ audioRef, toolResults }: AgentResponse): string | null {
+  if (audioRef) return audioRef;
+  const made = (toolResults ?? [])
+    .map(({ result }) => (result as { audioRef?: string } | null)?.audioRef)
+    .filter((ref) => !!ref);
+  return made.at(-1) ?? null;
+}
+
+/** What an answer took, as Prism's reply states it. */
+export interface TurnUsage {
+  model?: string;
+  provider?: string;
+  usage: AgentUsage | null;
+  estimatedCost: number | null;
+}
+
+/** Nothing to post. */
+const NO_REPLY = {
+  generatedText: null,
+  image: null,
+  audioRef: null,
+  videoUrl: null,
+  imageUrl: null,
+  imagePrompt: null,
+} satisfies GeneratedReply;
 
 /** What buildAndGenerateReply hands back to replyMessage. */
 export interface GeneratedReply {
@@ -684,6 +775,8 @@ export interface GeneratedReply {
   imageRules?: ImageRules | null;
   /** The ruled pictures' messages this turn's picture was drawn from. */
   imageRuleParentIds?: string[];
+  /** The model, tokens and cost of the turn, for the reply's metrics. */
+  spent?: TurnUsage;
   /**
    * An ambient turn chose silence ([[pass]]): post nothing. The channel
    * session was not committed.
@@ -726,6 +819,29 @@ function carriesMedia(agentResponse: {
     // A finished code result (a diff, an ASCII banner) is posted verbatim.
     appendVerbatimCodeResults("", results) !== ""
   );
+}
+
+/**
+ * Caption the references that have none yet and return their numbered
+ * block, null when there are none.
+ */
+async function describeReferences(
+  references: ReferenceImage[],
+  localMongo: import("mongodb").MongoClient,
+): Promise<string | null> {
+  if (references.length === 0) return null;
+  const { imagesMap } = await AIService.captionImages(
+    references.map(({ url }) => url),
+    localMongo,
+    "SMALL",
+  );
+  const captions = new Map(
+    [...imagesMap.values()].map(({ url, caption }) => [url, caption]),
+  );
+  for (const reference of references) {
+    reference.caption = captions.get(reference.url) ?? reference.caption;
+  }
+  return referencesBlock(references);
 }
 
 export async function buildAndGenerateReply({
@@ -830,15 +946,9 @@ export async function buildAndGenerateReply({
     keywords?: string | string[];
     description?: string;
   }[] = [];
-  let image: unknown = null;
-  let audioRef: string | null = null;
-  let videoUrl: string | null = null;
-  let imageUrl: string | null = null;
-  let imagePrompt: string | null = null;
   // Messages whose ruled pictures this turn draws on (replied-to, chain,
-  // re-uploaded files), and the rules its new picture keeps.
+  // re-uploaded files).
   let imageRuleRecords: ImageRulesRecord[] = [];
-  let imageRules: ImageRules | null = null;
   // The trigger's custom emojis ride as reference images with SMALL
   // captions. Started now, awaited where they are added below — the
   // captions don't depend on anything in between.
@@ -1310,8 +1420,8 @@ export async function buildAndGenerateReply({
 
       for (const [emoji, emojiObj] of messagesEmojisCollection.entries()) {
         const emojiObject = emojiObj as { caption?: string };
-        // systemPrompt += `\n- ${emoji}: ${emojiObject.caption}`;
-        systemPrompt += `\n- ${emoji}: ${emojiObject.caption}`;
+        const { caption } = emojiObject;
+        systemPrompt += `\n- ${emoji}${caption ? `: ${caption}` : ""}`;
       }
     }
 
@@ -1351,215 +1461,17 @@ export async function buildAndGenerateReply({
     // Trending data is now fetched and injected via agentContext
     // in the agent path below — no longer appended to systemPrompt here.
 
-    const imageUrls: string[] = [];
-    const imageLabels: string[] = []; // Tracks what each image in imageUrls represents
-    // url → caption for attached/replied reference images (filled by the
-    // caption step below).
-    const referenceCaptionsMap = new Map<string, string>();
-    // data:-URI entry → its source http(s) URL, so the reference block can
-    // still offer a copyable tool handle when the pushed image is an
-    // extracted frame (e.g. GIF embeds) rather than a fetchable URL.
-    const referenceHandleMap = new Map<string, string>();
     const mentionsImageUrls: Record<string, unknown>[] = [];
-    // This creates a shallow copy, which is no different than what we had before, can be changed back.
-    let edittedMessageCleanContent = "";
-    let composition = String(message.cleanContent);
 
-    // Remove first occurrence of bot mention from the clean content '@Lupos'
-    const botMentionSyntax = `@${bot.username}`;
-    if (composition.includes(botMentionSyntax)) {
-      composition = composition.replace(botMentionSyntax, "").trim();
-    }
-
-    // if has image attachment, check if messagesImagesCollection has any images using the message id as the key
-    if (message.attachments && message.attachments.size > 0) {
-      const attachmentImages = messagesImagesCollection.get(
-        (message as Message).id,
-      ) as import("discord.js").Collection<string, { url: string }> | undefined;
-      if (attachmentImages && attachmentImages.size > 0) {
-        for (const imageObject of attachmentImages.values()) {
-          const imageUrl = imageObject.url;
-          imageLabels.push("Attached image from message");
-          imageUrls.push(imageUrl);
-        }
-      }
-
-      // Video attachments aren't in messagesImagesCollection (it's
-      // image-only). Pass the raw video URL through as a reference, exactly
-      // like a GIF — Prism fetches it and hands it to the model (Gemini
-      // handles video natively), so no local frame extraction is needed.
-      for (const attachment of (message as Message).attachments.values()) {
-        if (attachment.contentType?.startsWith("video/")) {
-          imageLabels.push("Attached video from message");
-          imageUrls.push(attachment.url);
-        }
-      }
-    }
-
-    // (cachedMessageReference is computed above, before the image-intent
-    // detection blocks, so the self-reference tier can be suppressed for
-    // replies to the bot's own images.)
-
-    // Unambiguous label for the replied-to image so the model binds "it" /
-    // "this" to the right picture instead of a better-described avatar.
-    const repliedToImageLabel =
-      cachedMessageReference?.author?.id === bot.id
-        ? "THE IMAGE BEING DISCUSSED (from the replied-to message, posted by you)"
-        : "THE IMAGE BEING DISCUSSED (from the replied-to message)";
-
-    // If it's replying to a message with an image
-    if (message.reference && message.reference.messageId) {
-      const referencedMessageImages = messagesImagesCollection.get(
-        message.reference.messageId as string,
-      ) as import("discord.js").Collection<string, { url: string }> | undefined;
-      // If the referenced message has an image in the collection, use that
-      // (both user and bot messages are captioned into the collection)
-      if (referencedMessageImages && referencedMessageImages.size > 0) {
-        const firstImage = referencedMessageImages.first();
-        const imageUrl = firstImage?.url;
-        if (imageUrl) {
-          imageLabels.push(repliedToImageLabel);
-          imageUrls.push(imageUrl);
-        }
-      } else {
-        // If the referenced message is not in the collection, because we process a random amount of messages (5-100) ...
-        // ... then we need to fetch the message and check if it has an attachment that is an image ...
-        // ... this is a fallback in case the referenced message is not in the recent messages ...
-        // ... along with bot messages (which are not stored in messagesImagesCollection)
-        if (cachedMessageReference) {
-          let foundImage = false;
-
-          // Check attachments first (user-uploaded images)
-          if (
-            cachedMessageReference.attachments &&
-            cachedMessageReference.attachments.size > 0
-          ) {
-            const imageAttachment = cachedMessageReference.attachments.find(
-              (attachment: import("discord.js").Attachment) => {
-                return (
-                  attachment.contentType &&
-                  attachment.contentType.startsWith("image/")
-                );
-              },
-            );
-            if (imageAttachment) {
-              const imageUrl = imageAttachment.proxyURL || imageAttachment.url;
-              imageLabels.push(repliedToImageLabel);
-              imageUrls.push(imageUrl);
-              foundImage = true;
-            }
-
-            // No image attachment, but there may be a video — pass its raw
-            // URL through as a reference, just like a GIF. Prism/Gemini
-            // handles the video, so no local frame extraction is needed.
-            if (!foundImage) {
-              const videoAttachment = cachedMessageReference.attachments.find(
-                (attachment: import("discord.js").Attachment) =>
-                  attachment.contentType?.startsWith("video/"),
-              );
-              if (videoAttachment) {
-                imageLabels.push("Replied-to message video");
-                imageUrls.push(videoAttachment.proxyURL || videoAttachment.url);
-                foundImage = true;
-              }
-            }
-          }
-
-          // Check embeds for images (bot-generated images are sent via embeds,
-          // Tenor/Giphy GIFs use embed.thumbnail or embed.video instead of embed.image)
-          if (
-            !foundImage &&
-            cachedMessageReference.embeds &&
-            cachedMessageReference.embeds.length > 0
-          ) {
-            for (const embed of cachedMessageReference.embeds) {
-              // Prefer static image sources (first frame for GIFs), fall back to video
-              const staticImageUrl =
-                embed.image?.proxyURL ||
-                embed.image?.url ||
-                embed.thumbnail?.proxyURL ||
-                embed.thumbnail?.url;
-              const videoUrl = embed.video?.proxyURL || embed.video?.url;
-              const embedImageUrl = staticImageUrl || videoUrl;
-
-              if (embedImageUrl) {
-                // If we only have a video/GIF URL (no static thumbnail), extract
-                // the first frame so the model receives a proper static image
-                if (!staticImageUrl && videoUrl) {
-                  try {
-                    const videoResponse = await fetch(videoUrl);
-                    const videoBuffer = Buffer.from(
-                      await videoResponse.arrayBuffer(),
-                    );
-                    const contentType =
-                      videoResponse.headers.get("content-type") || "";
-                    if (
-                      contentType.includes("gif") ||
-                      contentType.includes("image")
-                    ) {
-                      const { default: sharp } = await import("sharp");
-                      const firstFrameBuffer = await sharp(videoBuffer, {
-                        animated: false,
-                      })
-                        .png()
-                        .toBuffer();
-                      const firstFrameDataUrl = `data:image/png;base64,${firstFrameBuffer.toString("base64")}`;
-                      imageLabels.push(
-                        `${repliedToImageLabel} (embedded, first frame)`,
-                      );
-                      imageUrls.push(firstFrameDataUrl);
-                      // The frame is pixels-only; the source GIF/video URL
-                      // is the copyable handle for tools.
-                      referenceHandleMap.set(firstFrameDataUrl, videoUrl);
-                      foundImage = true;
-                      console.log(
-                        `🖼️ [DiscordService] Extracted first frame from GIF embed for reference`,
-                      );
-                      break;
-                    }
-                  } catch (frameError: unknown) {
-                    console.warn(
-                      `🖼️ [DiscordService] First-frame extraction failed, using video URL directly: ${(frameError as Error).message}`,
-                    );
-                  }
-                }
-
-                if (!foundImage) {
-                  imageLabels.push(`${repliedToImageLabel} (embedded)`);
-                  imageUrls.push(embedImageUrl);
-                  foundImage = true;
-                }
-                break;
-              }
-            }
-          }
-
-          if (foundImage) {
-            console.log(
-              `🖼️ [DiscordService] Captured reference image from replied-to message (${cachedMessageReference.author?.bot ? "bot" : "user"})`,
-            );
-          }
-        }
-      }
-    }
-
-    // Remix chains: the pictures further up the reply chain ride along
-    // too, so a remix of a remix can combine every image of the gag.
-    const ruledSourceIds: string[] = message.reference?.messageId
-      ? [message.reference.messageId]
-      : [];
-    if (cachedMessageReference) {
-      for (const chainImage of await earlierChainImages(
-        cachedMessageReference as Message,
-        bot.id,
-        recentMessages,
-      )) {
-        ruledSourceIds.push(chainImage.messageId);
-        if (imageUrls.includes(chainImage.url)) continue;
-        imageLabels.push(chainImage.label);
-        imageUrls.push(chainImage.url);
-      }
-    }
+    // The message's own pictures, the one it replies to and the ones
+    // further up the chain; avatars and emojis join the list below.
+    const { references, sourceIds: ruledSourceIds } = await messageReferences({
+      message: message as Message,
+      repliedTo: cachedMessageReference as Message | null,
+      pictures: messagesImagesCollection as unknown as PicturesByMessage,
+      history: recentMessages,
+      botId: bot.id,
+    });
 
     // A picture with in-world rules keeps them through every edit: found
     // by the message that carried it, or by its exact file uploaded again.
@@ -1576,34 +1488,8 @@ export async function buildAndGenerateReply({
       );
     }
 
-    // Caption attached/replied images and add descriptions to the message
-    if (imageUrls.length > 0) {
-      const { imagesMap } = await AIService.captionImages(
-        imageUrls,
-        localMongo,
-        "SMALL",
-      );
-      // Key captions by URL so labels stay aligned with their images even
-      // when captioning fails or deduplicates entries (the map is keyed by
-      // content hash, so index-based pairing is unreliable).
-      for (const mapObject of imagesMap.values()) {
-        referenceCaptionsMap.set(mapObject.url, mapObject.caption);
-      }
-      // Build <attached-reference-images> block with indexed descriptions.
-      // The URL rides along so the agent has a real handle to pass into
-      // image tools (data: URIs are filtered out by the block builder).
-      const referenceEntries = imageUrls.map(
-        (imageUrl: string, index: number) => ({
-          label: imageLabels[index] || `Attachment ${index + 1}`,
-          caption: referenceCaptionsMap.get(imageUrl),
-          url: referenceHandleMap.get(imageUrl) || imageUrl,
-        }),
-      );
-      const referenceBlock = buildReferenceImagesBlock(referenceEntries);
-      if (referenceBlock) {
-        edittedMessageCleanContent += `\n${referenceBlock}`;
-      }
-    }
+    // Caption attached/replied images and describe them in the context
+    const imageContext = await describeReferences(references, localMongo);
     endStage("refs");
 
     // If it mentions a user with an avatar, use that avatar as the image
@@ -1653,8 +1539,10 @@ export async function buildAndGenerateReply({
             message,
             mentionImg.userId as string,
           );
-          imageLabels.push(`${userDisplayName}'s avatar/profile picture`);
-          imageUrls.push(mentionImg.url as string);
+          addReference(references, {
+            url: mentionImg.url as string,
+            label: `${userDisplayName}'s avatar/profile picture`,
+          });
         }
       }
     }
@@ -1707,8 +1595,7 @@ export async function buildAndGenerateReply({
       // (no text injection — avatar URLs are already per-participant in the system prompt)
       const uncaptionedUrls = mentionsImageUrls.filter(
         (m: Record<string, unknown>) =>
-          !avatarUserIdsAdded.has(m.userId as string) &&
-          !imageUrls.includes(m.url as string),
+          !avatarUserIdsAdded.has(m.userId as string),
       );
       for (const mentionImg of uncaptionedUrls) {
         if (avatarUserIdsAdded.has(mentionImg.userId)) continue;
@@ -1717,8 +1604,10 @@ export async function buildAndGenerateReply({
           message,
           mentionImg.userId as string,
         );
-        imageLabels.push(`${userDisplayName}'s avatar/profile picture`);
-        imageUrls.push(mentionImg.url as string);
+        addReference(references, {
+          url: mentionImg.url as string,
+          label: `${userDisplayName}'s avatar/profile picture`,
+        });
       }
     }
 
@@ -1740,10 +1629,10 @@ export async function buildAndGenerateReply({
             ? emojiData.name
             : emojiObject.name || emoji;
           const caption = emojiObject.caption || "";
-          imageLabels.push(
-            `Emoji: ${emojiName}${caption ? ` — ${caption}` : ""}`,
-          );
-          imageUrls.push(emojiObject.url);
+          addReference(references, {
+            url: emojiObject.url,
+            label: `Emoji: ${emojiName}${caption ? ` — ${caption}` : ""}`,
+          });
         }
       }
     }
@@ -1772,9 +1661,7 @@ export async function buildAndGenerateReply({
       }
       platformContext.serverContext = serverContextText;
     }
-    if (edittedMessageCleanContent?.trim()) {
-      platformContext.imageContext = edittedMessageCleanContent;
-    }
+    if (imageContext) platformContext.imageContext = `\n${imageContext}`;
     if (messageGuildId) {
       let idsBlock = `# Discord IDs\n- Guild ID: ${messageGuildId}`;
       if (messageChannelId) idsBlock += `\n- Channel ID: ${messageChannelId}`;
@@ -1831,7 +1718,7 @@ export async function buildAndGenerateReply({
     // ── Build agent conversation ─────────────────────────────────
     // No system prompt injected here — Prism's SystemPromptAssembler
     // builds the complete prompt (persona + agentContext blocks).
-    const agentConversation = [
+    let agentConversation = [
       ...(conversation || []),
     ] as unknown as ChatMessage[];
 
@@ -1843,60 +1730,26 @@ export async function buildAndGenerateReply({
       const canonicalReference =
         loadCanonicalSelfPortraitReference() || resolveAvatarUrl(bot);
       if (canonicalReference) {
-        imageLabels.push(
-          "Lupos's canonical appearance (reference — keep him consistent)",
-        );
-        imageUrls.push(canonicalReference);
+        addReference(references, {
+          url: canonicalReference,
+          label:
+            "Lupos's canonical appearance (reference — keep him consistent)",
+        });
         console.log(
           `🐺 [DiscordService] Bot self-portrait detected — attaching canonical Lupos reference`,
         );
       }
     }
 
-    // Attach collected image data URLs to the last user message
-    // so the agent (and the generate_image tool) can access them
-    if (imageUrls.length > 0) {
-      const lastUserMsg = [...agentConversation]
-        .reverse()
-        .find((m) => m.role === "user");
-      if (lastUserMsg) {
-        if (!lastUserMsg.images) lastUserMsg.images = [];
-        lastUserMsg.images.push(...imageUrls);
-
-        // Add image index with descriptions so the agent knows which
-        // image is which and what it looks like. Reference-image captions
-        // (attached/replied-to images, including the bot's own generated
-        // images) come from referenceCaptionsMap; avatar references carry
-        // no pre-computed caption — the model sees the image itself.
-        if (imageLabels.length > 0) {
-          const attachedBlock = buildReferenceImagesBlock(
-            imageLabels.map((label: string, i: number) => ({
-              label,
-              caption: referenceCaptionsMap.get(imageUrls[i]),
-              // Real handle for image tools; data: URIs filtered by builder
-              url: referenceHandleMap.get(imageUrls[i]) || imageUrls[i],
-            })),
-          );
-          if (attachedBlock) {
-            lastUserMsg.content += `\n\n${attachedBlock}`;
-          }
-        }
-      }
-    }
+    // The agent and the generate_image tool read them off that turn.
+    agentConversation = attachReferences(agentConversation, references);
 
     // Check if message was deleted before starting expensive agent call
     if (DiscordState.isMessageCancelled((message as Message).id)) {
       console.log(
         `🗑️ [DiscordService] Message ${(message as Message).id} was deleted before agent call, aborting.`,
       );
-      return {
-        generatedText: null,
-        image: null,
-        audioRef: null,
-        videoUrl: null,
-        imageUrl: null,
-        imagePrompt: null,
-      };
+      return NO_REPLY;
     }
 
     // ── Single agent call — Prism handles personality + tools ─────
@@ -1944,9 +1797,7 @@ export async function buildAndGenerateReply({
     const triggerWatch = DiscordState.watchCancellation(
       (message as Message).id,
     );
-    let agentResponse: Awaited<
-      ReturnType<typeof PrismService.generateAgentResponse>
-    >;
+    let agentResponse: AgentResponse;
     try {
       agentResponse = await PrismService.generateAgentResponse({
         messages: [...agentConversation, respondToTurn],
@@ -1977,13 +1828,27 @@ export async function buildAndGenerateReply({
           signal: triggerWatch.signal,
         }),
       });
-      if (steering) steering.modelReplied = true;
+      // A turn that broke off answered nobody's follow-up.
+      if (steering) steering.modelReplied = !agentResponse.interrupted;
     } finally {
       triggerWatch.dispose();
       // The stream is over — a follow-up from now on is its own turn.
       steering?.close();
     }
 
+    if (agentResponse.interrupted) {
+      console.warn(
+        `⚠️ [DiscordService] The turn for ${(message as Message).id} broke off — posting only what it had finished.`,
+      );
+      // Nobody is waiting for an ambient turn's leftovers.
+      if (isAmbientTurn) return NO_REPLY;
+    }
+    const spent: TurnUsage = {
+      model: agentResponse.model,
+      provider: agentResponse.provider,
+      usage: agentResponse.usage,
+      estimatedCost: agentResponse.estimatedCost,
+    };
     generatedText = agentResponse.text || "";
 
     // Drop any envelope scaffolding the model mimicked from its context
@@ -2009,16 +1874,7 @@ export async function buildAndGenerateReply({
       console.log(
         `🫡 [DiscordService] Answered ${(message as Message).id} with a reaction alone.`,
       );
-      return {
-        generatedText: null,
-        image: null,
-        audioRef: null,
-        videoUrl: null,
-        imageUrl: null,
-        imagePrompt: null,
-        passed: true,
-        reactionOnly: true,
-      };
+      return { ...NO_REPLY, passed: true, reactionOnly: true, spent };
     }
     // A pass token beside media or code is stripped from what is posted,
     // so the frozen session would not match the channel: rebaseline.
@@ -2030,15 +1886,7 @@ export async function buildAndGenerateReply({
       console.log(
         `🤐 [DiscordService] Stayed silent on unaddressed message ${(message as Message).id} (${generatedText.trim().slice(0, 40)}).`,
       );
-      return {
-        generatedText: null,
-        image: null,
-        audioRef: null,
-        videoUrl: null,
-        imageUrl: null,
-        imagePrompt: null,
-        passed: true,
-      };
+      return { ...NO_REPLY, passed: true };
     }
 
     // Freeze this request for the channel's piggyback session: the exact
@@ -2052,6 +1900,7 @@ export async function buildAndGenerateReply({
     // copy would be stale, so the next request rebaselines instead.
     // Verbatim code appended to the post after this point (a banner, a
     // diff) would be missing from the frozen copy: rebaseline instead.
+    // So is what a turn that broke off had said.
     const appendsVerbatim =
       appendVerbatimCodeResults(
         generatedText ?? "",
@@ -2059,7 +1908,10 @@ export async function buildAndGenerateReply({
       ) !== (generatedText ?? "");
     if (
       session &&
-      (steering?.quoteChanged || strippedPass || appendsVerbatim)
+      (steering?.quoteChanged ||
+        strippedPass ||
+        appendsVerbatim ||
+        agentResponse.interrupted)
     ) {
       ChannelSessionCache.invalidate(session.channelId);
     } else if (session) {
@@ -2092,62 +1944,6 @@ export async function buildAndGenerateReply({
       });
     }
 
-    // Extract any generated images from the agent response
-    if (agentResponse.images?.length > 0) {
-      const firstImage = agentResponse.images[0];
-      if (firstImage.data) {
-        image = Buffer.from(firstImage.data, "base64");
-      } else if (firstImage.minioRef) {
-        // Streamed image events are lightweight (base64 stripped when a
-        // minioRef exists) — route the ref through the send path's media
-        // fetcher, which resolves minio:// via Prism's file endpoint.
-        imageUrl = firstImage.minioRef;
-      }
-
-      // Recover the generation prompt from the generate_image tool call so
-      // the Discord attachment carries a meaningful filename/description.
-      // Future context rebuilds read attachment.description first — without
-      // this, the bot's own images surface as "lupos.png" with no semantics.
-      // The /agent JSON response emits { name, args } tool calls (Prism
-      // SseUtilities), while the declared client type is OpenAI-style
-      // { function: { name, arguments } } — handle both shapes.
-      imagePrompt = extractGenerateImagePrompt(
-        agentResponse.toolCalls as unknown[] | undefined,
-      );
-      imageRules = rulesFromToolResults(agentResponse.toolResults);
-    }
-
-    // Extract any generated audio from the agent response
-    audioRef = agentResponse.audioRef || null;
-
-    // If no top-level audioRef, check tool results for audioRef (from
-    // generate_audio, synthesize_speech or generate_sound_effect). Take
-    // the LAST one — tracker sessions emit preview renders
-    // (add_channel/write_rows) before the final render, and the reply
-    // describes the most recent audio.
-    if (!audioRef && agentResponse.toolResults?.length > 0) {
-      for (const toolResult of agentResponse.toolResults) {
-        const resultObject = toolResult.result as Record<
-          string,
-          unknown
-        > | null;
-        if (resultObject?.audioRef) {
-          audioRef = resultObject.audioRef as string;
-        }
-      }
-    }
-
-    // Extract a video clip URL (display.kind === "video", e.g. trim_video)
-    videoUrl = extractDisplayMediaUrl(agentResponse.toolResults, "video");
-
-    // Extract an image display URL (emoji kitchen, QR codes, charts, GIF
-    // conversions, …) — but only when no image arrived via images[].
-    // Raw-image tools (generate_image) also stamp a display envelope, so
-    // this guard prevents double-attaching the same picture.
-    if (!image && !imageUrl) {
-      imageUrl = extractDisplayMediaUrl(agentResponse.toolResults, "image");
-    }
-
     // Sanitize the response
     generatedText = utilities.fixBareMentions(generatedText);
     generatedText = utilities.removeMentions(generatedText);
@@ -2163,6 +1959,17 @@ export async function buildAndGenerateReply({
       generatedText,
       agentResponse.toolResults,
     );
+
+    return {
+      ...pictureOf(agentResponse),
+      audioRef: audioOf(agentResponse),
+      videoUrl: extractDisplayMediaUrl(agentResponse.toolResults, "video"),
+      generatedText,
+      spent,
+      imageRuleParentIds: [
+        ...new Set(imageRuleRecords.map((record) => record.messageId)),
+      ],
+    };
   } catch (error: unknown) {
     // PrismService's AgentTurnAbortedError, matched by name so test
     // mocks of PrismService (default export only) keep working.
@@ -2172,42 +1979,13 @@ export async function buildAndGenerateReply({
       console.log(
         `🗑️ [DiscordService] ${(error as Error).message} — reply abandoned.`,
       );
-      return {
-        generatedText: null,
-        image: null,
-        audioRef: null,
-        videoUrl: null,
-        imageUrl: null,
-        imagePrompt: null,
-      };
+      return NO_REPLY;
     }
     console.error(
       ...LogFormatter.error("buildAndGenerateReply", error as Error),
     );
-    // Nobody asked for an ambient turn — a failure is silence, never a
-    // filler "..." aimed at someone who didn't address him.
-    if (replyMode === "ambient") {
-      return {
-        generatedText: null,
-        image: null,
-        audioRef: null,
-        videoUrl: null,
-        imageUrl: null,
-        imagePrompt: null,
-      };
-    }
-    generatedText = "...";
+    // Silence for an ambient turn; whoever asked is told that it failed
+    // (replyMessage, whenever an answer comes back empty).
+    return NO_REPLY;
   }
-  return {
-    generatedText,
-    image,
-    audioRef: audioRef ?? null,
-    videoUrl: videoUrl ?? null,
-    imageUrl: imageUrl ?? null,
-    imagePrompt,
-    imageRules,
-    imageRuleParentIds: [
-      ...new Set(imageRuleRecords.map((record) => record.messageId)),
-    ],
-  };
 }

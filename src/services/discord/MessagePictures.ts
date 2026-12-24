@@ -1,0 +1,170 @@
+// ============================================================
+// MessagePictures — what there is to look at in a message
+// ============================================================
+// Attached and linked images, custom emojis, the sticker, and the
+// author's avatar, each with its link and, where the vision model
+// described it, its caption. A picture nobody could describe keeps its
+// place: he is told it is there and shown it, only without the words.
+// ============================================================
+
+import { Collection } from "discord.js";
+import type {
+  Message,
+  GuildMember,
+  User,
+  Collection as DiscordCollection,
+} from "discord.js";
+
+import AIService from "#root/services/AIService.ts";
+import type { AskedFor, CaptionMapObject } from "#root/services/AIService.ts";
+import type { StickerPart } from "#root/services/discord/MessageEnvelope.ts";
+import utilities from "#root/utilities.ts";
+
+/** One picture of a message, as the prompt shows it. */
+export interface MessagePicture {
+  url: string;
+  /** Missing when it could not be described. */
+  caption?: string;
+  /** Its file could not be opened: it has a link, but nothing to look at. */
+  unreadable?: boolean;
+}
+
+/** One message's pictures with their captions, in the order given. */
+export async function describePictures(
+  imageUrls: string[],
+  localMongo: import("mongodb").MongoClient,
+  askedFor: AskedFor = {},
+): Promise<(MessagePicture | CaptionMapObject)[]> {
+  if (!imageUrls.length) return [];
+  const { imagesMap, unreadable } = await AIService.captionImages(
+    imageUrls,
+    localMongo,
+    "IMAGE",
+    askedFor,
+  );
+  const captioned = new Map(
+    [...imagesMap.values()].map((picture) => [picture.url, picture]),
+  );
+  return imageUrls.map(
+    (url) =>
+      captioned.get(url) ?? {
+        url,
+        ...(unreadable?.includes(url) && { unreadable: true }),
+      },
+  );
+}
+
+/**
+ * The pictures looked up for a message, plus any image it has attached that
+ * the lookup does not hold (it failed, or the message is only quoted).
+ */
+export function allPicturesOf(
+  message: Message,
+  lookedUp: DiscordCollection<string, MessagePicture> | undefined,
+): (MessagePicture & { name?: string })[] {
+  const pictures = new Map<string, MessagePicture & { name?: string }>(
+    [...(lookedUp?.values() ?? [])].map((picture) => [picture.url, picture]),
+  );
+  for (const attachment of message.attachments?.values() ?? []) {
+    if (!attachment.contentType?.startsWith("image/")) continue;
+    const { url } = attachment;
+    pictures.set(url, {
+      url,
+      ...pictures.get(url),
+      name: attachment.name || undefined,
+    });
+  }
+  return [...pictures.values()];
+}
+
+// One custom emoji token: <:monkaHmm:722280797025075271>, <a:party:…>
+const CUSTOM_EMOJI = /<(a)?:(\w+):(\d+)>/;
+
+export async function splitEmojiNameAndId(emoji: string) {
+  const match = emoji.match(CUSTOM_EMOJI);
+  if (match) {
+    return {
+      animated: !!match[1],
+      name: match[2],
+      id: match[3],
+    };
+  }
+  return null;
+}
+
+export async function extractEmojisFromAllMessage(
+  message: Message,
+  localMongo: import("mongodb").MongoClient,
+  type: string = "EMOJI",
+  askedFor: AskedFor = {},
+) {
+  // Returns a Collection of emojis, each with its url and its caption when
+  // it has one
+  const messageEmojisCollection = new Collection<string, unknown>();
+  // Emojis may touch each other or the words around them.
+  const messageEmojis = ((message as Message).content ?? "").matchAll(
+    new RegExp(CUSTOM_EMOJI, "g"),
+  );
+  // Map URL to original emoji string
+  const emojiMapping = new Map<string, string>();
+  for (const [emoji, , , emojiId] of messageEmojis) {
+    emojiMapping.set(`https://cdn.discordapp.com/emojis/${emojiId}.png`, emoji);
+  }
+
+  if (emojiMapping.size > 0) {
+    const emojiUrls = [...emojiMapping.keys()];
+    // Caption all images at once
+    const { imagesMap, unreadable } = await AIService.captionImages(
+      emojiUrls,
+      localMongo,
+      type,
+      askedFor,
+    );
+    const captioned = new Map(
+      [...imagesMap.values()].map((emojiData) => [emojiData.url, emojiData]),
+    );
+    for (const [url, emoji] of emojiMapping) {
+      if (unreadable?.includes(url)) continue;
+      messageEmojisCollection.set(emoji, captioned.get(url) ?? { url });
+    }
+  }
+
+  return messageEmojisCollection;
+}
+
+/** Sticker on a message as a StickerPart (vision-captioned), or undefined. */
+export async function collectStickerPart(
+  message: Message,
+  localMongo: import("mongodb").MongoClient,
+  askedFor: AskedFor = {},
+): Promise<StickerPart | undefined> {
+  if (message.stickers.size !== 1) return undefined;
+  const sticker = message.stickers.first();
+  if (!sticker) return undefined;
+  const { images } = await AIService.captionImages(
+    [sticker.url],
+    localMongo,
+    "STICKER",
+    askedFor,
+  );
+  return {
+    name: sticker.name,
+    description: sticker.description || undefined,
+    caption: images[0] || undefined,
+    // Handle for image tools — Discord sticker CDN URLs are plain http(s)
+    ...(sticker.url?.startsWith("http") ? { url: sticker.url } : {}),
+  };
+}
+
+/** A participant's picture: their avatar for this server, else their own. */
+export function avatarUrlOf(user: User, member: GuildMember | null) {
+  if (!user.avatar && !member?.avatar) return null;
+  return utilities.getDiscordAvatarUrl(
+    user.id,
+    user.avatar,
+    512,
+    member?.avatar
+      ? { guildId: member.guild.id, avatarHash: member.avatar }
+      : null,
+  );
+}

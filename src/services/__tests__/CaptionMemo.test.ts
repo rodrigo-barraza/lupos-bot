@@ -18,7 +18,9 @@ vi.mock("../DiscordUtilityService", () => ({ default: {} }));
 
 const AIService = (await import("../AIService.ts")).default;
 const PrismService = (await import("../PrismService.ts")).default;
+const CurrentService = (await import("../CurrentService.ts")).default;
 const { clearNetMemos } = await import("#root/utilities/net.ts");
+const { traceIdOf } = await import("#root/utilities/traceIds.ts");
 
 const IMAGE_URL = "https://cdn.discordapp.com/attachments/1/2/cat.png";
 
@@ -108,6 +110,7 @@ describe("AIService.captionImages — shared captions", () => {
   });
 
   it("keeps no failed caption: the next caller tries again", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const { client } = fakeMongo();
     const url = `${IMAGE_URL}?case=retry`;
     vi.mocked(PrismService.captionImage).mockRejectedValueOnce(
@@ -116,12 +119,73 @@ describe("AIService.captionImages — shared captions", () => {
     expect(
       (await AIService.captionImages([url], client, "IMAGE")).images,
     ).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("vision down"));
     expect(
       (await AIService.captionImages([url], client, "IMAGE")).images,
     ).toEqual(["a cat"]);
   });
 
-  it("returns captions in URL order, skipping the ones that failed", async () => {
+  it("a caption cache that fails or hangs leaves the picture without a caption", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { client, collection } = fakeMongo();
+    collection.findOne.mockRejectedValueOnce(new Error("mongo down"));
+    const failed = await AIService.captionImages(
+      [`${IMAGE_URL}?case=mongo-down`],
+      client,
+      "SMALL",
+    );
+    expect(failed).toMatchObject({ images: [], unreadable: [] });
+
+    collection.findOne.mockReturnValueOnce(new Promise<null>(() => {}));
+    const hung = AIService.captionImages(
+      [`${IMAGE_URL}?case=mongo-hung`],
+      client,
+      "SMALL",
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect((await hung).images).toEqual([]);
+    expect(PrismService.captionImage).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it("a caption that could not be stored is still used", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { client, collection } = fakeMongo();
+    collection.insertOne.mockRejectedValueOnce(new Error("mongo down"));
+    const { images } = await AIService.captionImages(
+      [`${IMAGE_URL}?case=insert`],
+      client,
+      "SMALL",
+    );
+    expect(images).toEqual(["a cat"]);
+  });
+
+  it("books a caption under the member it was asked for, not the running turn's", async () => {
+    const { client } = fakeMongo();
+    const turnOf = (username: string) => ({ author: { username } }) as never;
+    CurrentService.setMessage(turnOf("alice"));
+    CurrentService.setTraceId("alice-trace");
+    const bob = turnOf("bob");
+    await AIService.captionImages(
+      [`${IMAGE_URL}?case=bob-1`, `${IMAGE_URL}?case=bob-2`],
+      client,
+      "IMAGE",
+      { askedBy: bob },
+    );
+    await AIService.captionImages([`${IMAGE_URL}?case=al`], client, "IMAGE");
+    CurrentService.setMessage(null);
+    CurrentService.clearTraceId();
+    const [first, second, own] = vi
+      .mocked(PrismService.captionImage)
+      .mock.calls.map(([{ username, traceId }]) => ({ username, traceId }));
+    expect(first).toEqual({ username: "bob", traceId: traceIdOf(bob) });
+    expect(second).toEqual(first);
+    expect(own).toEqual({ username: "alice", traceId: "alice-trace" });
+  });
+
+  it("returns captions in URL order, naming the files it could not open", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
     const { client } = fakeMongo();
     const good = `${IMAGE_URL}?case=order-a`;
     const bad = "https://cdn.discordapp.com/attachments/1/2/missing.png";
@@ -135,11 +199,12 @@ describe("AIService.captionImages — shared captions", () => {
             }),
       ),
     );
-    const { images, imagesMap } = await AIService.captionImages(
+    const { images, imagesMap, unreadable } = await AIService.captionImages(
       [bad, good],
       client,
       "EMOJI",
     );
+    expect(unreadable).toEqual([bad]);
     expect(images).toEqual(["a cat"]);
     expect([...imagesMap.values()].map((entry) => entry.url)).toEqual([good]);
   });

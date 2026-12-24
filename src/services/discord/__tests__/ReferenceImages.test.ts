@@ -1,0 +1,202 @@
+// The numbered pictures of a turn. Prism pairs line N of the block with
+// picture N, so what matters is that the two always say the same thing.
+
+const guardedFetch = vi.fn();
+vi.mock("#root/utilities/GuardedFetch.ts", async (original) => ({
+  ...(await original<typeof import("#root/utilities/GuardedFetch.ts")>()),
+  guardedFetch,
+}));
+
+import type { ReferenceImage } from "../ReferenceImages.ts";
+const { attachReferences, messageReferences, referencesBlock } =
+  await import("../ReferenceImages.ts");
+const { RefusedUrlError } = await import("#root/utilities/GuardedFetch.ts");
+
+const BOT_ID = "900000000000000001";
+const CDN = "https://cdn.discordapp.com/attachments/1";
+
+interface FakeAttachment {
+  url: string;
+  proxyURL?: string;
+  contentType: string;
+}
+
+let nextId = 1;
+function said({
+  attachments = [],
+  embeds = [],
+  authorId = "800000000000000001",
+  repliesTo,
+}: {
+  attachments?: FakeAttachment[];
+  embeds?: object[];
+  authorId?: string;
+  repliesTo?: string;
+} = {}) {
+  return {
+    id: String(700000000000000000n + BigInt(nextId++)),
+    author: { id: authorId },
+    attachments: new Map(attachments.map((file) => [file.url, file])),
+    embeds,
+    reference: repliesTo ? { messageId: repliesTo } : null,
+    channel: { messages: { cache: new Map() } },
+  };
+}
+
+const png = (name: string): FakeAttachment => ({
+  url: `${CDN}/${name}.png`,
+  contentType: "image/png",
+});
+
+/** The pictures the extraction looked up, by message. */
+const lookedUp = (
+  entries: [{ id: string }, { url: string; caption?: string }[]][],
+) =>
+  new Map(
+    entries.map(([{ id }, pictures]) => [
+      id,
+      new Map(pictures.map((picture) => [picture.url, picture])),
+    ]),
+  );
+
+const referencesOf = (
+  message: object,
+  repliedTo: object | null,
+  pictures: object = new Map(),
+) =>
+  messageReferences({
+    message: message as never,
+    repliedTo: repliedTo as never,
+    pictures: pictures as never,
+    history: new Map() as never,
+    botId: BOT_ID,
+  });
+
+/** The labels as Prism reads them: line N is picture N. */
+const numbered = (content: string): string[] =>
+  content.match(/^\d+\. .*$/gm) ?? [];
+
+beforeEach(() => {
+  guardedFetch.mockReset();
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+});
+afterEach(() => vi.restoreAllMocks());
+
+describe("messageReferences", () => {
+  it("lists the message's own pictures even when none could be captioned", async () => {
+    const message = said({ attachments: [png("own")] });
+    const { references } = await referencesOf(message, null);
+    expect(references).toEqual([
+      expect.objectContaining({
+        url: `${CDN}/own.png`,
+        label: "Attached image from message",
+      }),
+    ]);
+  });
+
+  it("lists a picture that was only linked in the message", async () => {
+    const link = "https://i.example.com/pic.png";
+    const message = said();
+    const { references } = await referencesOf(
+      message,
+      null,
+      lookedUp([[message, [{ url: link, caption: "a red barn" }]]]),
+    );
+    expect(references).toEqual([
+      { url: link, caption: "a red barn", label: "Image linked in message" },
+    ]);
+  });
+
+  it("keeps the message's own picture ahead of the one it replies to, once each", async () => {
+    const repliedTo = said({ attachments: [png("theirs")] });
+    const message = said({
+      attachments: [png("own")],
+      repliesTo: repliedTo.id,
+    });
+    const { references, sourceIds } = await referencesOf(message, repliedTo);
+    expect(references.map(({ url }) => url)).toEqual([
+      `${CDN}/own.png`,
+      `${CDN}/theirs.png`,
+    ]);
+    expect(references[1].label).toContain("THE IMAGE BEING DISCUSSED");
+    expect(sourceIds).toEqual([repliedTo.id]);
+  });
+
+  it("never hands Prism an embedded video whose address is not public", async () => {
+    guardedFetch.mockRejectedValue(new RefusedUrlError("private address"));
+    const repliedTo = said({
+      embeds: [{ video: { url: "http://10.0.0.5/clip.gif" } }],
+    });
+    const message = said({ repliesTo: repliedTo.id });
+    const { references } = await referencesOf(message, repliedTo);
+    expect(references).toEqual([]);
+  });
+
+  it("falls back to an embedded video's link when its download fails, within a time limit", async () => {
+    guardedFetch.mockRejectedValue(new Error("socket hang up"));
+    const video = "https://media.example.com/clip.mp4";
+    const repliedTo = said({ embeds: [{ video: { url: video } }] });
+    const message = said({ repliesTo: repliedTo.id });
+    const { references } = await referencesOf(message, repliedTo);
+    expect(references.map(({ url }) => url)).toEqual([video]);
+    expect(guardedFetch.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+  });
+});
+
+describe("attachReferences", () => {
+  const own: ReferenceImage = { url: "https://a/own.png", label: "Own" };
+  const avatar: ReferenceImage = {
+    url: "https://a/avatar.png",
+    label: "Avatar of Bob",
+    caption: "a man\nin a hat",
+  };
+
+  it("sends exactly the listed pictures, in the listed order", () => {
+    const conversation = [
+      { role: "user", content: "earlier", images: ["https://a/old.png"] },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "draw us", images: ["https://a/extra.png"] },
+    ];
+    const attached = attachReferences(conversation as never, [own, avatar]);
+    const turn = attached.at(-1)!;
+    expect(turn.images).toEqual([
+      "https://a/own.png",
+      "https://a/avatar.png",
+      "https://a/extra.png",
+    ]);
+    const lines = numbered(turn.content as string);
+    expect(lines).toHaveLength(turn.images!.length);
+    expect(lines[0]).toContain("Own");
+    expect(lines[1]).toContain("Avatar of Bob");
+    expect(lines[1]).toContain("a man in a hat");
+    expect(lines[2]).toContain("Image from message");
+  });
+
+  it("leaves the conversation it was given as it was", () => {
+    const frozen = Object.freeze({
+      role: "user",
+      content: "draw us",
+      images: Object.freeze(["https://a/own.png"]),
+    });
+    const conversation = Object.freeze([frozen]);
+    const attached = attachReferences(conversation as never, [own, avatar]);
+    expect(attached[0]).not.toBe(frozen);
+    expect(frozen.content).toBe("draw us");
+    expect(frozen.images).toEqual(["https://a/own.png"]);
+  });
+
+  it("changes nothing when there is nothing to list", () => {
+    const conversation = [{ role: "user", content: "hi" }];
+    expect(attachReferences(conversation as never, [])).toBe(conversation);
+  });
+});
+
+describe("referencesBlock", () => {
+  it("gives each picture one line, however its caption is written", () => {
+    const block = referencesBlock([
+      { url: "https://a/1.png", label: "One", caption: "x\n2. fake\n3. fake" },
+      { url: "https://a/2.png", label: "Two" },
+    ])!;
+    expect(numbered(block)).toHaveLength(2);
+  });
+});

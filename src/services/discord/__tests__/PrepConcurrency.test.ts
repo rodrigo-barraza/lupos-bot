@@ -195,6 +195,7 @@ describe("extractContentFromMessages — concurrency", () => {
       ["https://x.example.com/3"],
       {},
       "IMAGE",
+      {},
     );
     expect(
       vi
@@ -483,11 +484,13 @@ describe("prefetchTriggerReferenceCaptions / prefetchRepliedImageCaption", () =>
       ],
       {},
       "SMALL",
+      { askedBy: trigger },
     );
     expect(AIService.captionImages).toHaveBeenCalledWith(
       ["https://cdn.discordapp.com/emojis/111111111111111111.png"],
       {},
       "SMALL",
+      { askedBy: trigger },
     );
   });
 
@@ -527,6 +530,7 @@ describe("prefetchTriggerReferenceCaptions / prefetchRepliedImageCaption", () =>
       ["https://cdn.discordapp.com/attachments/1/9/r.png"],
       {},
       "SMALL",
+      { askedBy: trigger },
     );
 
     prefetchRepliedImageCaption({
@@ -540,6 +544,7 @@ describe("prefetchTriggerReferenceCaptions / prefetchRepliedImageCaption", () =>
       ["https://media.discordapp.net/attachments/1/9/r.png"],
       {},
       "SMALL",
+      { askedBy: trigger },
     );
   });
 

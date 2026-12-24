@@ -7,6 +7,7 @@ import { MODEL_IDS } from "@rodrigo-barraza/utilities-library/taxonomy";
 import utilities from "#root/utilities.ts";
 import { guardedFetch, readCapped } from "#root/utilities/GuardedFetch.ts";
 import PromiseMemo from "#root/utilities/PromiseMemo.ts";
+import { traceIdOf } from "#root/utilities/traceIds.ts";
 
 import PrismService from "#root/services/PrismService.ts";
 import CurrentService from "#root/services/CurrentService.ts";
@@ -40,9 +41,22 @@ export interface ChatMessage {
   images?: string[];
 }
 
-export interface GenerateVisionOptions {
+/** Whose message a request is made for: Prism books it under them. */
+export interface AskedFor {
+  /** Defaults to the message whose turn is running. */
+  askedBy?: Message;
+}
+
+export interface GenerateVisionOptions extends AskedFor {
   model?: string;
   provider?: string;
+}
+
+export interface CaptionedImages {
+  images: string[];
+  imagesMap: Map<string, CaptionMapObject>;
+  /** URLs whose file could not be opened (gone, refused or too large). */
+  unreadable: string[];
 }
 
 /**
@@ -61,6 +75,13 @@ interface CaptionResult {
 // vision request. Failures are never kept (PromiseMemo).
 const captionMemo = new PromiseMemo<CaptionResult>(500, 5 * 60 * 1000);
 
+/** A picture whose file could not be opened. */
+class UnreadableImageError extends Error {}
+
+// A caption is an extra: when the database does not answer in this time
+// the picture goes without one, instead of the answer waiting on it.
+const CAPTION_LOOKUP_TIMEOUT_MS = 3_000;
+
 // The most a speech-to-text request takes.
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 
@@ -74,6 +95,22 @@ const CAPTION_COLLECTION_MAP = {
   SMALL: "SmallCaptions",
 };
 
+/** `work`'s answer, or a rejection when it takes longer than `ms`. */
+async function answerWithin<T>(ms: number, work: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const tooLate = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`no answer within ${ms} ms`)),
+      ms,
+    );
+  });
+  try {
+    return await Promise.race([work, tooLate]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const AIService = {
   /**
    * Returns trace params for PrismService calls.
@@ -81,7 +118,8 @@ const AIService = {
    * and reuses it for subsequent calls (CurrentService.clearTraceId()
    * resets at the start of each cycle).
    */
-  _getTraceParams(): { traceId: string } {
+  _getTraceParams(askedBy?: Message): { traceId: string } {
+    if (askedBy) return { traceId: traceIdOf(askedBy) };
     let traceId = CurrentService.getTraceId();
     if (!traceId) {
       traceId = crypto.randomUUID();
@@ -90,10 +128,11 @@ const AIService = {
     return { traceId };
   },
   /**
-   * Get the current Discord username from CurrentService, with "lupos" fallback.
+   * The Discord username a request is booked under: the asker's, else the
+   * running turn's, with "lupos" fallback.
    */
-  _getDiscordUsername(): string {
-    const discordMessage = CurrentService.getMessage() as
+  _getDiscordUsername(askedBy?: Message): string {
+    const discordMessage = (askedBy ?? CurrentService.getMessage()) as
       | Message
       | null
       | undefined;
@@ -103,7 +142,7 @@ const AIService = {
   async generateVision(
     imageUrl: string,
     text: string,
-    { model, provider }: GenerateVisionOptions = {},
+    { model, provider, askedBy }: GenerateVisionOptions = {},
   ): Promise<{
     response: { choices: Array<{ message: { content: string } }> } | null;
     model: string;
@@ -111,7 +150,7 @@ const AIService = {
     error: Error | null;
   }> {
     try {
-      const discordUsername = AIService._getDiscordUsername();
+      const discordUsername = AIService._getDiscordUsername(askedBy);
 
       const result = (await PrismService.captionImage({
         images: imageUrl,
@@ -119,7 +158,7 @@ const AIService = {
         provider: provider || "google",
         model: model || MODEL_IDS.geminiFlash,
         username: discordUsername,
-        ...AIService._getTraceParams(),
+        ...AIService._getTraceParams(askedBy),
       })) as { text?: string; model?: string; provider?: string };
 
       return {
@@ -192,56 +231,70 @@ const AIService = {
   // (captionMemo): the reference-image step prefetches the trigger's
   // SMALL captions while the history is still being read, and joins
   // that request here instead of starting its own.
+  // Never throws: a picture that could not be described is missing from
+  // the result, and the caller shows it without a caption.
   async captionImages(
     imageUrls: string[],
     localMongo: MongoClient,
     type: string,
-  ): Promise<{
-    images: string[];
-    imagesMap: Map<string, CaptionMapObject>;
-  }> {
-    const images: string[] = [];
-    const imagesMap = new Map<string, CaptionMapObject>();
-    const collectionName =
-      CAPTION_COLLECTION_MAP[type as keyof typeof CAPTION_COLLECTION_MAP];
-    if (collectionName && imageUrls?.length) {
-      const collection = localMongo
-        .db(MONGO_DB_NAME)
-        .collection(collectionName);
-      const prompt =
-        type === "SMALL"
-          ? `Describe this image in a short sentence, 10 words or less. Make no mention about the quality, resolution, or pixelation.`
-          : `Describe this ${type.toLowerCase()}. Make no mention about the quality, resolution, or pixelation.`;
-
-      // Process all images in parallel — each checks cache first,
-      // then fires vision call only for uncached images
-      const results = await Promise.all(
-        imageUrls.map((imageUrl) =>
-          captionMemo.get(`${type}\u0000${imageUrl}`, () =>
-            AIService._captionOneImage(imageUrl, collection, type, prompt),
-          ),
-        ),
-      );
-      for (const result of results) {
-        if (result) {
-          images.push(result.caption);
-          imagesMap.set(result.hash, result.mapObject);
-        }
+    { askedBy }: AskedFor = {},
+  ): Promise<CaptionedImages> {
+    const captioned: CaptionedImages = {
+      images: [],
+      imagesMap: new Map(),
+      unreadable: [],
+    };
+    if (!(type in CAPTION_COLLECTION_MAP) || !imageUrls?.length) {
+      return captioned;
+    }
+    // Process all images in parallel — each checks cache first,
+    // then fires vision call only for uncached images
+    const results = await Promise.all(
+      imageUrls.map((imageUrl) =>
+        captionMemo
+          .get(`${type}\u0000${imageUrl}`, () =>
+            AIService._captionOneImage(imageUrl, localMongo, type, askedBy),
+          )
+          .catch((error: unknown) => {
+            if (error instanceof UnreadableImageError) {
+              captioned.unreadable.push(imageUrl);
+            }
+            console.warn(
+              `🖼️ [AIService] No ${type} caption for ${imageUrl}: ${(error as Error)?.message ?? error}`,
+            );
+            return null;
+          }),
+      ),
+    );
+    for (const result of results) {
+      if (result) {
+        captioned.images.push(result.caption);
+        captioned.imagesMap.set(result.hash, result.mapObject);
       }
     }
-    return { images, imagesMap };
+    return captioned;
   },
   /** One image's caption: the Mongo cache by content hash, else a vision call. */
   async _captionOneImage(
     imageUrl: string,
-    collection: import("mongodb").Collection,
+    localMongo: MongoClient,
     type: string,
-    prompt: string,
-  ): Promise<CaptionResult | null> {
+    askedBy?: Message,
+  ): Promise<CaptionResult> {
+    const collection = localMongo
+      .db(MONGO_DB_NAME)
+      .collection(
+        CAPTION_COLLECTION_MAP[type as keyof typeof CAPTION_COLLECTION_MAP],
+      );
     const hashResult = await utilities.generateFileHash(imageUrl);
-    if (!hashResult) return null;
+    if (!hashResult) {
+      throw new UnreadableImageError("the file could not be opened");
+    }
     const { hash, fileType } = hashResult;
-    const existingImage = await collection.findOne({ hash });
+    const existingImage = await answerWithin(
+      CAPTION_LOOKUP_TIMEOUT_MS,
+      collection.findOne({ hash }),
+    );
 
     if (existingImage) {
       const mapObject = {
@@ -262,37 +315,30 @@ const AIService = {
     }
 
     // Uncached — fire vision call
-    const {
-      response,
-      model: usedModel,
-      provider: usedProvider,
-    } = await AIService.generateVision(imageUrl, prompt);
-    if (response?.choices[0]?.message?.content) {
-      const caption = response.choices[0].message.content;
-      const mapObject = {
-        hash,
-        url: imageUrl,
-        caption,
-        fileType,
-        userId: null,
-        model: usedModel,
-        provider: usedProvider,
-        cached: false,
-      };
-      await collection.insertOne({
-        hash,
-        type,
-        url: imageUrl,
-        caption,
-        fileType,
-        userId: null,
-        model: usedModel,
-        provider: usedProvider,
-        createdAt: new Date(),
-      });
-      return { caption, mapObject, hash };
+    const prompt =
+      type === "SMALL"
+        ? `Describe this image in a short sentence, 10 words or less. Make no mention about the quality, resolution, or pixelation.`
+        : `Describe this ${type.toLowerCase()}. Make no mention about the quality, resolution, or pixelation.`;
+    const { response, model, provider, error } =
+      await AIService.generateVision(imageUrl, prompt, { askedBy });
+    const caption = response?.choices[0]?.message?.content;
+    if (!caption) {
+      throw error ?? new Error("the vision model answered nothing");
     }
-    return null;
+    const described = { hash, url: imageUrl, caption, fileType, userId: null };
+    // Kept for the next time; this answer has its caption either way.
+    collection
+      .insertOne({ ...described, type, model, provider, createdAt: new Date() })
+      .catch((insertError: unknown) => {
+        console.warn(
+          `🖼️ [AIService] Caption not kept: ${(insertError as Error)?.message ?? insertError}`,
+        );
+      });
+    return {
+      caption,
+      mapObject: { ...described, model, provider, cached: false },
+      hash,
+    };
   },
   // Transcribe audio files from URLs and store data in MongoDB
   async transcribeAudioUrls(
@@ -323,13 +369,20 @@ const AIService = {
             messageId,
             index,
           );
-          await collection.insertOne({
-            hash,
-            url: audioUrl,
-            transcription: transcription,
-            type: fileType,
-            createdAt: new Date(),
-          });
+          // Kept for the next time; this answer has its words either way.
+          await collection
+            .insertOne({
+              hash,
+              url: audioUrl,
+              transcription: transcription,
+              type: fileType,
+              createdAt: new Date(),
+            })
+            .catch((error: unknown) => {
+              console.warn(
+                `🎙️ [AIService] Transcription not kept: ${(error as Error)?.message ?? error}`,
+              );
+            });
           const mapObject = {
             hash,
             url: audioUrl,
