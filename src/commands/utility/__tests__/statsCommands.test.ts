@@ -489,16 +489,18 @@ describe("sizeWords", () => {
     expect(size * 34 * 0.6).toBeLessThan(1200);
   });
 
-  it("leaves words out before they get too small to read", () => {
+  it.each([
+    ["twelve letters, some used more", 12, (index: number) => 400 - index * 10],
+    ["twenty letters, used equally often", 20, () => 5],
+  ])("keeps words of %s large enough to read", (_name, letters, value) => {
     const long = Array.from({ length: 40 }, (_, index) => ({
-      text: "incomprehensible".padEnd(18, String.fromCharCode(97 + index)),
-      value: 400 - index * 10,
+      text: String(index).padStart(letters, "a"),
+      value: value(index),
     }));
     const drawn = sizeWords(long);
-    expect(drawn.length).toBeLessThan(40);
-    expect(drawn.length).toBeGreaterThanOrEqual(10);
+    expect(drawn.length).toBeGreaterThan(20);
     expect(drawn[0].text).toBe(long[0].text);
     const least = Math.min(...drawn.map(({ size }) => size));
-    expect(least).toBeGreaterThanOrEqual(36);
+    expect(least).toBeGreaterThanOrEqual(42);
   });
 });

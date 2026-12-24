@@ -258,6 +258,12 @@ const NOT_PAID = "\n-# 🪙 The winner's gold could not be paid yet.";
 const RANSOM_HINT =
   "\n-# 💰 /gold ransom can buy the loser out of their timeout";
 
+/** Said once the loser serves the game's timeout. */
+function describeTimeout(game: GameState, loserId: string) {
+  const minutes = (game.timeoutMultiplier || 1) * BASE_TIMEOUT_MINUTES;
+  return `<@${loserId}> has been timed out for ${minutes} minutes.${RANSOM_HINT}`;
+}
+
 /**
  * Concludes a finished game on its own message: the loser is timed out,
  * the result saved, and the message says what became of both.
@@ -410,9 +416,7 @@ export function createDoubleOrNothingCollector(
       result,
       (timedOut) =>
         `${baseContent}\n-# ${reason} ` +
-        (timedOut
-          ? `<@${loserId}> has been timed out for ${(game.timeoutMultiplier || 1) * BASE_TIMEOUT_MINUTES} minutes.${RANSOM_HINT}`
-          : "The result stands."),
+        (timedOut ? describeTimeout(game, loserId) : "The result stands."),
       how,
     );
 
@@ -612,7 +616,6 @@ async function forfeitGame(
   activeGames.delete(gameId);
   activeCollectors.delete(gameId);
   const winnerId = otherPlayer(game, loserId);
-  const minutes = (game.timeoutMultiplier || 1) * BASE_TIMEOUT_MINUTES;
   const [result, endGameData] = await Promise.all([
     describeResult(guild, winnerId, loserId, "timeout"),
     buildEndGameData(guild.id, game, winnerId, loserId),
@@ -626,9 +629,7 @@ async function forfeitGame(
     game,
     result,
     (timedOut) =>
-      timedOut
-        ? `${content}\n-# <@${loserId}> has been timed out for ${minutes} minutes.${RANSOM_HINT}`
-        : content,
+      timedOut ? `${content}\n-# ${describeTimeout(game, loserId)}` : content,
     " on timeout",
   );
 }

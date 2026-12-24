@@ -98,6 +98,24 @@ describe("refilling #highlights", () => {
     );
   });
 
+  it("shows what another bot's embed says", async () => {
+    const field = { name: "Next", value: "Onyxia" };
+    const embed = {
+      title: "Raid results",
+      description: "First kill!",
+      fields: [field],
+      image: { url: "https://cdn.test/kill.png" },
+    };
+    holding({ content: "", embeds: [embed] });
+    expect(await refill(false)).toMatchObject({ refilled: 1 });
+    expect(await refill(true)).toMatchObject({ refilled: 1 });
+    const [card] = edited();
+    expect(card.description).toBe(
+      "**Raid results**\nFirst kill!\n**Next**\nOnyxia",
+    );
+    expect(card.image?.url).toBe("https://cdn.test/kill.png");
+  });
+
   it("goes by who may read the channel at that moment", async () => {
     holding();
     refresh.mockImplementationOnce(async () => holding({}, STAFF_ID));

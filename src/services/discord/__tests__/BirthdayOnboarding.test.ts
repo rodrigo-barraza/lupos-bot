@@ -181,9 +181,16 @@ describe("the welcome message", () => {
     id: "1",
     name: "Test Guild",
     roles: { everyone: { id: "1" } },
-    systemChannel: { id: "5", permissionsFor: () => greeting },
+    systemChannel: {
+      id: "5",
+      permissionsFor: ({ id }: { id: string }) =>
+        id === "2" ? greeting : OPEN,
+    },
     iconURL: () => "https://cdn.test/icon.png",
-    members: { fetch: async () => ({ user: { username: "member" }, roles }) },
+    members: {
+      cache: new Map([["2", { id: "2" }]]),
+      fetch: async () => ({ user: { username: "member" }, roles }),
+    },
   };
   const client = {
     guilds: { cache: new Map([["1", guild]]) },
@@ -212,7 +219,7 @@ describe("the welcome message", () => {
   }
 
   it("asks for a month, and leads to the server", () => {
-    const { asks, picked, buttons } = read(buildWelcome(guild as never));
+    const { asks, picked, buttons } = read(buildWelcome(guild as never, "2"));
     expect(asks).toBe("What month is your birthday?");
     expect(picked).toBe(0);
     expect(buttons.map(({ label }) => label)).toEqual([
@@ -224,7 +231,7 @@ describe("the welcome message", () => {
 
   it("leads to the server where newcomers cannot write in that channel", () => {
     greeting = new PermissionsBitField("ViewChannel");
-    const { buttons } = read(buildWelcome(guild as never));
+    const { buttons } = read(buildWelcome(guild as never, "2"));
     greeting = OPEN;
     expect(buttons[0].url).toBe("https://discord.com/channels/1");
   });

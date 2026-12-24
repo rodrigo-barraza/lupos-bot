@@ -316,18 +316,47 @@ function describePoll({ poll }: Message): string {
   );
 }
 
+/**
+ * What the embeds of another bot's message say, which often has no other
+ * text. Below a member's own words an embed is a preview of their link.
+ */
+function describeEmbeds({ content, embeds }: Message): string {
+  if (content) return "";
+  return embeds
+    .flatMap(({ title, description, fields }) => [
+      title && `**${title}**`,
+      description,
+      ...fields.map(({ name, value }) => `**${name}**\n${value}`),
+    ])
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** The pictures of those embeds. */
+function embedPictures({ content, embeds }: Message): string[] {
+  if (content) return [];
+  return embeds
+    .map(({ image, thumbnail }) => (image ?? thumbnail)?.url)
+    .filter((url) => url !== undefined);
+}
+
 /** Whether a card has anything of the message's own to show. */
 export function showsSomething(message: Message): boolean {
   const { content, attachments, stickers, messageSnapshots, poll } = message;
   const media = attachments.size + stickers.size + messageSnapshots.size;
-  return Boolean(content || poll) || media > 0;
+  return (
+    Boolean(content || poll || describeEmbeds(message)) ||
+    media + embedPictures(message).length > 0
+  );
 }
 
 /** The message's own media, or, when it has none, the quoted message's. */
 function cardMedia(parts: HighlightCardParts): CardMedia {
   const { message, quote, tenorImage } = parts;
   const own = collectMedia(message, message.url);
-  if (own.pictures.length === 0 && tenorImage) own.pictures.push(tenorImage);
+  if (own.pictures.length === 0) {
+    own.pictures.push(...(tenorImage ? [tenorImage] : embedPictures(message)));
+  }
   if (own.pictures.length > 0 || own.links.length > 0 || !quote) return own;
   return collectMedia(quote, quote.url);
 }
@@ -356,7 +385,7 @@ function buildEmbeds(parts: HighlightCardParts): EmbedBuilder[] {
     EMBED_DESCRIPTION_LIMIT,
     MESSAGE_EMBEDS_LIMIT - embedLength(card.data),
   );
-  const text = [message.content, describePoll(message)]
+  const text = [message.content, describePoll(message), describeEmbeds(message)]
     .filter(Boolean)
     .join("\n");
   const content = clipped(text, room);

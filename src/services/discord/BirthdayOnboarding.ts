@@ -148,11 +148,12 @@ async function claimWelcome(userId: string): Promise<boolean> {
  * Where a newcomer can say hello: the channel Discord greets them in, unless
  * it is one where they cannot write; then the server.
  */
-function helloUrl(guild: Guild | undefined): string {
+function helloUrl(guild: Guild | undefined, userId: string): string {
   const server = `https://discord.com/channels/${guild?.id ?? config.GUILD_ID_PRIMARY}`;
   const greeting = guild?.systemChannel;
+  const reader = guild?.members.cache.get(userId) ?? guild?.roles.everyone;
   const isOpen = greeting
-    ?.permissionsFor(guild!.roles.everyone)
+    ?.permissionsFor(reader!)
     ?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages]);
   return greeting && isOpen ? `${server}/${greeting.id}` : server;
 }
@@ -180,8 +181,12 @@ function describeAnswer(answer: Answer): { title: string; text: string } {
   };
 }
 
-/** The welcome message, as it stands after `answer`. */
-export function buildWelcome(guild: Guild | undefined, answer: Answer = null) {
+/** The welcome message to this member, as it stands after `answer`. */
+export function buildWelcome(
+  guild: Guild | undefined,
+  userId: string,
+  answer: Answer = null,
+) {
   const { title, text } = describeAnswer(answer);
   const picked = typeof answer === "object" ? answer?.monthNumber : undefined;
   const embed = new EmbedBuilder()
@@ -207,7 +212,7 @@ export function buildWelcome(guild: Guild | undefined, answer: Answer = null) {
     new ButtonBuilder()
       .setLabel("Say hello in the server")
       .setStyle(ButtonStyle.Link)
-      .setURL(helloUrl(guild)),
+      .setURL(helloUrl(guild, userId)),
   );
   if (answer === null) {
     buttons.addComponents(
@@ -335,7 +340,7 @@ const BirthdayOnboarding = {
     }
 
     try {
-      await member.send(buildWelcome(primaryGuild(client)));
+      await member.send(buildWelcome(primaryGuild(client), member.id));
       console.log(
         `🎂 [${functionName}] Sent birthday onboarding DM to ${member.user.username}`,
       );
@@ -417,7 +422,9 @@ async function saveMonth(
 
   await syncBirthdayRole(client, interaction.user.id, monthNumber);
 
-  await interaction.update(buildWelcome(primaryGuild(client), { monthNumber }));
+  await interaction.update(
+    buildWelcome(primaryGuild(client), interaction.user.id, { monthNumber }),
+  );
 }
 
 /** They would rather not say: noted, and the question goes. */
@@ -436,7 +443,9 @@ async function decline(client: Client, interaction: ButtonInteraction) {
       // being sent again.
       console.warn("[BirthdayOnboarding] Could not note a no:", error),
     );
-  await interaction.update(buildWelcome(primaryGuild(client), "declined"));
+  await interaction.update(
+    buildWelcome(primaryGuild(client), interaction.user.id, "declined"),
+  );
 }
 
 ButtonRouter.register(BIRTHDAY_BUTTON_PREFIX, (client, interaction) =>
