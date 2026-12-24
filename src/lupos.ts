@@ -75,7 +75,7 @@ function onStartFailed(error: unknown) {
 }
 
 /**
- * How long a one-off mode may take to reach the database and Discord: long
+ * How long a one-off mode may take until it is connected to all it needs: long
  * enough for a hiccup, short enough for whoever waits for its exit code. An
  * attempt that hangs never fails by itself.
  */
@@ -112,7 +112,32 @@ function health(_request: Request, response: Response) {
   });
 }
 
+/** The modes that do one thing and end; without one of them the bot is live. */
+const tasks = new Map([
+  ["clone:messages", () => DiscordService.cloneMessages()],
+  [
+    "rescrape:channels",
+    () => DiscordService.rescrapeChannels({ channelIds, guildIds, dateLimit }),
+  ],
+  ["delete:duplicates", () => DiscordService.deleteDuplicateMessages()],
+  ["delete:newAccounts", () => DiscordService.deleteNewAccounts()],
+  ["purge:youngAccounts", () => DiscordService.purgeYoungAccounts({ confirm })],
+  [
+    "sweep:forbiddenCombo",
+    () => DiscordService.sweepForbiddenCombo({ confirm, onlyTheseRoles }),
+  ],
+  ["reports", () => DiscordService.initializeBotLuposReports()],
+]);
+const startTask = tasks.get(mode ?? "");
+
 async function main() {
+  // The live bot has no deadline: it waits for as long as an outage lasts.
+  const deadline =
+    startTask &&
+    setTimeout(
+      () => onStartFailed(new Error("Not connected in time")),
+      TASK_START_LIMIT_MS,
+    );
   try {
     console.log(...LogFormatter.luposInitializing());
 
@@ -133,35 +158,13 @@ async function main() {
       console.log("📦 MinIO not configured — media archival disabled");
     }
 
-    const deadline = setTimeout(
-      () => onStartFailed(new Error("Not connected in time")),
-      TASK_START_LIMIT_MS,
-    );
     // Mode initializers run concurrently with the API server below (some run
     // for hours and are monitored via the status routes), but their rejections
     // must be contained — an escaped rejection would kill the process.
     const runMode = async () => {
-      if (mode === "clone:messages") {
-        await DiscordService.cloneMessages();
-      } else if (mode === "rescrape:channels") {
-        await DiscordService.rescrapeChannels({
-          channelIds,
-          guildIds,
-          dateLimit,
-        });
-      } else if (mode === "delete:duplicates") {
-        await DiscordService.deleteDuplicateMessages();
-      } else if (mode === "delete:newAccounts") {
-        await DiscordService.deleteNewAccounts();
-      } else if (mode === "purge:youngAccounts") {
-        await DiscordService.purgeYoungAccounts({ confirm });
-      } else if (mode === "sweep:forbiddenCombo") {
-        await DiscordService.sweepForbiddenCombo({ confirm, onlyTheseRoles });
-      } else if (mode === "reports") {
-        await DiscordService.initializeBotLuposReports();
+      if (startTask) {
+        await startTask();
       } else {
-        // The live bot waits for as long as an outage lasts.
-        clearTimeout(deadline);
         await DiscordService.initializeBotLupos();
         syncCommandsWhenReady();
       }

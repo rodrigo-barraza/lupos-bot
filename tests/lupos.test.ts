@@ -10,12 +10,22 @@ const calls = vi.hoisted(() => ({
   ensureIndexes: vi.fn(),
   startCommandSync: vi.fn(),
   readyListeners: [] as (() => void)[],
+  initMinio: vi.fn(),
+}));
+const minioSettings = vi.hoisted(() => ({
+  MINIO_ENDPOINT: "",
+  MINIO_ACCESS_KEY: "key",
+  MINIO_SECRET_KEY: "secret",
+  MINIO_BUCKET_NAME: "bucket",
 }));
 
 // Loaded anew for every start, the real one takes seconds each time.
 vi.mock("discord.js", () => ({ Events: { ClientReady: "clientReady" } }));
 vi.mock("#root/config.ts", () => ({
-  default: { SERVER_PORT: 1337, ALLOWED_ORIGINS: [] },
+  default: Object.assign(minioSettings, {
+    SERVER_PORT: 1337,
+    ALLOWED_ORIGINS: [],
+  }),
   validateConfig: vi.fn(),
 }));
 vi.mock("#root/services/DiscordService.ts", () => ({
@@ -34,7 +44,7 @@ vi.mock("#root/services/GracefulShutdown.ts", () => ({
   shutDown: calls.shutDown,
 }));
 vi.mock("#root/wrappers/MinioWrapper.ts", () => ({
-  default: { isAvailable: () => true },
+  default: { isAvailable: () => true, init: calls.initMinio },
 }));
 vi.mock("#root/wrappers/DiscordWrapper.ts", () => ({
   default: {
@@ -133,11 +143,32 @@ describe("a start that fails", () => {
   });
 });
 
-describe("a login that never settles", () => {
+describe("a start that never settles", () => {
   const never = () => new Promise(() => {});
   // The import and startProcess need a clock that runs.
   beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }));
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    minioSettings.MINIO_ENDPOINT = "";
+  });
+
+  it("ends a one-off mode with exit code 1 also while MinIO is set up", async () => {
+    minioSettings.MINIO_ENDPOINT = "http://minio";
+    calls.initMinio.mockImplementationOnce(never);
+    await startProcess("mode=rescrape:channels");
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(calls.oneOff).not.toHaveBeenCalled();
+    expect(calls.shutDown).toHaveBeenCalledTimes(1);
+    expect(calls.shutDown.mock.calls[0][1]).toBe(1);
+  });
+
+  it("does not end the live bot while MinIO is set up", async () => {
+    minioSettings.MINIO_ENDPOINT = "http://minio";
+    calls.initMinio.mockImplementationOnce(never);
+    await startProcess("mode=services");
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+    expect(calls.shutDown).not.toHaveBeenCalled();
+  });
 
   it("ends a one-off mode with exit code 1", async () => {
     calls.oneOff.mockImplementationOnce(never);
