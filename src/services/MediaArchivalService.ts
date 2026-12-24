@@ -11,6 +11,8 @@
 
 import type { Message } from "discord.js";
 import crypto from "crypto";
+import { guardedFetch, readCapped } from "#root/utilities/GuardedFetch.ts";
+import { inferExtension } from "#root/utilities/MediaExtensions.ts";
 import MinioWrapper from "#root/wrappers/MinioWrapper.ts";
 import ScraperService from "#root/services/ScraperService.ts";
 import utilities from "#root/utilities.ts";
@@ -37,47 +39,6 @@ const COLLECTION_NAME = "MediaHashes";
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25MB
 const FETCH_TIMEOUT_MS = 30_000;
 const CONCURRENCY_LIMIT = 3;
-
-/**
- * MIME type → file extension map for common media types.
- */
-const MIME_TO_EXT = {
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/gif": "gif",
-  "image/webp": "webp",
-  "image/svg+xml": "svg",
-  "image/apng": "apng",
-  "image/avif": "avif",
-  "video/mp4": "mp4",
-  "video/webm": "webm",
-  "video/quicktime": "mov",
-  "audio/mpeg": "mp3",
-  "audio/ogg": "ogg",
-  "audio/wav": "wav",
-  "audio/webm": "webm",
-  "application/pdf": "pdf",
-};
-
-/**
- * Infer file extension from content-type header or URL.
-
-
- */
-function inferExtension(contentType: string | null, url: string) {
-  if (contentType) {
-    // Strip parameters (e.g. "image/png; charset=utf-8" → "image/png")
-    const mimeBase = contentType.split(";")[0].trim().toLowerCase();
-    if (MIME_TO_EXT[mimeBase as keyof typeof MIME_TO_EXT]) return MIME_TO_EXT[mimeBase as keyof typeof MIME_TO_EXT];
-  }
-  // Fall back to URL extension
-  try {
-    const pathname = new URL(url).pathname;
-    const ext = pathname.split(".").pop()?.toLowerCase();
-    if (ext && ext.length <= 5 && /^[a-z0-9]+$/.test(ext)) return ext;
-  } catch { /* ignore */ }
-  return "bin";
-}
 
 // ─── In-memory hash cache ───────────────────────────────────────
 // Prevents redundant MongoDB lookups within the same process lifetime.
@@ -262,17 +223,12 @@ const MediaArchivalService = {
 
     try {
       // ── 1. Fetch the resource ──────────────────────────────────
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-
-      let response: Response;
-      try {
-        response = await fetch(url, { signal: controller.signal });
-      } finally {
-        clearTimeout(timer);
-      }
+      const response = await guardedFetch(url, {
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
 
       if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
         console.warn(`📦 Archive fetch failed (${response.status}): ${url}`);
         return null;
       }
@@ -280,14 +236,8 @@ const MediaArchivalService = {
       const contentType = response.headers.get("content-type") || "application/octet-stream";
 
       // ── 2. Read buffer ─────────────────────────────────────────
-      const bytes = await response.bytes();
-      const buffer = Buffer.from(bytes);
-
-      // Skip files that exceed size limit
-      if (buffer.length > MAX_FILE_SIZE_BYTES) {
-        console.warn(`📦 Archive skipped (${(buffer.length / 1024 / 1024).toFixed(1)}MB > 25MB): ${url}`);
-        return null;
-      }
+      // Past the size limit this throws, and the file is skipped below.
+      const buffer = await readCapped(response, MAX_FILE_SIZE_BYTES);
 
       // Skip empty responses
       if (buffer.length === 0) return null;

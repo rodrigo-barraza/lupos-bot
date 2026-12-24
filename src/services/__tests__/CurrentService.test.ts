@@ -8,8 +8,7 @@ describe("CurrentService", () => {
     CurrentService.setMessage(null);
     CurrentService.setStartTime(null);
     CurrentService.setEndTime(null);
-    CurrentService.clearModels();
-    CurrentService.clearModelTypes();
+    CurrentService.clearTraceId();
   });
 
   test("should handle user and message getters/setters", () => {
@@ -28,12 +27,11 @@ describe("CurrentService", () => {
     expect(CurrentService.getEndTime()).toBe("11:00");
   });
 
-  test("should handle models and model types", () => {
-    CurrentService.addModel("gpt-4");
-    CurrentService.addModel("gpt-3.5-turbo");
-    expect(CurrentService.getModels()).toEqual(["gpt-4", "gpt-3.5-turbo"]);
+  test("should handle the trace id", () => {
+    CurrentService.setTraceId("trace-1");
+    expect(CurrentService.getTraceId()).toBe("trace-1");
 
-    CurrentService.addModelType("chat");
-    expect(CurrentService.getModelTypes()).toEqual(["chat"]);
+    CurrentService.clearTraceId();
+    expect(CurrentService.getTraceId()).toBeNull();
   });
 });

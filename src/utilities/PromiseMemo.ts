@@ -25,6 +25,25 @@ export function prefetch(start: () => Promise<unknown>): void {
   }
 }
 
+/** `work`'s answer, or a rejection when it takes longer than `ms`. */
+export async function answerWithin<T>(
+  ms: number,
+  work: Promise<T>,
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const tooLate = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`no answer within ${ms} ms`)),
+      ms,
+    );
+  });
+  try {
+    return await Promise.race([work, tooLate]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export default class PromiseMemo<V> {
   private readonly entries: BoundedMap<string, Promise<V | null>>;
 

@@ -20,6 +20,7 @@ import type { Message } from "discord.js";
 import type { MongoClient } from "mongodb";
 
 import { MONGO_DB_NAME } from "#root/constants.ts";
+import { readCapped } from "#root/utilities/GuardedFetch.ts";
 
 export const IMAGE_RULES_COLLECTION = "ImageRules";
 
@@ -158,9 +159,11 @@ export async function rulesForUploads(
 async function fetchUploadBytes(url: string): Promise<Buffer | null> {
   try {
     const response = await fetch(url, { signal: AbortSignal.timeout(UPLOAD_FETCH_TIMEOUT_MS) });
-    if (!response.ok) return null;
-    const bytes = Buffer.from(await response.arrayBuffer());
-    return bytes.length <= MAX_UPLOAD_BYTES ? bytes : null;
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
+    return await readCapped(response, MAX_UPLOAD_BYTES);
   } catch {
     return null;
   }

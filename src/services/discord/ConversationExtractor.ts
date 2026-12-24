@@ -18,7 +18,6 @@ import type {
 import AIService from "#root/services/AIService.ts";
 import type {
   ChatMessage,
-  CaptionMapObject,
   TranscriptionMapObject,
 } from "#root/services/AIService.ts";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
@@ -38,8 +37,27 @@ import type {
 } from "#root/services/discord/MessageEnvelope.ts";
 import type PrepTimings from "#root/services/discord/PrepTimings.ts";
 import { withLentContent } from "#root/services/discord/LentMessages.ts";
+import {
+  allPicturesOf,
+  avatarUrlOf,
+  canBeShown,
+  collectStickerPart,
+  describePictures,
+  messagesSeen,
+  extractEmojisFromAllMessage,
+} from "#root/services/discord/MessagePictures.ts";
+import type { MessagePicture } from "#root/services/discord/MessagePictures.ts";
+import {
+  chainIdsOf,
+  REPLY_CHAIN_DEPTH,
+} from "#root/services/discord/ReplyChainImages.ts";
 import { prefetch } from "#root/utilities/PromiseMemo.ts";
 import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
+
+export {
+  extractEmojisFromAllMessage,
+  splitEmojiNameAndId,
+} from "#root/services/discord/MessagePictures.ts";
 
 interface MessageProcessingData {
   index: number;
@@ -52,66 +70,6 @@ interface MessageProcessingData {
   sequentialUserMessages: number;
   repliedMessage?: Message;
 }
-// function to split emoji name and id, example: <:monkaHmm:722280797025075271>
-export async function splitEmojiNameAndId(emoji: string) {
-  const match = emoji.match(/<(a)?:(.+):(\d+)>/);
-  if (match) {
-    return {
-      animated: !!match[1],
-      name: match[2],
-      id: match[3],
-    };
-  }
-  return null;
-}
-
-export async function extractEmojisFromAllMessage(
-  message: Message,
-  localMongo: import("mongodb").MongoClient,
-  type: string = "EMOJI",
-) {
-  // Returns a Collection of emojis with their captions
-  const messageEmojisCollection = new Collection<string, unknown>();
-  const messageEmojis =
-    (message as Message).content
-      .split(" ")
-      .filter((part: string) => /<(a)?:.+:\d+>/g.test(part)) || [];
-
-  if (messageEmojis.length > 0) {
-    // Prepare all emoji URLs and create a mapping
-    const emojiUrls: string[] = [];
-    const emojiMapping = new Map(); // Map URL to original emoji string
-
-    for (const emoji of messageEmojis) {
-      const parsedEmoji = emoji.replace(/[\n#]/g, "");
-      const parts = parsedEmoji.split(":");
-      const lastPart = parts[parts.length - 1] || "";
-      const emojiId = lastPart.slice(0, -1);
-      const emojiUrl = `https://cdn.discordapp.com/emojis/${emojiId}.png`;
-
-      emojiUrls.push(emojiUrl);
-      emojiMapping.set(emojiUrl, emoji);
-    }
-
-    // Caption all images at once
-    const { imagesMap } = await AIService.captionImages(
-      emojiUrls,
-      localMongo,
-      type,
-    );
-
-    // Map the results back to the original emojis
-    for (const [_hash, emojiData] of imagesMap) {
-      const originalEmoji = emojiMapping.get(emojiData.url);
-      if (originalEmoji) {
-        messageEmojisCollection.set(originalEmoji, emojiData);
-      }
-    }
-  }
-
-  return messageEmojisCollection;
-}
-
 /**
  * Start the captions extractContentFromMessages will ask for when it
  * reaches this message — its image URLs (IMAGE), custom emojis (EMOJI)
@@ -124,15 +82,18 @@ export function prefetchMessageCaptions(
   message: Message,
   localMongo: import("mongodb").MongoClient,
 ): void {
-  prefetch(async () => {
-    const imageUrls =
-      await DiscordUtilityService.extractImageUrlsFromMessage(message);
-    if (imageUrls.length) {
-      await AIService.captionImages(imageUrls, localMongo, "IMAGE");
-    }
-  });
-  prefetch(() => extractEmojisFromAllMessage(message, localMongo));
-  prefetch(() => collectStickerPart(message, localMongo));
+  const askedFor = { askedBy: message };
+  prefetch(async () =>
+    describePictures(
+      await DiscordUtilityService.extractImageUrlsFromMessage(message),
+      localMongo,
+      askedFor,
+    ),
+  );
+  prefetch(() =>
+    extractEmojisFromAllMessage(message, localMongo, askedFor),
+  );
+  prefetch(() => collectStickerPart(message, localMongo, askedFor));
 }
 
 export interface ExtractContentOptions {
@@ -233,7 +194,7 @@ export async function extractContentFromMessages(
   let userMentionsCollection = new Collection<string, User>();
   const messagesImagesCollection = new Collection<
     string,
-    DiscordCollection<string, { url: string; caption: string }>
+    DiscordCollection<string, MessagePicture>
   >();
   const messagesTranscriptionsCollection = new Collection<
     string,
@@ -258,13 +219,9 @@ export async function extractContentFromMessages(
         transcriptionsMap: Map<string, TranscriptionMapObject>;
       }>;
     }[],
-    // Resolves null for a message with no image URLs (nothing captioned).
     images: [] as {
       message: Message;
-      promise: Promise<{
-        images: string[];
-        imagesMap: Map<string, CaptionMapObject>;
-      } | null>;
+      promise: ReturnType<typeof describePictures>;
     }[],
     replies: [] as {
       messageId: string;
@@ -279,6 +236,15 @@ export async function extractContentFromMessages(
   // are network round trips; they run concurrently and each message's
   // captions start as soon as its own links are resolved.
   const linkProbes: Promise<string[]>[] = [];
+  // Whoever's turn runs by the time a slow caption is asked for, the work
+  // of this one is booked under its asker.
+  const askedFor = { askedBy: message };
+  const seen = messagesSeen(
+    recentXMessages,
+    client.user!.id,
+    // The one he answers and the links above it come with it (ReferenceImages).
+    chainIdsOf(message, (id) => recentMessages.get(id), REPLY_CHAIN_DEPTH + 1),
+  );
   const firstPassStartedAt = performance.now();
   /** Queue IMAGE captions for a message once its image URLs are known. */
   const queueImageCaptions = (recentMessage: Message) => {
@@ -287,10 +253,11 @@ export async function extractContentFromMessages(
     linkProbes.push(imageUrlsPromise);
     allPromises.images.push({
       message: recentMessage,
-      promise: imageUrlsPromise.then((imageUrls: string[]) =>
-        imageUrls.length
-          ? AIService.captionImages(imageUrls, localMongo, "IMAGE")
-          : null,
+      promise: imageUrlsPromise.then((imageUrls) =>
+        describePictures(imageUrls, localMongo, {
+          ...askedFor,
+          shown: seen.has(recentMessage.id),
+        }),
       ),
     });
   };
@@ -310,7 +277,6 @@ export async function extractContentFromMessages(
     // Pre-calculate message sequences
     const messageSequenceInfo = new Map();
     let currentSequenceAuthor = null;
-    let _currentSequenceStart = -1;
     let currentSequenceMessages: number[] = [];
 
     for (let i = 0; i < recentXMessages.length; i++) {
@@ -333,7 +299,6 @@ export async function extractContentFromMessages(
         }
         // Reset for bot message
         currentSequenceAuthor = null;
-        _currentSequenceStart = -1;
         currentSequenceMessages = [];
         // Bot messages don't get sequence info
         messageSequenceInfo.set(i, { xOfY: 0, total: 0 });
@@ -355,7 +320,6 @@ export async function extractContentFromMessages(
           }
           // Start new sequence
           currentSequenceAuthor = message.author.id;
-          _currentSequenceStart = i;
           currentSequenceMessages = [i];
         } else {
           // Same author - continue sequence
@@ -427,16 +391,7 @@ export async function extractContentFromMessages(
 
           // Store avatar URLs — the agent calls describe_image on-demand
           // instead of pre-captioning every avatar on every message.
-          let avatarUrl: string | null = null;
-          if (user) {
-            avatarUrl = user.avatar
-              ? utilities.getDiscordAvatarUrl(user.id, user.avatar)
-              : null;
-          }
-          if (member?.avatar) {
-            avatarUrl = utilities.getDiscordAvatarUrl(member.id, member.avatar);
-          }
-
+          const avatarUrl = avatarUrlOf(user, member);
           if (avatarUrl) {
             participantsAvatarsCollection.set(user.id, avatarUrl);
           }
@@ -448,12 +403,16 @@ export async function extractContentFromMessages(
         }
 
         // Start the sticker caption now; the envelope step below joins it.
-        prefetch(() => collectStickerPart(recentMessage, localMongo));
+        prefetch(() => collectStickerPart(recentMessage, localMongo, askedFor));
 
         // Queue emoji extraction
         allPromises.emojis.push({
           messageId: recentMessage.id,
-          promise: extractEmojisFromAllMessage(recentMessage, localMongo),
+          // The emojis of the message he answers are shown to him as well.
+          promise: extractEmojisFromAllMessage(recentMessage, localMongo, {
+            ...askedFor,
+            shown: isLastMessage,
+          }),
         });
 
         // Queue audio transcription
@@ -468,6 +427,7 @@ export async function extractContentFromMessages(
               audioUrls,
               recentMessage.id,
               localMongo,
+              askedFor,
             ),
           });
         }
@@ -537,36 +497,10 @@ export async function extractContentFromMessages(
     );
     // Execute all promises in parallel
     const results = await Promise.allSettled([
-      ...allPromises.emojis.map(
-        (item: {
-          messageId: string;
-          promise: Promise<Collection<string, unknown>>;
-        }) => item.promise,
-      ),
-      ...allPromises.audio.map(
-        (item: {
-          message: Message;
-          promise: Promise<{
-            transcriptionsMap: Map<string, TranscriptionMapObject>;
-          }>;
-        }) => item.promise,
-      ),
-      ...allPromises.images.map(
-        (item: {
-          message: Message;
-          promise: Promise<{
-            images: string[];
-            imagesMap: Map<string, CaptionMapObject>;
-          } | null>;
-        }) => item.promise,
-      ),
-      ...allPromises.replies.map(
-        (item: {
-          messageId: string;
-          referenceId: string;
-          promise: Promise<Message | void | null>;
-        }) => item.promise,
-      ),
+      ...allPromises.emojis.map(({ promise }) => promise),
+      ...allPromises.audio.map(({ promise }) => promise),
+      ...allPromises.images.map(({ promise }) => promise),
+      ...allPromises.replies.map(({ promise }) => promise),
     ]);
 
     // Process results
@@ -611,25 +545,24 @@ export async function extractContentFromMessages(
 
     // Process images
     for (const item of allPromises.images) {
-      const result = results[resultIndex++] as PromiseSettledResult<{
-        images: string[];
-        imagesMap: Map<string, CaptionMapObject>;
-      } | null>;
-      if (result.status === "fulfilled" && result.value) {
-        const { imagesMap } = result.value;
+      const result = results[resultIndex++] as PromiseSettledResult<
+        Awaited<ReturnType<typeof describePictures>>
+      >;
+      if (result.status === "fulfilled" && result.value.length) {
         messagesImagesCollection.set(
           item.message.id,
-          new Collection(imagesMap),
+          new Collection(result.value.map((picture) => [picture.url, picture])),
         );
-        for (const [hash, mapObject] of imagesMap.entries()) {
+        for (const picture of result.value) {
+          if (!("hash" in picture)) continue;
           console.log(
             ...LogFormatter.captionSuccess({
               functionName,
-              hash,
+              hash: picture.hash,
               message: item.message,
-              imageUrl: mapObject.url,
-              caption: mapObject.caption,
-              cached: mapObject.cached,
+              imageUrl: picture.url,
+              caption: picture.caption,
+              cached: picture.cached,
             }),
           );
         }
@@ -664,17 +597,9 @@ export async function extractContentFromMessages(
     // in-window part of the chain from the trigger; from the first message
     // whose parent lies outside the window, quote up to REPLY_CHAIN_DEPTH
     // earlier links nested inside its <replying-to>.
-    const triggerMessage = message as Message;
-    const chainIds = new Set([triggerMessage.id]);
-    for (
-      let link: Message | undefined = triggerMessage;
-      link?.reference?.messageId &&
-      inContextMessageIds.has(link.reference.messageId) &&
-      !chainIds.has(link.reference.messageId);
-    ) {
-      link = recentMessages.get(link.reference.messageId);
-      if (link) chainIds.add(link.id);
-    }
+    const chainIds = chainIdsOf(message, (id) =>
+      inContextMessageIds.has(id) ? recentMessages.get(id) : undefined,
+    );
     const earlierLinks = async (
       from: Message,
       depth: number,
@@ -691,7 +616,7 @@ export async function extractContentFromMessages(
           contentWithheld: known ? isMessageContentWithheld(known) : undefined,
         };
       }
-      const channel = from.channel ?? triggerMessage.channel;
+      const channel = from.channel ?? message.channel;
       const found: Message | null | undefined =
         known ??
         channel?.messages.cache.get(id) ??
@@ -777,7 +702,7 @@ export async function extractContentFromMessages(
         const botImagesCollection = messagesImagesCollection.get(
           recentMessage.id,
         );
-        const botImages: { caption: string; url?: string }[] =
+        const botImages: { caption?: string; url?: string }[] =
           botImagesCollection?.size
             ? [...botImagesCollection.values()].map((imageObject) => ({
                 caption: imageObject.caption,
@@ -948,9 +873,6 @@ export async function extractContentFromMessages(
 }
 
 /** Display name of a message's author: server nickname > global name > username. */
-/** How many links before the quoted parent a reply chain is followed. */
-export const REPLY_CHAIN_DEPTH = 4;
-
 /** A message's embeds as envelope parts (title, text, fields, footer). */
 export function embedPartsOf(message: Message): EmbedPart[] {
   return (message.embeds ?? []).map((embed: import("discord.js").Embed) => ({
@@ -1009,33 +931,12 @@ export function reactionsPartOf(message: Message): ReactionsPart | undefined {
   };
 }
 
-/** Sticker on a message as a StickerPart (vision-captioned), or undefined. */
-export async function collectStickerPart(
-  message: Message,
-  localMongo: import("mongodb").MongoClient,
-): Promise<StickerPart | undefined> {
-  if (message.stickers.size !== 1) return undefined;
-  const sticker = message.stickers.first();
-  if (!sticker) return undefined;
-  const { images } = await AIService.captionImages(
-    [sticker.url],
-    localMongo,
-    "STICKER",
-  );
-  return {
-    name: sticker.name,
-    description: sticker.description || undefined,
-    caption: images[0] || undefined,
-    // Handle for image tools — Discord sticker CDN URLs are plain http(s)
-    ...(sticker.url?.startsWith("http") ? { url: sticker.url } : {}),
-  };
-}
-
 /**
  * Collect the structured body parts of a message — voice transcription,
- * captioned image attachments, and sticker — from the pre-computed
- * per-message collections. Also returns the raw image URLs so the
- * caller can attach them to the ChatMessage for multimodal vision.
+ * image attachments, and sticker — from the pre-computed per-message
+ * collections. A picture that has no caption still gets its line, by
+ * name and link. Also returns the raw image URLs so the caller can
+ * attach them to the ChatMessage for multimodal vision.
  */
 export async function collectMessageBodyParts(
   message: Message,
@@ -1045,7 +946,7 @@ export async function collectMessageBodyParts(
   >,
   messagesImagesCollection: DiscordCollection<
     string,
-    DiscordCollection<string, { url: string; caption: string }>
+    DiscordCollection<string, MessagePicture>
   >,
   localMongo: import("mongodb").MongoClient,
 ): Promise<{
@@ -1057,30 +958,30 @@ export async function collectMessageBodyParts(
   const transcriptionsCollection = messagesTranscriptionsCollection.get(
     message.id,
   );
-  const imagesCollection = messagesImagesCollection.get(message.id);
-
   const transcription = transcriptionsCollection?.size
     ? transcriptionsCollection.values().next().value?.transcription || undefined
     : undefined;
 
   const attachments: AttachmentPart[] = [];
   const messageImageUrls: string[] = [];
-  if (imagesCollection?.size) {
-    for (const [, image] of imagesCollection.entries()) {
-      attachments.push({
-        kind: "image",
-        caption: image.caption,
-        // http(s) only — data: URIs are pixels-only context, no text handle
-        ...(image.url?.startsWith("http") ? { url: image.url } : {}),
-      });
-      messageImageUrls.push(image.url);
-    }
+  const pictures = allPicturesOf(
+    message,
+    messagesImagesCollection.get(message.id),
+  );
+  for (const { url, caption, name, outcome } of pictures) {
+    attachments.push({
+      kind: "image",
+      ...(caption ? { caption } : { description: name }),
+      // http(s) only — data: URIs are pixels-only context, no text handle
+      ...(url?.startsWith("http") ? { url } : {}),
+    });
+    if (canBeShown({ outcome })) messageImageUrls.push(url);
   }
 
   // Video/audio/file attachments get envelope parts with URL handles so
   // the model can reach them with tools (trim_video, remix_audio, read_url
   // for text files, …) — without this, non-image media is invisible in the
-  // transcript. Images are covered by the captioned collection above;
+  // transcript. Images are covered above;
   // voice messages keep their <transcription> for content, the audio part
   // adds the handle.
   for (const attachment of message.attachments?.values() ?? []) {

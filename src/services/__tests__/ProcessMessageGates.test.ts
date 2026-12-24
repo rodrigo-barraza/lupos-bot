@@ -103,6 +103,8 @@ const config = (await import("#root/config.ts")).default;
 const { openSteerableTurn, resetTurnSteering } =
   await import("../discord/TurnSteering.ts");
 const PrepTimings = (await import("../discord/PrepTimings.ts")).default;
+const { forgetDeletedMessage } =
+  await import("../discord/DeletedMessageLogger.ts");
 
 const BOT_ID = "900000000000000001";
 const botUser = { id: BOT_ID, username: "Lupos" };
@@ -190,6 +192,9 @@ beforeEach(() => {
   agentTurnRateLimiter.reset();
   for (const key of Object.keys(botSettings)) delete botSettings[key];
   vi.mocked(DiscordUtilityService.fetchMessages).mockClear();
+  // Another answer is being written: what is accepted here only queues.
+  DiscordState.isProcessingQueue = true;
+  DiscordState.queuedData.length = 0;
 });
 
 afterEach(() => {
@@ -611,7 +616,7 @@ describe("acceptAndQueueReply — before the reply is built", () => {
     vi.mocked(DiscordUtilityService.addRoleToMember).mockReset();
   });
 
-  it("runs the chatter-role PUT and the history fetch side by side; queues after both", async () => {
+  it("runs the chatter-role PUT and the history fetch side by side; ready after both", async () => {
     let finishRole: () => void = () => {};
     vi.mocked(DiscordUtilityService.addRoleToMember).mockImplementation(
       () =>
@@ -633,15 +638,36 @@ describe("acceptAndQueueReply — before the reply is built", () => {
     expect(
       vi.mocked(DiscordUtilityService.fetchMessages).mock.calls[0][2],
     ).toEqual({
-      limit: 500,
+      limit: 100,
       before: fake.id,
     });
+    let ready = false;
+    const [queued] = DiscordState.queuedData;
+    void queued.prepared!.then(() => (ready = true));
     await new Promise((resolve) => setTimeout(resolve, 5));
-    expect(DiscordState.queuedData).toHaveLength(0); // still waiting on the role
+    expect(ready).toBe(false); // still waiting on the role
     finishRole();
     await pending;
-    expect(DiscordState.queuedData).toHaveLength(1);
-    expect(DiscordState.queuedData[0].timings).toBeInstanceOf(PrepTimings);
+    expect(ready).toBe(true);
+    expect(queued.timings).toBeInstanceOf(PrepTimings);
+  });
+
+  it("stops the typing of a message deleted while it was prepared", async () => {
+    vi.mocked(DiscordUtilityService.startTypingInterval).mockResolvedValueOnce(
+      "typing-timer" as never,
+    );
+    const fake = fakeMessage({ content: "lupos, hi" });
+    vi.mocked(DiscordUtilityService.fetchMessages).mockImplementationOnce(
+      async () => {
+        forgetDeletedMessage(fake.message.channel.id, fake.id);
+        return null as never;
+      },
+    );
+    await processMessage(client, mongoClients, fake.message, "CREATE");
+    expect(DiscordState.queuedData).toHaveLength(0);
+    expect(
+      DiscordState.typingIntervals[fake.message.channel.id],
+    ).toBeUndefined();
   });
 
   it("gives no chatter role on the ambient path", async () => {

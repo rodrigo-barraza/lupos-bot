@@ -2,8 +2,11 @@
 // Network utilities — URL fetching helpers.
 // ============================================================
 
-import crypto from "crypto";
-
+import {
+  guardedFetch,
+  hashCapped,
+  RefusedUrlError,
+} from "#root/utilities/GuardedFetch.ts";
 import PromiseMemo from "#root/utilities/PromiseMemo.ts";
 
 // Every turn re-reads its channel window, and every image, emoji and
@@ -29,6 +32,9 @@ const fileHashMemo = new PromiseMemo<{ hash: string; fileType: string | null }>(
 export const IMAGE_PROBE_TIMEOUT_MS = 10_000;
 // A hash reads the whole file; bounded for the same reason.
 export const FILE_HASH_TIMEOUT_MS = 30_000;
+// Discord's largest upload for a boosted server; past it a link is hashed
+// for nothing. The bytes stream through the hash and are never held.
+const FILE_HASH_MAX_BYTES = 100 * 1024 * 1024;
 // Whether a link is an image doesn't change between turns — kept an hour.
 const imageProbeMemo = new PromiseMemo<boolean>(2_000, MEMO_TTL_MS);
 
@@ -49,9 +55,11 @@ async function downloadFileHash(url: string) {
     if (!url) {
       throw new Error(`generateFileHash called with invalid URL: ${url}`);
     }
-    const response = await fetch(url, {
-      signal: AbortSignal.timeout(FILE_HASH_TIMEOUT_MS),
-    });
+    const signal = AbortSignal.timeout(FILE_HASH_TIMEOUT_MS);
+    // A data: URI is its own content; nothing is opened.
+    const response = url.startsWith("data:")
+      ? await fetch(url, { signal })
+      : await guardedFetch(url, { signal });
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
       // 404 is expected for stale Discord CDN URLs (changed avatars/banners)
@@ -60,17 +68,15 @@ async function downloadFileHash(url: string) {
         `generateFileHash received HTTP ${response.status} for URL: ${url}`,
       );
     }
-    const bytes = await response.bytes();
-    const buffer = Buffer.from(bytes);
     const fileType = response.headers.get("content-type");
-
-    const hash = crypto.createHash("sha256").update(buffer).digest("hex");
+    const hash = await hashCapped(response, FILE_HASH_MAX_BYTES);
     return { hash, fileType };
   } catch (error: unknown) {
     console.log(
       `❌ [utilities:generateFileHash] Error generating hash:\n`,
       `${error}`,
     );
+    if (error instanceof RefusedUrlError) throw error;
     return null;
   }
 }
@@ -78,7 +84,8 @@ async function downloadFileHash(url: string) {
 /**
  * Fetch a URL and return the SHA-256 hash of its contents plus
  * its content-type. Returns null on 404 (stale Discord CDN URLs)
- * or on any error. Immutable media URLs are hashed once an hour.
+ * or on any error, but a RefusedUrlError is thrown on: nobody else may
+ * open that link either. Immutable media URLs are hashed once an hour.
  */
 export async function generateFileHash(url: string) {
   if (!isImmutableMediaUrl(url)) return downloadFileHash(url);
@@ -87,7 +94,7 @@ export async function generateFileHash(url: string) {
 
 async function probeImageUrl(url: string): Promise<boolean | null> {
   try {
-    const response = await fetch(url, {
+    const response = await guardedFetch(url, {
       signal: AbortSignal.timeout(IMAGE_PROBE_TIMEOUT_MS),
     });
     // Only the headers matter — don't keep downloading the page.

@@ -345,11 +345,39 @@ describe("generateAgentResponse — stopping abandoned turns", () => {
     const { calls } = stubPrism(
       sseStream([...openingFrames, frame({ type: "chunk", content: "half a" })]),
     );
+    // Half a sentence is not an answer.
+    await expect(
+      PrismService.generateAgentResponse({ ...baseParams, onEvent: () => {} }),
+    ).rejects.toThrow(/ended before the turn did/);
+    await vi.waitFor(() =>
+      expect(calls.some((call) => call.url.endsWith("/agent/stop"))).toBe(true),
+    );
+  });
+
+  it("hands back a finished picture when the connection breaks after it", async () => {
+    const { calls } = stubPrism(
+      sseStream(
+        [
+          ...openingFrames,
+          frame({ type: "image", minioRef: "minio://gen/a.png" }),
+          frame({
+            type: "tool_execution",
+            status: "done",
+            tool: { name: "generate_image", args: { prompt: "a cat" } },
+          }),
+          frame({ type: "chunk", content: "Here is" }),
+        ],
+        new TypeError("terminated"),
+      ),
+    );
     const result = await PrismService.generateAgentResponse({
       ...baseParams,
       onEvent: () => {},
     });
-    expect(result.text).toBe("half a");
+    expect(result).toMatchObject({ text: null, interrupted: true });
+    expect(result.images.map((image) => image.minioRef)).toEqual([
+      "minio://gen/a.png",
+    ]);
     await vi.waitFor(() =>
       expect(calls.some((call) => call.url.endsWith("/agent/stop"))).toBe(true),
     );

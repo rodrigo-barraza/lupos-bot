@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { readSseEvents, aggregateAgentEvents } from "../PrismService.ts";
+import { aggregateAgentEvents, answeredInputs } from "../AgentTurnEvents.ts";
+import { readSseEvents } from "../PrismService.ts";
 import type { PrismSseEvent } from "#root/types/prism.ts";
 
 /** Build a Response streaming the given SSE frames in arbitrary chunks. */
@@ -156,10 +157,157 @@ describe("aggregateAgentEvents", () => {
     expect(aggregateAgentEvents(events).text).toBe("Here you go, mortal.");
   });
 
+  it("carries what the turn used and cost, null when Prism does not say", () => {
+    const usage = { inputTokens: 21_000, outputTokens: 300 };
+    expect(
+      aggregateAgentEvents([{ type: "done", usage, estimatedCost: 0.012 }]),
+    ).toMatchObject({ usage, estimatedCost: 0.012 });
+    expect(aggregateAgentEvents([{ type: "done" }])).toMatchObject({
+      usage: null,
+      estimatedCost: null,
+    });
+  });
+
   it("throws on an error event", () => {
     expect(() =>
       aggregateAgentEvents([{ type: "error", message: "provider exploded" }]),
     ).toThrow("provider exploded");
+  });
+});
+
+// A turn that broke off hands back what it had finished, and nothing it
+// was still in the middle of.
+describe("aggregateAgentEvents — a turn that broke off", () => {
+  const drawing = (minioRef: string, prompt: string): PrismSseEvent[] => [
+    {
+      type: "tool_execution",
+      status: "calling",
+      tool: { name: "generate_image", args: { prompt } },
+    },
+    { type: "image", mimeType: "image/png", minioRef },
+    {
+      type: "tool_execution",
+      status: "done",
+      tool: { name: "generate_image", args: { prompt }, result: { prompt } },
+    },
+  ];
+
+  it("keeps a finished picture and drops the half-written words", () => {
+    const turn = aggregateAgentEvents([
+      ...drawing("minio://gen/cat.png", "a cat"),
+      { type: "chunk", content: "Here is your ca" },
+      { type: "error", message: "provider exploded" },
+    ]);
+    expect(turn).toMatchObject({ text: null, interrupted: true });
+    expect(turn.images).toEqual([
+      {
+        mimeType: "image/png",
+        minioRef: "minio://gen/cat.png",
+        madeBy: {
+          name: "generate_image",
+          args: { prompt: "a cat" },
+          result: { prompt: "a cat" },
+          status: "done",
+        },
+      },
+    ]);
+  });
+
+  it("drops a picture whose own tool never finished", () => {
+    expect(() =>
+      aggregateAgentEvents([
+        { type: "tool_execution", status: "calling", tool: { name: "x" } },
+        { type: "image", minioRef: "minio://gen/draft.png" },
+      ]),
+    ).toThrow(/ended before the turn did/);
+  });
+
+  it("keeps a finished track", () => {
+    const turn = aggregateAgentEvents([
+      {
+        type: "tool_execution",
+        status: "done",
+        tool: {
+          name: "generate_audio",
+          result: { audioRef: "minio://gen/howl.wav" },
+        },
+      },
+      { type: "error", message: "provider exploded" },
+    ]);
+    expect(turn.interrupted).toBe(true);
+    expect(turn.toolResults).toHaveLength(1);
+  });
+
+  it("keeps finished code, which is posted as it came from the tool", () => {
+    const result = {
+      banner: "#   #\n #####",
+      display: { kind: "code", sourceField: "banner" },
+    };
+    const turn = aggregateAgentEvents([
+      {
+        type: "tool_execution",
+        status: "done",
+        tool: { name: "generate_ascii_banner", result },
+      },
+      { type: "error", message: "provider exploded" },
+    ]);
+    expect(turn.interrupted).toBe(true);
+    expect(turn.toolResults[0].result).toEqual(result);
+  });
+
+  it("names the follow-ups its finished replies are to, not the one it broke off on", () => {
+    const events = [
+      { type: "chunk", content: "Ramen on main." },
+      { type: "turn_input", id: "input-1", boundary: "before_end" },
+      { type: "chunk", content: "And takeout, yes." },
+      { type: "turn_input", id: "input-2", boundary: "before_end" },
+      { type: "chunk", content: "Sundays they" },
+      { type: "error", message: "provider exploded" },
+    ];
+    expect(aggregateAgentEvents(events).text).toBe(
+      "Ramen on main.\n\nAnd takeout, yes.",
+    );
+    expect([...answeredInputs(events, [], true)]).toEqual(["input-1"]);
+  });
+
+  it("counts no follow-up as answered when nothing was said between two", () => {
+    const events = [
+      { type: "chunk", content: "Ramen on main." },
+      { type: "turn_input", id: "input-1", boundary: "before_end" },
+      { type: "turn_input", id: "input-2", boundary: "before_end" },
+      { type: "error", message: "provider exploded" },
+    ];
+    expect([...answeredInputs(events, [], true)]).toEqual([]);
+  });
+
+  it("keeps the reply finished before a follow-up joined, not the one begun after", () => {
+    const turn = aggregateAgentEvents([
+      { type: "chunk", content: "Ramen on main." },
+      { type: "turn_input", id: "input-1", boundary: "before_end" },
+      { type: "chunk", content: "And as for take" },
+      { type: "error", message: "provider exploded" },
+    ]);
+    expect(turn).toMatchObject({ text: "Ramen on main.", interrupted: true });
+  });
+
+  it("passes on what ended the read when nothing was finished", () => {
+    const timeout = new Error("timed out");
+    expect(() =>
+      aggregateAgentEvents([{ type: "chunk", content: "half a" }], timeout),
+    ).toThrow(timeout);
+  });
+
+  it("loses nothing to a failure after the turn was done", () => {
+    const turn = aggregateAgentEvents(
+      [
+        { type: "chunk", content: "Ramen on main." },
+        { type: "done", model: "m" },
+        { type: "error", message: "late" },
+      ],
+      new Error("socket closed"),
+    );
+    expect(turn).toMatchObject({ text: "Ramen on main.", model: "m" });
+    expect(turn.interrupted).toBeUndefined();
   });
 });
 
@@ -185,6 +333,33 @@ describe("aggregateAgentEvents — folded follow-ups", () => {
       "Ramen on main. \n\nAnd yes, they do takeout.",
     );
   });
+
+  it.each([
+    [
+      "and the answer to the follow-up",
+      { type: "done" },
+      "Ramen on main.\n\nAnd takeout, yes.",
+    ],
+    [
+      "alone when the turn then broke off",
+      { type: "error", message: "provider exploded" },
+      "Ramen on main.",
+    ],
+  ] as [string, PrismSseEvent, string][])(
+    "keeps a finished reply that a silent tool call came after, %s",
+    (_, ending, expected) => {
+      const reaction = { name: "react_to_discord_message" };
+      const turn = aggregateAgentEvents([
+        { type: "chunk", content: "Ramen on main." },
+        { type: "tool_execution", status: "calling", tool: reaction },
+        { type: "tool_execution", status: "done", tool: reaction },
+        folded("before_end"),
+        { type: "chunk", content: "And takeout, yes." },
+        ending,
+      ]);
+      expect(turn.text).toBe(expected);
+    },
+  );
 
   it("still drops mid-loop planning around a before_end fold", () => {
     const events: PrismSseEvent[] = [

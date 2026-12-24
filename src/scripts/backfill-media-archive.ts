@@ -27,6 +27,12 @@ for (const [key, value] of Object.entries(secrets)) {
 }
 
 // Now import config (relies on process.env being populated)
+import {
+  BodyTooLargeError,
+  guardedFetch,
+  readCapped,
+} from "#root/utilities/GuardedFetch.ts";
+import { inferExtension } from "#root/utilities/MediaExtensions.ts";
 import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
 import { ensureMediaHashIndex } from "#root/services/discord/DatabaseIndexes.ts";
 const { default: MinioWrapper } = await import("../wrappers/MinioWrapper.ts");
@@ -52,24 +58,6 @@ const CONCURRENCY = 3;
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25MB
 const FETCH_TIMEOUT_MS = 30_000;
 
-const MIME_TO_EXT = {
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/gif": "gif",
-  "image/webp": "webp",
-  "image/svg+xml": "svg",
-  "image/apng": "apng",
-  "image/avif": "avif",
-  "video/mp4": "mp4",
-  "video/webm": "webm",
-  "video/quicktime": "mov",
-  "audio/mpeg": "mp3",
-  "audio/ogg": "ogg",
-  "audio/wav": "wav",
-  "audio/webm": "webm",
-  "application/pdf": "pdf",
-};
-
 interface ArchiveRef {
   hash: string;
   minioKey: string;
@@ -81,19 +69,6 @@ interface ArchiveRef {
 interface ExpiredResult {
   status: "expired";
   statusCode: number;
-}
-
-function inferExtension(contentType: string | null, url: string) {
-  if (contentType) {
-    const mimeBase = contentType.split(";")[0].trim().toLowerCase();
-    if (MIME_TO_EXT[mimeBase as keyof typeof MIME_TO_EXT]) return MIME_TO_EXT[mimeBase as keyof typeof MIME_TO_EXT];
-  }
-  try {
-    const pathname = new URL(url).pathname;
-    const ext = pathname.split(".").pop()?.toLowerCase();
-    if (ext && ext.length <= 5 && /^[a-z0-9]+$/.test(ext)) return ext;
-  } catch { /* ignore */ }
-  return "bin";
 }
 
 // ─── Stats ──────────────────────────────────────────────────────
@@ -116,17 +91,12 @@ async function archiveUrl(url: string, mediaHashesCol: MongoCollection): Promise
   stats.urlsProcessed++;
 
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-
-    let response: Response;
-    try {
-      response = await fetch(url, { signal: controller.signal });
-    } finally {
-      clearTimeout(timer);
-    }
+    const response = await guardedFetch(url, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
 
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       if (response.status === 403 || response.status === 404) {
         stats.urlsExpired++;
         return { status: "expired", statusCode: response.status };
@@ -136,14 +106,8 @@ async function archiveUrl(url: string, mediaHashesCol: MongoCollection): Promise
     }
 
     const contentType = response.headers.get("content-type") || "application/octet-stream";
-    const bytes = await response.bytes();
-    const buffer = Buffer.from(bytes);
-
+    const buffer = await readCapped(response, MAX_FILE_SIZE_BYTES);
     if (buffer.length === 0) return null;
-    if (buffer.length > MAX_FILE_SIZE_BYTES) {
-      console.log(`  ⏭️  Skipped (${(buffer.length / 1024 / 1024).toFixed(1)}MB): ${url.substring(0, 80)}`);
-      return null;
-    }
 
     const hash = crypto.createHash("sha256").update(buffer).digest("hex");
     const ext = inferExtension(contentType, url);
@@ -207,6 +171,10 @@ async function archiveUrl(url: string, mediaHashesCol: MongoCollection): Promise
     stats.bytesStored += buffer.length;
     return archiveRef;
   } catch (error: unknown) {
+    if (error instanceof BodyTooLargeError) {
+      console.log(`  ⏭️  Skipped, ${error.message}: ${url.substring(0, 80)}`);
+      return null;
+    }
     stats.urlsFailed++;
     console.warn(`  ❌ ${(error as Error).message}: ${url.substring(0, 80)}`);
     return null;

@@ -15,10 +15,16 @@ import type PrepTimings from "#root/services/discord/PrepTimings.ts";
 
 export interface QueuedMessageData {
   message: import("discord.js").Message;
+  /** What the answer is written from: what was at hand, until `prepared`. */
   recentMessages: import("discord.js").Collection<
     string,
     import("discord.js").Message
   >;
+  /**
+   * The whole history, once the answer can begin; absent ⇒ it can now. It
+   * always comes, and in good time (ReplyPreparation).
+   */
+  prepared?: Promise<QueuedMessageData["recentMessages"]>;
   actionType: string;
   /** How the reply was triggered; absent ⇒ "mention" (legacy entries). */
   replyMode?: ReplyMode;
