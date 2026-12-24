@@ -802,13 +802,6 @@ const LogFormatter = {
       logName: `... the command /${commandName} has failed to load`,
     });
   },
-  errorInitialization(error: unknown) {
-    return LogFormatter.globalFormatter({
-      logEmoji: "❌",
-      logName: `${styles.redBackground}INITIALIZATION ERROR${styles.reset}`,
-      error,
-    });
-  },
   displayAllGuilds(guilds: Collection<string, Guild>) {
     return LogFormatter.globalFormatter({
       logEmoji: "🌎",

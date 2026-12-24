@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
+  ensureImageRulesIndexes,
   type ImageRulesRecord,
   imageRulesContext,
   isImageRules,
@@ -34,6 +35,17 @@ function record(messageId: string, rules = knight): ImageRulesRecord {
 }
 
 describe("ImageRules", () => {
+  it("builds the file index also when the message index fails", async () => {
+    const createIndex = vi
+      .fn(async () => "sha256_1")
+      .mockRejectedValueOnce(new Error("message index refused"));
+    const mongo = { db: () => ({ collection: () => ({ createIndex }) }) };
+    await expect(ensureImageRulesIndexes(mongo as never)).rejects.toThrow(
+      "message index refused",
+    );
+    expect(createIndex).toHaveBeenCalledWith({ sha256: 1 }, { sparse: true });
+  });
+
   it("merges a remix's rules, the first source winning a shared subject and the creator", () => {
     const merged = mergeRules([knight, dragon])!;
     expect(merged.creatorUserId).toBe(knight.creatorUserId);

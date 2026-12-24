@@ -8,13 +8,19 @@
  * Pattern: https://healthchecks.io/docs/
  */
 
-import { describe, it, expect } from "vitest";
+import { EventEmitter } from "node:events";
+import { describe, it, expect, vi } from "vitest";
 import {
   evaluateLiveness,
+  buildHealthReport,
   buildPingRequest,
+  getLivenessSnapshot,
+  watchDatabase,
+  DATABASE_DOWN_THRESHOLD_MILLISECONDS,
   GATEWAY_DOWN_THRESHOLD_MILLISECONDS,
   QUEUE_WEDGE_THRESHOLD_MILLISECONDS,
 } from "../HeartbeatService.ts";
+import { AGENT_STREAM_TIMEOUT_MS } from "../PrismService.ts";
 
 const NOW = 10 * 60_000;
 
@@ -55,6 +61,18 @@ describe("evaluateLiveness", () => {
     expect(verdict.alive).toBe(false);
     expect(verdict.reason).toContain("wedged");
     expect(verdict.reason).toContain("4 message(s) queued");
+  });
+
+  it("gives one reply its whole turn before calling the queue wedged", () => {
+    const verdict = evaluateLiveness(
+      {
+        isProcessingQueue: true,
+        lastQueueActivityAtMs: NOW - AGENT_STREAM_TIMEOUT_MS - 60_000,
+        queueDepth: 1,
+      },
+      NOW,
+    );
+    expect(verdict.alive).toBe(true);
   });
 
   it("respects a custom wedge threshold", () => {
@@ -105,6 +123,61 @@ describe("evaluateLiveness — Discord gateway", () => {
     );
     expect(verdict.alive).toBe(false);
     expect(verdict.reason).toBe("Discord gateway disconnected for 360s");
+  });
+});
+
+describe("the database", () => {
+  const healthy = {
+    isProcessingQueue: false,
+    lastQueueActivityAtMs: NOW,
+    queueDepth: 0,
+    gatewayDownSinceMs: null,
+    databaseDownSinceMs: null,
+  };
+  const downFor = (ms: number) => ({
+    ...healthy,
+    databaseDownSinceMs: NOW - ms,
+  });
+
+  it("may stall for a while, and is reported once it stays away", () => {
+    const threshold = DATABASE_DOWN_THRESHOLD_MILLISECONDS;
+    expect(evaluateLiveness(downFor(threshold / 2), NOW).alive).toBe(true);
+    const verdict = evaluateLiveness(downFor(threshold + 60_000), NOW);
+    expect(verdict).toEqual({
+      alive: false,
+      reason: "database not answering for 360s",
+    });
+  });
+
+  it("is down from the first failed heartbeat of a run to the next good one", () => {
+    const driver = new EventEmitter();
+    watchDatabase(driver as never);
+    expect(getLivenessSnapshot().databaseDownSinceMs).toBeNull();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(NOW);
+    driver.emit("serverHeartbeatFailed");
+    clock.mockReturnValue(NOW + 10_000);
+    driver.emit("serverHeartbeatFailed");
+    expect(getLivenessSnapshot().databaseDownSinceMs).toBe(NOW);
+    driver.emit("serverHeartbeatSucceeded");
+    expect(getLivenessSnapshot().databaseDownSinceMs).toBeNull();
+    clock.mockRestore();
+  });
+
+  it("turns /health into a 503 while it, or the gateway, is away", () => {
+    expect(buildHealthReport(healthy, NOW)).toMatchObject({
+      httpStatus: 200,
+      body: { status: "ok", databaseDownSince: null },
+    });
+    const databaseAway = downFor(DATABASE_DOWN_THRESHOLD_MILLISECONDS + 1);
+    expect(buildHealthReport(databaseAway, NOW)).toMatchObject({
+      httpStatus: 503,
+      body: { databaseDownSince: expect.any(String) },
+    });
+    const gatewayAway = {
+      ...healthy,
+      gatewayDownSinceMs: NOW - GATEWAY_DOWN_THRESHOLD_MILLISECONDS - 1,
+    };
+    expect(buildHealthReport(gatewayAway, NOW).httpStatus).toBe(503);
   });
 });
 

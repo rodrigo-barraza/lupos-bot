@@ -84,7 +84,6 @@ vi.mock("../../src/wrappers/DiscordWrapper", () => ({
   },
 }));
 vi.mock("../../src/services/YouTubeService", () => ({ default: {} }));
-vi.mock("../../src/services/LightsService", () => ({ default: {} }));
 vi.mock("../../src/services/MongoService", () => ({
   default: { getClient: vi.fn().mockReturnValue(null) },
 }));

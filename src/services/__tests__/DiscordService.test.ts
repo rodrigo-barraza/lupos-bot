@@ -10,6 +10,7 @@ vi.mock("discord.js", () => ({
   ButtonBuilder: vi.fn(),
   ButtonStyle: {},
   MessageFlags: {},
+  PermissionFlagsBits: {},
   Events: {},
   ActivityType: { Custom: 4 },
   GatewayIntentBits: {},
@@ -52,9 +53,6 @@ vi.mock("../../wrappers/DiscordWrapper", () => ({
   },
 }));
 vi.mock("../YouTubeService", () => ({
-  default: {},
-}));
-vi.mock("../LightsService", () => ({
   default: {},
 }));
 vi.mock("../MongoService", () => ({

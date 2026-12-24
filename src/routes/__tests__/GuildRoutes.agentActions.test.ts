@@ -59,6 +59,7 @@ vi.mock("../../commands/utility/gold/luposAgentGold.ts", () => ({
 
 const { default: guildRoutes } = await import("#root/routes/GuildRoutes.ts");
 const { resetActionCooldowns } = await import("#root/services/DiscordActionService.ts");
+const { default: DiscordUtilityService } = await import("#root/services/DiscordUtilityService.ts");
 
 let server: Server;
 let baseUrl: string;
@@ -183,6 +184,24 @@ describe("POST /guild/react", () => {
     });
     expect(allowed).toEqual({ status: 200, body: { success: true } });
     expect(message.react).toHaveBeenCalledWith("👍");
+  });
+
+  it("leaves the archive's copy to the write that outlasts a stall", async () => {
+    // Past the endpoint's two seconds between reactions.
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10_000);
+    const sync = vi
+      .spyOn(DiscordUtilityService, "syncReactionsToMongo")
+      .mockResolvedValue(undefined);
+    const { message } = reactScene();
+    await call("POST", "/guild/react", {
+      guildId: GUILD_ID,
+      channelId: CHANNEL_ID,
+      messageId: MESSAGE_ID,
+      emoji: "👍",
+      scopeGuildId: GUILD_ID,
+      requesterUserId: REQUESTER_ID,
+    });
+    expect(sync).toHaveBeenCalledExactlyOnceWith(message, undefined);
   });
 });
 

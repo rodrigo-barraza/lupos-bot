@@ -36,7 +36,7 @@ const READ_FLAGS = [
  * chat), and forum/media (whose posts are threads under them — without
  * the parent listed, every post would read as invisible).
  */
-function holdsMessages(channel: GuildBasedChannel): boolean {
+export function holdsMessages(channel: GuildBasedChannel): boolean {
   if (channel.isThread()) return false;
   return (
     channel.isTextBased() ||

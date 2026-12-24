@@ -149,7 +149,10 @@ import {
   YOUTUBE_BUTTON_ACTIONS,
   MONGO_DB_NAME,
 } from "#root/constants.ts";
-import { ensureGameActivityIndexes } from "#root/services/discord/GameActivityIndexes.ts";
+import { ensureBotIndexes } from "#root/services/discord/DatabaseIndexes.ts";
+import ArchiveCatchUp from "#root/services/discord/ArchiveCatchUp.ts";
+import { repairUniqueMessageIds } from "#root/services/discord/MessageIdIndex.ts";
+import { rescrapeChannels } from "#root/services/discord/ChannelRescrape.ts";
 import CensorService from "#root/services/CensorService.ts";
 import {
   kickIfTooNew,
@@ -713,6 +716,19 @@ async function requeueUnansweredFolds(
   }
 }
 
+/**
+ * Start one job or boot step in the background. Its failure, now or later,
+ * is logged under its name and never reaches the ones started after it.
+ */
+function startIndependently(name: string, start: () => unknown) {
+  const started = (async () => {
+    await start();
+  })();
+  started.catch((error: unknown) =>
+    console.error(`❌ [DiscordService] ${name} failed to start:`, error),
+  );
+}
+
 async function luposOnReady(
   client: Client,
   { mongo }: { mongo: import("mongodb").MongoClient },
@@ -720,92 +736,9 @@ async function luposOnReady(
   console.log(...LogFormatter.botReady(client));
   consoleLogAllGuilds(client);
 
-  try {
-    const db = mongo.db(MONGO_DB_NAME);
-    const messagesCollection = db.collection("Messages");
-    await messagesCollection.createIndex(
-      { guildId: 1, createdTimestamp: -1 },
-      { background: true },
-    );
-    await messagesCollection.createIndex(
-      { guildId: 1, channelId: 1, createdTimestamp: -1 },
-      { background: true },
-    );
-    await messagesCollection.createIndex(
-      { guildId: 1, "mentions.users.id": 1, createdTimestamp: -1 },
-      { background: true },
-    );
-    await messagesCollection.createIndex(
-      { guildId: 1, "author.id": 1, createdTimestamp: -1 },
-      { background: true },
-    );
-    await messagesCollection.createIndex(
-      { isDeleted: 1 },
-      { background: true, partialFilterExpression: { isDeleted: true } },
-    );
-    console.log("🔌 [DiscordService] Messages compound indexes ensured");
-
-    const guessWhoScoresCollection = db.collection("GuessWhoGameScore");
-    await guessWhoScoresCollection.createIndex(
-      { userId: 1, guildId: 1 },
-      { unique: true, background: true },
-    );
-    await guessWhoScoresCollection.createIndex(
-      { guildId: 1, score: -1 },
-      { background: true },
-    );
-    console.log(
-      "🔌 [DiscordService] GuessWhoGameScore compound indexes ensured",
-    );
-
-    const beatUpVotesCollection = db.collection("BeatUpGameVotes");
-    await beatUpVotesCollection.createIndex(
-      { targetId: 1, guildId: 1 },
-      { unique: true, background: true },
-    );
-    console.log("🔌 [DiscordService] BeatUpGameVotes unique index ensured");
-
-    const beatUpCooldownsCollection = db.collection("BeatUpGameCooldowns");
-    await beatUpCooldownsCollection.createIndex(
-      { userId: 1, guildId: 1, type: 1 },
-      { unique: true, background: true },
-    );
-    console.log("🔌 [DiscordService] BeatUpGameCooldowns unique index ensured");
-
-    const shockStatisticsCollection = db.collection("ShockGameStatistics");
-    await shockStatisticsCollection.createIndex(
-      { userId: 1, guildId: 1 },
-      { unique: true, background: true },
-    );
-    console.log("🔌 [DiscordService] ShockGameStatistics unique index ensured");
-
-    // Its own catch: a failure here used to throw out of this block and
-    // leave every index after it (ActiveStreamers) unbuilt.
-    await ensureGameActivityIndexes(db.collection("GameActivity"))
-      .then(({ mergedDocuments }) =>
-        console.log(
-          `🔌 [DiscordService] GameActivity indexes ensured${mergedDocuments ? ` (merged ${mergedDocuments} duplicate game document(s))` : ""}`,
-        ),
-      )
-      .catch((gameActivityIndexError: unknown) =>
-        console.error(
-          "⚠️ [DiscordService] GameActivity indexes failed:",
-          gameActivityIndexError,
-        ),
-      );
-
-    const activeStreamersCollection = db.collection("ActiveStreamers");
-    await activeStreamersCollection.createIndex(
-      { userId: 1 },
-      { unique: true, background: true },
-    );
-    console.log("🔌 [DiscordService] ActiveStreamers index ensured");
-  } catch (indexError: unknown) {
-    console.error(
-      "⚠️ [DiscordService] Failed to create database indexes:",
-      indexError,
-    );
-  }
+  startIndependently("Database indexes", () =>
+    ensureBotIndexes(mongo.db(MONGO_DB_NAME)),
+  );
 
   // Warm up the Discord REST connection pool — the first REST call after
   // gateway connect can stall on DNS/TLS in Docker (Synology bridge network).
@@ -871,7 +804,12 @@ async function luposOnReady(
       );
     }
 
-    await generateRolesEmbedMessage(client);
+    startIndependently("Archive catch-up", () =>
+      ArchiveCatchUp.start(client, mongo),
+    );
+    startIndependently("Role picker refresh", () =>
+      generateRolesEmbedMessage(client),
+    );
 
     // ─── Boot sweeps (config-gated, default OFF) ──────────────────
     // These used to run unconditionally on every `services` boot. They are
@@ -879,7 +817,9 @@ async function luposOnReady(
     // must be explicitly opted into via env flags set to the literal "true".
     if (config.ENABLE_BOOT_ACCOUNT_SWEEP) {
       // Sweep existing members: kick accounts < 4 weeks old that joined while bot was offline
-      await luposOnReadyDeleteNewAccounts(client);
+      startIndependently("Boot account sweep", () =>
+        luposOnReadyDeleteNewAccounts(client),
+      );
     } else {
       console.log(
         "⏭️ [luposOnReady] Boot account sweep skipped — set ENABLE_BOOT_ACCOUNT_SWEEP=true to enable.",
@@ -888,7 +828,9 @@ async function luposOnReady(
 
     if (config.ENABLE_BOOT_ROLE_REVOKE) {
       // Bulk role revocation — strip target role from all members in the specified guild
-      await revokeRoleFromAllMembers(client);
+      startIndependently("Boot role revoke", () =>
+        revokeRoleFromAllMembers(client),
+      );
     } else {
       console.log(
         "⏭️ [luposOnReady] Boot role revoke skipped — set ENABLE_BOOT_ROLE_REVOKE=true to enable.",
@@ -896,34 +838,46 @@ async function luposOnReady(
     }
 
     if (config.ROLE_ID_BIRTHDAY_MONTH) {
-      BirthdayJob.startJob(client, mongo);
+      startIndependently("BirthdayJob", () =>
+        BirthdayJob.startJob(client, mongo),
+      );
     }
 
     // Agent reminders (schedule_discord_reminder) — delivered from Mongo
     // every 30s; one process only, like the other scheduled jobs.
-    const { default: RemindersJob } =
-      await import("#root/jobs/scheduled/RemindersJob.ts");
-    RemindersJob.startJob(client);
+    startIndependently("RemindersJob", async () => {
+      const { default: RemindersJob } =
+        await import("#root/jobs/scheduled/RemindersJob.ts");
+      return RemindersJob.startJob(client);
+    });
 
     if (config.EMOJI_ID_FLAG && config.ROLE_ID_FLAG) {
-      EventReactJob.startJob(client, mongo);
+      startIndependently("ReactJob", () =>
+        EventReactJob.startJob(client, mongo),
+      );
     }
 
-    PermanentTimeOutJob.startJob(client);
+    startIndependently("PermanentTimeOutJob", () =>
+      PermanentTimeOutJob.startJob(client),
+    );
 
     // The laugh-only rule while message content is withheld: an AutoMod
     // rule finds the laughs, the execution handler deletes them.
-    LaughOnlyAutoMod.start(client);
+    startIndependently("LaughOnlyAutoMod", () =>
+      LaughOnlyAutoMod.start(client),
+    );
 
     // Silent voice-presence gold (1g/min with ≥2 humans, capped daily)
-    ActivityGold.startVoiceGoldSweep(client);
+    startIndependently("Voice gold sweep", () =>
+      ActivityGold.startVoiceGoldSweep(client),
+    );
 
     if (
       config.CHANNEL_ID_POLITICS &&
       config.ROLE_ID_YAPPER &&
       config.ROLE_ID_REACTOR
     ) {
-      ActivityRoleAssignmentJob.startJob({
+      const activityRoles = {
         client,
         mongo,
         primaryChannelId: config.CHANNEL_ID_POLITICS as string,
@@ -931,7 +885,10 @@ async function luposOnReady(
         roleIdReactor: config.ROLE_ID_REACTOR,
         periodMinutes: 60,
         intervalMinutes: 1,
-      });
+      };
+      startIndependently("ActivityRoleAssignmentJob", () =>
+        ActivityRoleAssignmentJob.startJob(activityRoles),
+      );
     }
   } else if (mode === "messages") {
     // Reset bot nickname to "Lupos" in specific guild on startup
@@ -954,17 +911,21 @@ async function luposOnReady(
 
     // April Fools: Random tag job
     if (APRIL_FOOLS_MODE) {
-      RandomTagJob.startJob({
-        client,
-        guildId: config.GUILD_ID_PRIMARY as string,
-        channelId: config.CHANNEL_ID_POLITICS as string,
-      });
+      startIndependently("RandomTagJob", () =>
+        RandomTagJob.startJob({
+          client,
+          guildId: config.GUILD_ID_PRIMARY as string,
+          channelId: config.CHANNEL_ID_POLITICS as string,
+        }),
+      );
 
       // April Fools: Server icon rotation
-      ServerIconJob.startJob({
-        client,
-        guildId: config.GUILD_ID_PRIMARY as string,
-      });
+      startIndependently("ServerIconJob", () =>
+        ServerIconJob.startJob({
+          client,
+          guildId: config.GUILD_ID_PRIMARY as string,
+        }),
+      );
     }
   }
 
@@ -986,11 +947,11 @@ async function luposOnReady(
   const activeCountdownDefinitions = countdownIconDefinitions.filter(
     (definition) => definition.guildId && definition.targetDateString,
   );
-  if (activeCountdownDefinitions.length > 0) {
-    const { parseTargetDateString } =
-      await import("#root/utilities/CountdownIconOverlay.ts");
-    for (const definition of activeCountdownDefinitions) {
-      CountdownIconJob.startJob({
+  for (const definition of activeCountdownDefinitions) {
+    startIndependently(`Countdown icon of ${definition.guildId}`, async () => {
+      const { parseTargetDateString } =
+        await import("#root/utilities/CountdownIconOverlay.ts");
+      return CountdownIconJob.startJob({
         client,
         guildId: definition.guildId as string,
         targetDate: parseTargetDateString(
@@ -999,25 +960,16 @@ async function luposOnReady(
         baseIconFilename: definition.baseIconFilename,
         baseIconFallbackUrl: definition.baseIconFallbackUrl,
       });
-    }
+    });
   }
 }
 
-async function luposOnReadyReports(
-  client: Client,
-  mongo: import("mongodb").MongoClient,
-) {
+async function luposOnReadyReports(client: Client) {
   utilities.consoleLog("<", "luposOnReadyReports");
   utilities.consoleLog(
     "=",
     `Logged in as ${DiscordUtilityService.getBotName(client)}`,
   );
-  try {
-    await mongo.connect();
-    utilities.consoleLog("=", "Connected to MongoDB");
-  } catch (error: unknown) {
-    utilities.consoleLog("=", `Error connecting to MongoDB \n${error}`);
-  }
   DiscordUtilityService.displayAllChannelActivity(client);
   utilities.consoleLog(">", "luposOnReadyReports");
 }
@@ -1039,53 +991,11 @@ async function luposOnReadyCloneMessages(
   });
 }
 
-async function luposOnReadyRescrapeChannels(
-  client: Client,
-  {
-    localMongo,
-    channelIds,
-    guildIds,
-    dateLimit,
-  }: {
-    localMongo: import("mongodb").MongoClient;
-    channelIds?: string[];
-    guildIds?: string[];
-    dateLimit?: string;
-  },
-) {
-  const guilds = guildIds || [...client.guilds.cache.keys()];
-  const limit = dateLimit || "2025-01-01";
-
-  for (const guildId of guilds) {
-    const guild = client.guilds.cache.get(guildId);
-    const guildName = guild?.name || guildId;
-    console.log(
-      `[rescrape:channels] Rescraping guild "${guildName}" (${guildId})${channelIds ? ` — ${channelIds.length} channel(s)` : " — all channels"} | dateLimit: ${limit}`,
-    );
-
-    await DiscordUtilityService.fetchAndSaveAllServerMessages(
-      client,
-      localMongo,
-      guildId,
-      {
-        channelIds: channelIds || undefined,
-        dateLimit: limit,
-        autoResume: false,
-        forceUpdate: true,
-      },
-    );
-    console.log(`[rescrape:channels] Done with guild "${guildName}".`);
-  }
-
-  console.log(`[rescrape:channels] All guilds complete.`);
-  process.exit(0);
-}
-
 async function luposOnReadyDeleteDuplicateMessages(
   client: Client,
   { localMongo }: { localMongo: import("mongodb").MongoClient },
 ) {
-  await DiscordUtilityService.deleteDuplicateMessagesByID(localMongo);
+  await repairUniqueMessageIds(localMongo);
 }
 
 /**
@@ -2179,21 +2089,26 @@ async function consoleLogAllGuilds(client: Client) {
   console.log(...LogFormatter.displayAllGuilds(guilds));
 }
 
+/** Log a one-off mode in once its handlers stand, or fail the mode. */
+const logInForTask = () =>
+  DiscordWrapper.loginOrThrow("lupos", config.LUPOS_TOKEN as string);
+
 const DiscordService = {
   // LUPOS
   async initializeBotLupos() {
-    const luposClient = DiscordWrapper.createClient(
-      "lupos",
-      config.LUPOS_TOKEN as string,
-    );
+    // Logged in last, below: a failed start then never reached Discord, and
+    // no event can arrive before its handler.
+    const token = config.LUPOS_TOKEN as string;
+    const luposClient = DiscordWrapper.createClient("lupos");
     // Initialize MongoDB client
-    await MongoService.createClient("local", config.DATABASE_URL as string);
-    const mongo = MongoService.getClient(
+    const mongo = await MongoService.createClient(
       "local",
-    ) as import("mongodb").MongoClient;
+      config.DATABASE_URL as string,
+    );
     const localMongo = mongo;
     // Moderation lists live in Mongo (seeded from env on first boot)
     await BotSettingsService.initialize();
+    if (mode !== "messages") await ArchiveCatchUp.prepare(mongo);
     DiscordUtilityService.onEventClientReady(
       luposClient,
       { mongo, localMongo },
@@ -2268,9 +2183,8 @@ const DiscordService = {
     }
 
     // Create a collection to store your commands
-    (
-      luposClient as Client & { commands: DiscordCollection<string, unknown> }
-    ).commands = new Collection<string, unknown>();
+    const commands = new Collection<string, unknown>();
+    Object.assign(luposClient, { commands });
 
     // Load all commands from the commands directory. Only descend into
     // directories — the folder also holds plain modules (types.ts).
@@ -2303,27 +2217,21 @@ const DiscordService = {
         }
 
         if ("data" in command && "execute" in command) {
-          (
-            luposClient as Client & {
-              commands: DiscordCollection<string, unknown>;
-            }
-          ).commands.set(command.data.name, command);
+          commands.set(command.data.name, command);
           console.log(...LogFormatter.commandLoaded(command.data.name));
         } else {
           console.error(...LogFormatter.commandFailedToLoad(command.data.name));
         }
       }
     }
+    DiscordWrapper.login("lupos", token);
   },
   async cloneMessages() {
-    const luposClient = DiscordWrapper.createClient(
-      "lupos",
-      config.LUPOS_TOKEN as string,
-    );
-    await MongoService.createClient("local", config.DATABASE_URL as string);
-    const localMongo = MongoService.getClient(
+    const localMongo = await MongoService.createClient(
       "local",
-    ) as import("mongodb").MongoClient;
+      config.DATABASE_URL as string,
+    );
+    const luposClient = DiscordWrapper.createClient("lupos");
     DiscordUtilityService.onEventClientReady(
       luposClient,
       { mongo: localMongo, localMongo },
@@ -2335,24 +2243,22 @@ const DiscordService = {
       localMongo,
       luposOnMessageDelete as (...args: unknown[]) => void,
     );
+    await logInForTask();
   },
   async rescrapeChannels({
     channelIds,
     guildIds,
     dateLimit,
   }: Record<string, unknown> = {}) {
-    const luposClient = DiscordWrapper.createClient(
-      "lupos",
-      config.LUPOS_TOKEN as string,
-    );
-    await MongoService.createClient("local", config.DATABASE_URL as string);
-    const localMongo = MongoService.getClient(
+    const localMongo = await MongoService.createClient(
       "local",
-    ) as import("mongodb").MongoClient;
+      config.DATABASE_URL as string,
+    );
+    const luposClient = DiscordWrapper.createClient("lupos");
     DiscordUtilityService.onEventClientReady(
       luposClient,
       { localMongo, channelIds, guildIds, dateLimit },
-      luposOnReadyRescrapeChannels as (...args: unknown[]) => void,
+      rescrapeChannels as (...args: unknown[]) => void,
     );
     // Register clone handlers so live messages aren't dropped when
     // Discord load-balances gateway events across the two sessions.
@@ -2371,38 +2277,32 @@ const DiscordService = {
       localMongo,
       luposOnMessageDelete as (...args: unknown[]) => void,
     );
+    await logInForTask();
   },
   async deleteDuplicateMessages() {
-    const luposClient = DiscordWrapper.createClient(
-      "lupos",
-      config.LUPOS_TOKEN as string,
-    );
-    await MongoService.createClient("local", config.DATABASE_URL as string);
-    const localMongo = MongoService.getClient(
+    const localMongo = await MongoService.createClient(
       "local",
-    ) as import("mongodb").MongoClient;
+      config.DATABASE_URL as string,
+    );
+    const luposClient = DiscordWrapper.createClient("lupos");
     DiscordUtilityService.onEventClientReady(
       luposClient,
       { mongo: localMongo, localMongo },
       luposOnReadyDeleteDuplicateMessages as (...args: unknown[]) => void,
     );
+    await logInForTask();
   },
   async deleteNewAccounts() {
-    const luposClient = DiscordWrapper.createClient(
-      "lupos",
-      config.LUPOS_TOKEN as string,
-    );
+    const luposClient = DiscordWrapper.createClient("lupos");
     DiscordUtilityService.onEventClientReady(
       luposClient,
       {},
       luposOnReadyDeleteNewAccounts as (...args: unknown[]) => void,
     );
+    await logInForTask();
   },
   async purgeYoungAccounts({ confirm = false }: { confirm?: boolean } = {}) {
-    const luposClient = DiscordWrapper.createClient(
-      "lupos",
-      config.LUPOS_TOKEN as string,
-    );
+    const luposClient = DiscordWrapper.createClient("lupos");
     // Live purge only when the CLI explicitly passed confirm=true;
     // everything else (including boot-time invocations) stays dry-run.
     DiscordUtilityService.onEventClientReady(
@@ -2410,21 +2310,20 @@ const DiscordService = {
       { dryRun: !confirm },
       luposOnReadyPurgeYoungAccounts as (...args: unknown[]) => void,
     );
+    await logInForTask();
   },
   async sweepForbiddenCombo({
     confirm = false,
     onlyTheseRoles = true,
   }: { confirm?: boolean; onlyTheseRoles?: boolean } = {}) {
-    const luposClient = DiscordWrapper.createClient(
-      "lupos",
-      config.LUPOS_TOKEN as string,
-    );
+    const luposClient = DiscordWrapper.createClient("lupos");
     // Live sweep only when the CLI explicitly passed confirm=true.
     DiscordUtilityService.onEventClientReady(
       luposClient,
       { dryRun: !confirm, onlyTheseRoles },
       luposOnReadySweepForbiddenCombo as (...args: unknown[]) => void,
     );
+    await logInForTask();
   },
   async initializeBotLuposReports() {
     // Create the Mongo client first — reports mode boots standalone, so no
@@ -2433,15 +2332,13 @@ const DiscordService = {
     const mongo = MongoService.getClient(
       "local",
     ) as import("mongodb").MongoClient;
-    const luposClient = DiscordWrapper.createClient(
-      "lupos",
-      config.LUPOS_TOKEN as string,
-    );
+    const luposClient = DiscordWrapper.createClient("lupos");
     DiscordUtilityService.onEventClientReady(
       luposClient,
       { mongo, localMongo: mongo },
       luposOnReadyReports as (...args: unknown[]) => void,
     );
+    await logInForTask();
   },
 };
 

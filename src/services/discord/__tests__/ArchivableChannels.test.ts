@@ -2,15 +2,8 @@
 // since its date: archived threads included, private ones without Manage
 // Threads too.
 
-vi.mock("#root/wrappers/DiscordWrapper.ts", () => ({
-  isMessageContentWithheld: vi.fn(() => false),
-}));
-vi.mock("#root/services/MediaArchivalService.ts", () => ({
-  default: { isAvailable: () => false },
-}));
-
 import { ChannelType } from "discord.js";
-const { archivableChannels } = await import("../MessageArchive.ts");
+const { archivableChannels } = await import("../ArchivableChannels.ts");
 
 const since = new Date("2026-12-10T00:00:00Z");
 const at = (iso: string) => new Date(iso).getTime();

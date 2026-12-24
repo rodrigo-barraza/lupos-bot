@@ -16,8 +16,6 @@ AI-powered Discord bot for a gaming community server. Generates context-aware re
 - **Scheduled Jobs** — Birthday announcements, activity-based role assignment, server icon rotation, random member tagging, permanent timeout enforcement, agent reminder delivery
 - **Agent Discord Actions** — Through tools-service, the agent can post native polls, start threads, schedule reminders (for the person it is answering, or pinging one other member they name) and change its own nickname — always in the conversation's channel, for the person it is answering, behind their permissions, per-channel/guild caps and the slur filter (`/guild/poll`, `/guild/thread`, `/guild/reminders`, `/guild/nickname`)
 - **Web Scraping** — URL content extraction via Puppeteer for AI context enrichment
-- **Transcription API** — Express HTTP endpoint for speech-to-text via Prism
-- **Smart Lighting** — Controls Philips Hue lights via the Lights Service API
 
 ## Architecture
 
@@ -68,7 +66,6 @@ lupos-bot/
 | `AlcoholService` | Simulated alcohol trait |
 | `BathroomService` | Simulated bathroom need trait |
 | `CurrentService` | Current state/context tracking |
-| `LightsService` | HTTP client for the Lights API |
 | `ScraperService` | Puppeteer-based web scraping |
 | `StatService` | User/server statistics |
 | `YapperService` | Top chatter ranking and role assignment |
@@ -109,7 +106,7 @@ lupos-bot/
 | sharp / jimp | Image processing and manipulation |
 | luxon | Date/time handling |
 | play-dl / @distube/ytdl-core | YouTube audio streaming |
-| express | Internal HTTP API for transcription and webhooks |
+| express | Internal HTTP API for server data, settings and webhooks |
 | @rodrigo-barraza/utilities-library | Shared ecosystem utility library |
 
 ## Setup
@@ -139,14 +136,16 @@ npm run dev        # Normal mode (messages)
 ```bash
 npm run dev                    # Default — message processing mode
 npm run clone:messages         # Clone/backfill message history
-npm run rescrape:channels      # Re-scrape channel data
+npm run rescrape:channels      # Re-scrape channel data (exits 1 when incomplete)
 ```
 
 Additional modes available via `node src/boot.ts mode=<mode>`:
-- `delete:duplicates` — Remove duplicate messages
+- `delete:duplicates` — Merge the copies of messages stored more than once, then build the unique index on their id
 - `delete:newAccounts` — Remove flagged new accounts
 - `purge:youngAccounts` — Purge accounts under age threshold
 - `reports` — Generate server reports
+
+A one-off mode that cannot reach the database and Discord within two minutes exits 1.
 
 ## Scripts
 
@@ -161,7 +160,7 @@ npm run test:watch         # Run tests in watch mode
 npm run deploy             # Deploy to production
 npm run deploy:dry         # Validate deployment without deploying
 npm run clone:messages     # Clone/backfill message history
-npm run rescrape:channels  # Re-scrape channel data
+npm run rescrape:channels  # Re-scrape channel data (exits 1 when incomplete)
 ```
 
 ## Ecosystem Dependencies

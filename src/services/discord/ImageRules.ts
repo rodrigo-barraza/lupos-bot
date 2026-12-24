@@ -223,6 +223,8 @@ export async function recordImageRules(
 export async function ensureImageRulesIndexes(mongo: MongoClient | null | undefined): Promise<void> {
   if (!mongo) return;
   const rules = collection(mongo);
-  await rules.createIndex({ messageId: 1 }, { unique: true });
-  await rules.createIndex({ sha256: 1 }, { sparse: true });
+  await Promise.all([
+    rules.createIndex({ messageId: 1 }, { unique: true }),
+    rules.createIndex({ sha256: 1 }, { sparse: true }),
+  ]);
 }

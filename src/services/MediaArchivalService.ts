@@ -15,6 +15,7 @@ import MinioWrapper from "#root/wrappers/MinioWrapper.ts";
 import ScraperService from "#root/services/ScraperService.ts";
 import utilities from "#root/utilities.ts";
 import MongoService from "#root/services/MongoService.ts";
+import { ensureMediaHashIndex } from "#root/services/discord/DatabaseIndexes.ts";
 
 // ─── Types ──────────────────────────────────────────────────────
 
@@ -128,6 +129,12 @@ interface ArchivedMediaHolder {
   }[];
 }
 
+/** Discord signs the address of a file anew each time it hands it out. */
+function withoutSignature(url: string): string {
+  const isDiscordFile = /^https:\/\/(cdn\.discordapp\.com|media\.discordapp\.net)\//.test(url);
+  return isDiscordFile ? url.split("?")[0] : url;
+}
+
 function rewriteHolderUrls(
   holder: ArchivedMediaHolder,
   rewrite: (url: string) => string,
@@ -176,17 +183,11 @@ const MediaArchivalService = {
 
   /**
    * Ensure the MediaHashes collection has required indexes.
-   * Called once at boot.
+   * Called once at boot, after Mongo is connected.
    */
   async ensureIndexes() {
     const collection = this._getCollection();
-    if (!collection) return;
-    try {
-      await collection.createIndex({ hash: 1 }, { unique: true, background: true });
-      console.log(`📦 MediaArchivalService: MediaHashes index ensured`);
-    } catch (error: unknown) {
-      console.warn(`📦 MediaArchivalService: index warning: ${(error as Error).message}`);
-    }
+    if (collection) await ensureMediaHashIndex(collection);
   },
 
   /**
@@ -403,13 +404,18 @@ const MediaArchivalService = {
    * Rewrite ephemeral Discord CDN URLs in a transformed message document
    * with permanent MinIO public URLs from the archive map.
    *
-   * Mutates the document in-place. Only rewrites URLs that were
+   * Mutates the document in-place. Only rewrites URLs of files that were
    * successfully archived (present in archiveMap).
    */
   rewriteDocumentUrls(document: ArchiveDocument, archiveMap: Record<string, ArchiveRef>) {
     if (!archiveMap || Object.keys(archiveMap).length === 0) return;
 
-    const rewrite = (url: string) => archiveMap[url]?.publicUrl || url;
+    const publicUrls = new Map(
+      Object.entries(archiveMap)
+        .filter(([, ref]) => ref?.publicUrl)
+        .map(([url, ref]) => [withoutSignature(url), ref.publicUrl]),
+    );
+    const rewrite = (url: string) => publicUrls.get(withoutSignature(url)) ?? url;
 
     for (const holder of [document, ...(document.messageSnapshots ?? [])]) {
       if (holder) rewriteHolderUrls(holder, rewrite);
