@@ -3,12 +3,18 @@
 // ============================================================
 
 import { describe, expect, it, vi } from "vitest";
-import type { Client } from "discord.js";
+import { ChannelType, Client, MessageReferenceType, Routes } from "discord.js";
 import {
+  BOT_ID,
+  GUILD_ID,
+  ReadMessageHistory,
+  ViewChannel,
+} from "#root/services/__tests__/support/fakeDiscord.ts";
+import {
+  EXCLUDED_ID,
   PUBLIC_ID,
   STAFF_ID,
   THREAD_ID,
-  archive,
   cards,
   channel,
   client,
@@ -21,11 +27,14 @@ import {
   parent,
   people,
   posted,
+  refusal,
   replyTo,
+  threadUnder,
   useHighlightScene,
 } from "./support/highlightScene.ts";
 
-const { cleanHighlights } = await import("../HighlightCleanup.ts");
+const { cleanHighlights, loadWithoutGateway } =
+  await import("../HighlightCleanup.ts");
 
 useHighlightScene();
 
@@ -33,92 +42,87 @@ const ADULT_ID = "31";
 const clean = (apply: boolean) =>
   cleanHighlights(client as unknown as Client, { apply });
 
-const fine = {
-  cards: 1,
-  faults: {
-    messageDeleted: 0,
-    messagePrivate: 0,
-    quoteDeleted: 0,
-    quotePrivate: 0,
-  },
-  ageRestricted: 0,
-  failed: 0,
+const none = { deleted: 0, private: 0, ageRestricted: 0, notice: 0 };
+const fine = { cards: 1, removed: none, redrawn: none, failed: 0 };
+const toRemove = (why: string) => ({ ...fine, removed: { ...none, [why]: 1 } });
+const toRedraw = (why: string) => ({ ...fine, redrawn: { ...none, [why]: 1 } });
+
+/** A message with a card, which answers one in the named channel. */
+const answer = (answers = PUBLIC_ID) => {
+  const message = makeReacted([{ by: people(5) }], replyTo(answers));
+  return Object.assign(message, { id: "here" });
 };
-const withFault = (fault: string) => ({
-  ...fine,
-  faults: { ...fine.faults, [fault]: 1 },
+const quoting = (quotedChannelId: string) => ({
+  messageId: "here",
+  quotedMessageId: "77",
+  quotedChannelId,
 });
 
-/** The message of the test, read back as Discord has it now. */
-const message = (id: string, answers = PUBLIC_ID) =>
-  makeReacted([{ by: people(5) }], { ...replyTo(answers), id });
-
 describe("cleaning up #highlights", () => {
-  it.each([
-    ["messageDeleted", "its message was deleted", PUBLIC_ID],
-    ["messageDeleted", "its thread was deleted", THREAD_ID],
-    ["messagePrivate", "its channel is not public", STAFF_ID],
-  ])("finds %s and removes the card: %s", async (fault, _why, channelId) => {
-    const holds = [parent("secret", { id: "here" })];
-    knows(channel(PUBLIC_ID), channel(STAFF_ID, { isPublic: false, holds }));
-    posted({ messageId: "here", channelId });
+  const holds = [parent("secret"), parent("secret", { id: "here" })];
+  const notice = { id: "here", system: true };
+  const adult = () => channel(ADULT_ID, { nsfw: true, holds });
 
-    expect(await clean(false)).toEqual(withFault(fault));
+  it.each([
+    ["deleted", "gone itself", PUBLIC_ID, []],
+    ["deleted", "in a deleted thread", THREAD_ID, []],
+    ["private", "in a staff channel", STAFF_ID, []],
+    ["ageRestricted", "in an age-restricted channel", ADULT_ID, []],
+    ["ageRestricted", "in the one that is not marked", EXCLUDED_ID, []],
+    ["notice", "a notice", PUBLIC_ID, [parent("secret", notice)]],
+  ])("removes a card whose message is %s: %s", async (why, _name, id, held) => {
+    knows(
+      channel(PUBLIC_ID, { holds: held }),
+      channel(STAFF_ID, { isPublic: false, holds }),
+      channel(EXCLUDED_ID, { holds }),
+      adult(),
+    );
+    posted({ messageId: "here", channelId: id });
+    expect(await clean(false)).toEqual(toRemove(why));
     expect(highlights.delete).not.toHaveBeenCalled();
     expect(cards.documents).toHaveLength(1);
 
-    expect(await clean(true)).toEqual(withFault(fault));
+    expect(await clean(true)).toEqual(toRemove(why));
     expect(highlights.delete.mock.calls).toEqual([["900"]]);
     expect(await clean(true)).toEqual({ ...fine, cards: 0 });
   });
 
   it.each([
-    ["quoteDeleted", PUBLIC_ID],
-    ["quotePrivate", STAFF_ID],
-  ])("finds %s and draws the card without it", async (fault, answers) => {
-    const holds = [parent("secret")];
+    ["deleted", "gone itself", PUBLIC_ID],
+    ["private", "in a staff channel", STAFF_ID],
+    ["ageRestricted", "in an age-restricted channel", ADULT_ID],
+    ["ageRestricted", "in a thread under one", THREAD_ID],
+  ])("draws a card without a quote that is %s: %s", async (why, _name, id) => {
     knows(
-      channel(PUBLIC_ID, { holds: [message("here", answers)] }),
+      channel(PUBLIC_ID, { holds: [answer(id)] }),
       channel(STAFF_ID, { isPublic: false, holds }),
+      threadUnder(adult(), holds),
+      adult(),
     );
-    const quote = { quotedMessageId: "77", quotedChannelId: answers };
-    posted({ messageId: "here", ...quote });
-
-    expect(await clean(false)).toEqual(withFault(fault));
+    posted(quoting(id));
+    expect(await clean(false)).toEqual(toRedraw(why));
     expect(highlights.edit).not.toHaveBeenCalled();
 
-    expect(await clean(true)).toEqual(withFault(fault));
+    expect(await clean(true)).toEqual(toRedraw(why));
     expect(highlights.delete).not.toHaveBeenCalled();
     expect(highlights.edit).toHaveBeenCalledTimes(1);
     expect(field(edited()[0], "Replying To")).toBeUndefined();
     expect(await clean(true)).toEqual(fine);
   });
 
-  it("asks the archive what a card quotes when the card does not say", async () => {
-    knows(channel(PUBLIC_ID, { holds: [message("here")] }));
-    cards.documents.push({ messageId: "here", channelId: PUBLIC_ID });
-    archive.documents.push({ id: "here", ...replyTo(PUBLIC_ID) });
-    expect(await clean(false)).toEqual(withFault("quoteDeleted"));
+  it("removes, and says so, a card that has both faults", async () => {
+    const message = Object.assign(answer(), { channel: adult() });
+    knows(channel(ADULT_ID, { nsfw: true, holds: [message] }));
+    posted({ ...quoting(PUBLIC_ID), channelId: ADULT_ID });
+    expect(await clean(true)).toEqual(toRemove("ageRestricted"));
+    expect(highlights.delete.mock.calls).toEqual([["900"]]);
   });
 
   it("leaves a card alone when all it shows is there for everyone", async () => {
-    const holds = [message("here"), parent("hello")];
-    knows(channel(PUBLIC_ID, { holds }));
-    posted({
-      messageId: "here",
-      quotedMessageId: "77",
-      quotedChannelId: PUBLIC_ID,
-    });
+    knows(channel(PUBLIC_ID, { holds: [answer(), parent("hello")] }));
+    posted(quoting(PUBLIC_ID));
     expect(await clean(true)).toEqual(fine);
     expect(highlights.edit).not.toHaveBeenCalled();
-  });
-
-  it("counts a card from an age-restricted channel, and leaves it", async () => {
-    const holds = [message("here")];
-    knows(channel(ADULT_ID, { nsfw: true, holds }));
-    posted({ messageId: "here", channelId: ADULT_ID });
-    expect(await clean(true)).toEqual({ ...fine, ageRestricted: 1 });
-    expect(highlights.delete).not.toHaveBeenCalled();
   });
 
   it("takes no answer for no deletion, and goes on", async () => {
@@ -127,7 +131,7 @@ describe("cleaning up #highlights", () => {
     posted({ messageId: "unanswered" });
     posted({ messageId: "gone", highlightMessageId: "901" });
     expect(await clean(true)).toEqual({
-      ...withFault("messageDeleted"),
+      ...toRemove("deleted"),
       cards: 2,
       failed: 1,
     });
@@ -136,12 +140,97 @@ describe("cleaning up #highlights", () => {
   });
 
   it("prints nothing about a card", async () => {
-    knows(channel(PUBLIC_ID, { holds: [message("here")] }));
-    posted({ messageId: "here", quotedMessageId: "77", quotedChannelId: "78" });
+    knows(channel(PUBLIC_ID, { holds: [answer()] }));
+    posted(quoting("78"));
     await clean(true);
     expect(highlights.edit).toHaveBeenCalledTimes(1);
     for (const level of ["log", "warn", "error"] as const) {
       expect(vi.mocked(console[level])).not.toHaveBeenCalled();
     }
   });
+});
+
+describe("a card the archive has no message for", () => {
+  const unknown = { messageId: "here", channelId: PUBLIC_ID };
+
+  it("loses a deleted quote that only Discord still tells of", async () => {
+    knows(channel(PUBLIC_ID, { holds: [answer()] }));
+    cards.documents.push({ ...unknown });
+    expect(await clean(false)).toEqual(toRedraw("deleted"));
+    expect(cards.documents).toEqual([unknown]);
+
+    expect(await clean(true)).toEqual(toRedraw("deleted"));
+    expect(highlights.edit).toHaveBeenCalledTimes(1);
+    expect(cards.documents).toMatchObject([{ quotedMessageId: null }]);
+  });
+
+  it("remembers from then on what it quotes", async () => {
+    knows(channel(PUBLIC_ID, { holds: [answer(), parent("hello")] }));
+    cards.documents.push({ ...unknown });
+    expect(await clean(true)).toEqual(fine);
+    expect(cards.documents).toEqual([
+      {
+        ...unknown,
+        parentChannelId: null,
+        quotedMessageId: "77",
+        quotedChannelId: PUBLIC_ID,
+        quotedParentChannelId: null,
+      },
+    ]);
+  });
+});
+
+it("reads a message that Lupos himself reacted to", async () => {
+  const roles = [
+    {
+      id: GUILD_ID,
+      name: "@everyone",
+      permissions: String(ViewChannel | ReadMessageHistory),
+    },
+  ];
+  const place = { id: PUBLIC_ID, guild_id: GUILD_ID, name: "general" };
+  const general = { ...place, type: ChannelType.GuildText };
+  const count_details = { normal: 6, burst: 0 };
+  const fire = { emoji: { id: null, name: "🔥" }, count: 6, count_details };
+  const lupos = { id: BOT_ID, username: "lupos", bot: true };
+  const answers: Record<string, unknown> = {
+    [Routes.user()]: lupos,
+    [Routes.user(BOT_ID)]: lupos,
+    [Routes.guild(GUILD_ID)]: { id: GUILD_ID, name: "Test Guild", roles },
+    [Routes.guildChannels(GUILD_ID)]: [general],
+    [Routes.channelMessage(PUBLIC_ID, "4")]: {
+      id: "4",
+      channel_id: PUBLIC_ID,
+      type: 19,
+      author: { id: "7", username: "ana" },
+      content: "look at this",
+      timestamp: "2026-05-01T00:00:00Z",
+      attachments: [],
+      embeds: [],
+      mentions: [],
+      mention_roles: [],
+      message_reference: {
+        type: MessageReferenceType.Default,
+        message_id: "77",
+        channel_id: PUBLIC_ID,
+      },
+      reactions: [{ ...fire, burst_colors: [], me: true, me_burst: false }],
+    },
+    [Routes.channelMessageReaction(PUBLIC_ID, "4", encodeURIComponent("🔥"))]: [
+      ...people(5).map(String),
+      BOT_ID,
+    ].map((id) => ({ id, username: id })),
+  };
+  const real = new Client({ intents: [] });
+  vi.spyOn(real.rest, "get").mockImplementation(async (route) => {
+    if (!(route in answers)) throw refusal("UnknownMessage");
+    return answers[route];
+  });
+  await loadWithoutGateway(real, GUILD_ID);
+  posted({ ...quoting(PUBLIC_ID), messageId: "4" });
+
+  expect(await cleanHighlights(real, { apply: true })).toEqual(
+    toRedraw("deleted"),
+  );
+  expect(field(edited()[0], "Reactions")).toBe("🔥 5\n5 people reacted");
 });

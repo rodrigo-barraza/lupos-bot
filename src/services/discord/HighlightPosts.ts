@@ -8,6 +8,7 @@
 // ============================================================
 
 import { Constants, MessageReferenceType } from "discord.js";
+import type { MessageReference } from "discord.js";
 import type { Collection } from "mongodb";
 import MongoService from "#root/services/MongoService.ts";
 
@@ -141,53 +142,74 @@ export async function findOutdated(): Promise<StoredPost[]> {
 
 // ─── Cards older than this memory of places ─────────────────────
 
-/** Where the archive says the highlighted message and its quote stand. */
-export async function readArchivedPlaces({
-  messageId,
-  channelId,
-}: StoredPost): Promise<QuotePlace & Pick<HighlightPost, "parentChannelId">> {
-  const message = await MongoService.getDb("local")
-    .collection("Messages")
-    .findOne(
-      { id: messageId },
-      { projection: { _id: 0, channel: 1, reference: 1 } },
-    );
-  // Any other channel's parent is its category.
-  const parentChannelId: string | null = Constants.ThreadChannelTypes.includes(
-    message?.channel?.type,
-  )
-    ? message!.channel.parentId
-    : null;
-  const reference = message?.reference;
+export type Places = QuotePlace & Pick<HighlightPost, "parentChannelId">;
+
+/** What a card remembers about a message that stands here and refers there. */
+export function placesOf(
+  channelId: string,
+  parentChannelId: string | null,
+  reference: Partial<MessageReference> | null | undefined,
+): Places {
   // A forward holds its own copy of what it shows.
   const isReply =
     reference?.messageId && reference.type !== MessageReferenceType.Forward;
-  const quotedChannelId: string | null = isReply ? reference.channelId : null;
+  const quotedChannelId = (isReply && reference.channelId) || null;
   return {
     parentChannelId,
-    quotedMessageId: isReply ? reference.messageId : null,
+    quotedMessageId: isReply ? reference.messageId! : null,
     quotedChannelId,
     quotedParentChannelId:
       quotedChannelId === channelId ? parentChannelId : null,
   };
 }
 
+/** Where the archive says it all stands; null when it lacks the message. */
+async function readArchivedPlaces({
+  messageId,
+  channelId,
+}: StoredPost): Promise<Places | null> {
+  const message = await MongoService.getDb("local")
+    .collection("Messages")
+    .findOne(
+      { id: messageId },
+      { projection: { _id: 0, channel: 1, reference: 1 } },
+    );
+  if (!message) return null;
+  const { channel, reference } = message;
+  // Any other channel's parent is its category.
+  const isThread = Constants.ThreadChannelTypes.includes(channel?.type);
+  return placesOf(channelId, isThread ? channel.parentId : null, reference);
+}
+
+const UNKNOWN_PLACES = { quotedMessageId: { $exists: false } };
+
+/** Fills in what a card lacks; one that has it knows better. */
+export async function savePlaces(
+  messageId: string,
+  places: Places,
+): Promise<void> {
+  await collection().updateOne(
+    { messageId, ...UNKNOWN_PLACES },
+    { $set: places },
+  );
+}
+
 /**
  * Fills the places in where a card has none, so that deletions find old
- * cards, too. Each is looked up once, whatever the archive says about it.
+ * cards, too. What the archive lacks stays unknown, for that is not the same
+ * as quoting nothing: HighlightCleanup asks Discord.
  */
 export async function rememberArchivedPlaces(): Promise<void> {
-  const unknown = { quotedMessageId: { $exists: false } };
-  const posts = await collection().find(unknown).toArray();
+  const posts = await collection().find(UNKNOWN_PLACES).toArray();
+  let found = 0;
   for (const post of posts) {
-    await collection().updateOne(
-      { messageId: post.messageId, ...unknown },
-      { $set: await readArchivedPlaces(post) },
-    );
+    const places = await readArchivedPlaces(post);
+    if (!places) continue;
+    await savePlaces(post.messageId, places);
+    found++;
   }
-  if (posts.length > 0) {
-    console.log(
-      `[HighlightPosts] Looked up what ${posts.length} older card(s) quote`,
-    );
-  }
+  if (posts.length === 0) return;
+  console.log(
+    `[HighlightPosts] The archive tells what ${found} of ${posts.length} older card(s) quote`,
+  );
 }

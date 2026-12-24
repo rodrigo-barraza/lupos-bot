@@ -425,7 +425,6 @@ describe("a card from before quotes were remembered", () => {
       "holds a forward, which is a copy",
       { reference: { ...reference, type: MessageReferenceType.Forward } },
     ],
-    ["is not in the archive", { id: "another" }],
   ])("is looked up once when it %s", async (_name, message) => {
     const card = oldCard(message);
     const read = vi.spyOn(archive, "findOne").mockClear();
@@ -443,6 +442,13 @@ describe("a card from before quotes were remembered", () => {
         quotedParentChannelId: null,
       },
     ]);
+  });
+
+  it("stays unknown when the archive has no such message", async () => {
+    const card = oldCard({ id: "another" });
+    start();
+    await settle();
+    expect(cards.documents).toEqual([card]);
   });
 
   it("is left as it is when what it shows was gone before", async () => {
