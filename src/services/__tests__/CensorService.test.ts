@@ -199,6 +199,108 @@ describe("CensorService", () => {
     });
   });
 
+  describe("digits that are digits", () => {
+    it.each([
+      "I make 600k a year",
+      "900k views",
+      "about 6000km from here",
+      "born in n1994",
+      "the colour is #fa6600",
+      "commit fa6b2c1 broke it",
+      "sent 5pics",
+    ])("lets %s through", (text) => {
+      expect(CensorService.containsFlaggedWords(text)).toBe(false);
+      expect(CensorService.removeFlaggedWords(text)).toBe(text);
+    });
+
+    it.each([
+      "f4gg0t",
+      "f4gg0ts69",
+      "n1gg3r",
+      "ni99a",
+      "n1993r",
+      "k1k3",
+      "c00n",
+      "g00k",
+      "5p1c",
+      "f4g",
+      "w0p",
+      "ch1nk",
+      "tr4nny",
+      "f.a.g",
+      "n*i*g*g*e*r",
+      "faaaggot",
+    ])("still catches %s", (text) => {
+      expect(CensorService.containsFlaggedWords(`you ${text}`)).toBe(true);
+      expect(CensorService.removeFlaggedWords(`you ${text}`)).not.toContain(
+        text,
+      );
+    });
+  });
+
+  describe("ordinary words that hold a flagged one", () => {
+    it.each([
+      "swoop in",
+      "woop woop",
+      "w00p w00p",
+      "swoooooping down",
+      "my Maine Coon",
+      "two maine coons",
+      "Dagon awaits",
+      "Dagoth Ur",
+      "the spiciness",
+      "under the auspice of",
+      "doo-wop classics",
+      "Dick Van Dyke",
+      "a honky tonk bar",
+      "spick and span",
+    ])("lets %s through", (text) => {
+      expect(CensorService.containsFlaggedWords(text)).toBe(false);
+      expect(CensorService.removeFlaggedWords(text)).toBe(text);
+    });
+
+    it("a harmless phrase does not cover the slur beside it", () => {
+      expect(CensorService.containsFlaggedWords("maine coon, you coon")).toBe(
+        true,
+      );
+    });
+  });
+
+  describe("links and Discord tokens", () => {
+    // "fa9", "c00n" and "f46" are what a signature's hex reads as.
+    const LINKS = [
+      "https://cdn.discordapp.com/attachments/1/2/a.png?ex=1fa9&is=f46&hm=c00nfa9e",
+      "https://example.com/dagon-coon-kys",
+      "<:kys:123456789012345678>",
+      "<@123456789012345678>",
+      "</coon:123456789012345678>",
+    ];
+
+    it.each(LINKS)("does not read %s as words", (link) => {
+      expect(CensorService.containsFlaggedWords(`look ${link} nice`)).toBe(
+        false,
+      );
+    });
+
+    it.each(LINKS)("leaves %s whole in a reply", (link) => {
+      expect(CensorService.removeFlaggedWords(`look ${link} nice`)).toBe(
+        `look ${link} nice`,
+      );
+      const censored = CensorService.removeFlaggedWords(`${link} you kike`);
+      expect(censored).toContain(link);
+      expect(censored).not.toContain("kike");
+    });
+
+    it("still reads the words around a link", () => {
+      expect(
+        CensorService.containsFlaggedWords("https://example.com/a you kike"),
+      ).toBe(true);
+      expect(
+        CensorService.containsFlaggedWords("[kike](https://example.com/a)"),
+      ).toBe(true);
+    });
+  });
+
   describe("removeFlaggedWords", () => {
     it("should censor slurs with spoiler-wrapped asterisks", () => {
       const result = CensorService.removeFlaggedWords("you are a nigger");
