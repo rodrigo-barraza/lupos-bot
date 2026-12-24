@@ -114,16 +114,16 @@ describe("a backfill", () => {
     };
     const client = { guilds: { cache: new Map([["guild", guild]]) } };
     const archive = fakeArchive();
-    const run = () =>
+    const run = (options: object = {}) =>
       MessageArchive.fetchAndSaveAllServerMessages(
         client as never,
         archive.mongo,
         "guild",
-        { batchSize: PAGE, dateLimit: null as never },
+        { batchSize: PAGE, dateLimit: null as never, ...options },
       );
     const checkpoint = () => archive.docs("MessageScrapeCheckpoints")[0];
     const savedIds = () => archive.docs("Messages").map(({ id }) => id);
-    return { archive, run, checkpoint, savedIds, fetch };
+    return { archive, run, checkpoint, savedIds, fetch, guild };
   }
 
   /** What the driver throws when some writes of a batch were refused. */
@@ -152,6 +152,17 @@ describe("a backfill", () => {
     const result = await run();
     expect(result).toMatchObject({ totalErrors: 1, retryableErrors: 1 });
     expect(checkpoint()?.completed).not.toBe(true);
+  });
+
+  it("reads a channel asked for by id although Discord lists no threads", async () => {
+    const { run, guild, savedIds } = backfill();
+    guild.channels.fetchActiveThreads = async () => {
+      throw new Error("Service Unavailable");
+    };
+    expect(await run()).toMatchObject({ totalErrors: 1 });
+    const asked = { channelIds: ["general"], forceUpdate: true };
+    expect(await run(asked)).toMatchObject({ totalErrors: 0 });
+    expect(savedIds()).toEqual(["4", "3", "2"]);
   });
 
   it("moves no checkpoint past a page the database did not take", async () => {

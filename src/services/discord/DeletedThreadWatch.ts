@@ -135,16 +135,20 @@ function listen(client: Client) {
   // is looked into after it, for its lists are older.
   let looking = false;
   let lookAgain = false;
+  const lookUntilSettled = async () => {
+    while (lookAgain) {
+      lookAgain = false;
+      // A look that fails is logged there, and does not cost the next one.
+      await runEventHandler("missedThreadDeletions", () =>
+        settleMissedDeletions(client),
+      );
+    }
+  };
   client.on(Events.ShardReady, () => {
     lookAgain = true;
     if (looking) return;
     looking = true;
-    void runEventHandler("missedThreadDeletions", async () => {
-      while (lookAgain) {
-        lookAgain = false;
-        await settleMissedDeletions(client);
-      }
-    }).finally(() => (looking = false));
+    void lookUntilSettled().finally(() => (looking = false));
   });
 }
 

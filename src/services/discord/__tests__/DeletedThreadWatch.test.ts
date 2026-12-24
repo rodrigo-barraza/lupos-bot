@@ -27,7 +27,7 @@ vi.mock("#root/services/MongoService.ts", () => ({
 }));
 vi.mock("#root/services/DiscordUtilityService.ts", () => ({
   runEventHandler: (_name: string, handler: () => Promise<void>) => {
-    const run = handler();
+    const run = handler().catch(() => {});
     fakes.running.push(run);
     return run;
   },
@@ -192,6 +192,16 @@ describe("after the bot was away", () => {
     await comesBack();
     expect(get.mock.calls).toEqual([["/channels/22"], ["/channels/23"]]);
     expect(await readDeletedThreadIds(GUILD_ID)).toEqual(["22", "23"]);
+  });
+
+  it("looks once more also when the look before it failed", async () => {
+    archived("22");
+    fakes.archivableChannels.mockImplementationOnce(async () => {
+      client.emit(Events.ShardReady, 0);
+      throw new Error("connection closed");
+    });
+    await comesBack();
+    expect(await readDeletedThreadIds(GUILD_ID)).toEqual(["22"]);
   });
 
   it("asks nothing about a server that is down", async () => {

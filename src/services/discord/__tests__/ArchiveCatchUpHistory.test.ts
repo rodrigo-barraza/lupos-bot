@@ -61,7 +61,8 @@ function fakeChannel(name: string) {
     isVoiceBased: () => false,
     permissionsFor: () => ({
       has: (needed: bigint[]) =>
-        state.isOpen || !needed.includes(PermissionFlagsBits.ViewChannel),
+        !needed.includes(PermissionFlagsBits.ManageThreads) &&
+        (state.isOpen || !needed.includes(PermissionFlagsBits.ViewChannel)),
     }),
     get lastMessageId() {
       return state.lastKnownId || null;
@@ -99,12 +100,17 @@ function fakeChannel(name: string) {
 
 /**
  * A channel with an archived thread, which only the public list names. The
- * bot has no Manage Threads: private lists are always refused.
+ * bot has no Manage Threads: the whole private list is always refused.
  */
 function fakeParent(type: ChannelType.GuildText | ChannelType.GuildForum) {
   const parent = fakeChannel("parent");
   const thread = fakeChannel("thread");
-  const list = { isRefused: false, isEmpty: false, asked: 0 };
+  const list = {
+    isRefused: false,
+    isPrivateRefused: false,
+    isEmpty: false,
+    asked: 0,
+  };
   thread.channel.id = String(idAt(START - 200 * DAY));
   Object.assign(thread.channel, {
     isThread: () => true,
@@ -115,8 +121,11 @@ function fakeParent(type: ChannelType.GuildText | ChannelType.GuildForum) {
     type,
     isTextBased: () => type === ChannelType.GuildText,
     threads: {
-      fetchArchived: async (options: { type: string }) => {
-        if (options.type !== "public") throw refusal();
+      fetchArchived: async (options: { type: string; fetchAll: boolean }) => {
+        if (options.type !== "public") {
+          if (options.fetchAll || list.isPrivateRefused) throw refusal();
+          return { threads: new Map(), hasMore: false };
+        }
         list.asked++;
         if (list.isRefused || !parent.state.isOpen) throw refusal();
         const named = list.isEmpty ? [] : [thread.channel];
@@ -370,6 +379,45 @@ describe("a list of threads refused to a bot that should see it", () => {
     vi.setSystemTime(START + 2 * MINUTE);
     await moveMark(discord as never, archive.mongo);
     expect(contents()).toEqual(["in the thread"]);
+    expect(state().closedSince).toEqual({});
+  });
+
+  it("reads a thread, too, that was archived while the active ones were refused", async () => {
+    const { parent, thread, list } = fakeParent(ChannelType.GuildForum);
+    const discord = fakeDiscord(parent);
+    const { channels } = discord.guilds.cache.get("guild")!;
+    const { archive, contents, state } = archiveMarkedAt(START - MINUTE);
+    list.isEmpty = true;
+    thread.say("in the thread", START - 1);
+    const listActive = vi
+      .spyOn(channels, "fetchActiveThreads")
+      .mockRejectedValue(refusal());
+    await catchUp(discord as never, archive.mongo);
+    vi.setSystemTime(START + 60 * MINUTE);
+    await moveMark(discord as never, archive.mongo);
+    expect(contents()).toEqual([]);
+
+    Object.assign(thread.channel, { archiveTimestamp: START + 10 * MINUTE });
+    list.isEmpty = false;
+    listActive.mockResolvedValue({ threads: new Map() });
+    vi.setSystemTime(START + 180 * MINUTE);
+    await moveMark(discord as never, archive.mongo);
+    expect(contents()).toEqual(["in the thread"]);
+    expect(state().closedSince).toEqual({});
+  });
+
+  it("leaves a mark also when it is the joined private threads", async () => {
+    const { parent, list } = fakeParent(ChannelType.GuildText);
+    const discord = fakeDiscord(parent) as never;
+    const { archive, state } = archiveMarkedAt(START - MINUTE);
+    list.isPrivateRefused = true;
+    await catchUp(discord, archive.mongo);
+    expect(Object.keys(state().closedSince ?? {})).toEqual([
+      `threads-${parent.channel.id}`,
+    ]);
+    list.isPrivateRefused = false;
+    vi.setSystemTime(START + 2 * MINUTE);
+    await moveMark(discord, archive.mongo);
     expect(state().closedSince).toEqual({});
   });
 });

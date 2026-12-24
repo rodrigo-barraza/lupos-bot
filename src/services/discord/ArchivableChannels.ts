@@ -38,6 +38,15 @@ export function isAccessRefused(error: unknown): boolean {
   return (error as { status?: number } | null)?.status === 403;
 }
 
+/** What Discord wants before it hands out what was said in a channel. */
+export function historyPermissions(channel: GuildBasedChannel): bigint[] {
+  return [
+    PermissionFlagsBits.ViewChannel,
+    PermissionFlagsBits.ReadMessageHistory,
+    ...(channel.isVoiceBased() ? [PermissionFlagsBits.Connect] : []),
+  ];
+}
+
 const loggedUnreadable = new Set<string>();
 
 /**
@@ -46,14 +55,9 @@ const loggedUnreadable = new Set<string>();
  * checked first. A channel closed to the bot is named once in the log.
  */
 export function canReadHistory(channel: GuildBasedChannel): boolean {
-  const needed = [
-    PermissionFlagsBits.ViewChannel,
-    PermissionFlagsBits.ReadMessageHistory,
-  ];
-  if (channel.isVoiceBased()) needed.push(PermissionFlagsBits.Connect);
   // Null when the bot or a thread's parent is not cached: the read will tell.
   const permissions = channel.permissionsFor(channel.client.user);
-  const readable = permissions?.has(needed) ?? true;
+  const readable = permissions?.has(historyPermissions(channel)) ?? true;
   if (readable) {
     loggedUnreadable.delete(channel.id);
   } else if (!loggedUnreadable.has(channel.id)) {
@@ -80,8 +84,9 @@ export function closedChannelIds(guild: Guild): string[] {
  * channels (text, announcement, voice and stage chat) and threads, active
  * and archived. Archived threads are walked newest first and stop at
  * `since`, since a thread archived before it has no message after it.
- * `onlyId` limits it to one channel and its threads, or with GUILD_PREFIX
- * to what is known without asking for archived threads.
+ * `onlyId` limits it to one channel and its threads. With GUILD_PREFIX it
+ * is there for the server's list of active threads: while Discord refuses
+ * that, the archived ones are not asked for.
  */
 export async function archivableChannels(
   guild: Guild,
@@ -89,6 +94,7 @@ export async function archivableChannels(
   onUnlisted: OnUnlisted = () => {},
   onlyId: string | null = null,
 ): Promise<Collection<string, GuildTextBasedChannel>> {
+  const isForGuild = onlyId?.startsWith(GUILD_PREFIX);
   const channels = new Collection<string, GuildTextBasedChannel>();
   for (const channel of guild.channels.cache.values()) {
     // Threads the cache holds count even when the active fetch below fails.
@@ -104,21 +110,27 @@ export async function archivableChannels(
       `[CHANNELS] Active threads of ${guild.name} not listed: ${errorMessage(error)}`,
     );
     onUnlisted(isAccessRefused(error) ? GUILD_PREFIX + guild.id : null);
+    if (isForGuild) return channels;
   }
   for (const parent of guild.channels.cache.values()) {
     if (!THREAD_PARENT_TYPES.has(parent.type) || !("threads" in parent)) {
       continue;
     }
-    if (onlyId && parent.id !== onlyId) continue;
+    if (onlyId && !isForGuild && parent.id !== onlyId) continue;
     for (const thread of await archivedThreads(parent, since, onUnlisted)) {
       channels.set(thread.id, thread);
     }
   }
-  if (!onlyId || onlyId.startsWith(GUILD_PREFIX)) return channels;
+  if (!onlyId || isForGuild) return channels;
   return channels.filter(
     ({ id, parentId }) => id === onlyId || parentId === onlyId,
   );
 }
+
+const canManage = (channel: GuildBasedChannel) =>
+  channel
+    .permissionsFor(channel.client.user)
+    ?.has([PermissionFlagsBits.ManageThreads]) ?? false;
 
 /**
  * A parent's archived threads archived at or after `since`. Public threads,
@@ -169,9 +181,9 @@ async function archivedThreads(
       }
     } catch (error: unknown) {
       if (!isAccessRefused(error)) onUnlisted(null);
-      // Private lists are refused without Manage Threads, and every list of
-      // a closed channel is.
-      else if (type === "public" && canReadHistory(parent)) {
+      // Every list of a closed channel is refused, and the whole private one
+      // also without Manage Threads: no other refusal is meant to last.
+      else if (canReadHistory(parent) && (!fetchAll || canManage(parent))) {
         onUnlisted(parent.id);
       }
       if (type === "private" && fetchAll) {

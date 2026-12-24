@@ -285,7 +285,10 @@ const MessageArchive = {
     let unlisted = 0;
     let textChannels =
       channels ??
-      (await archivableChannels(guild, limitDate, () => unlisted++));
+      // Channels asked for by id are missed by their id, not by a list.
+      (await archivableChannels(guild, limitDate, () => {
+        if (!channelIds?.length) unlisted++;
+      }));
 
     /** Of the channels asked for by id, the ones this server has. */
     let foundChannelIds: string[] = [];
