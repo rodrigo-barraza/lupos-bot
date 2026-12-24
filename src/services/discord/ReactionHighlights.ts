@@ -2,19 +2,26 @@
 // ReactionHighlights — Reaction-Based Highlight System
 // ============================================================
 // When a message accumulates enough unique reactors, it gets
-// posted (or updated) as an embed in the #highlights channel.
-// Uses a BoundedMap-backed queue to prevent memory leaks from
-// tracking reaction data for every message ever reacted to.
+// posted (or updated) as an embed in the #highlights channel —
+// if everyone could read it where it was written. HighlightCard
+// counts the reactions and lays the post out.
 // ============================================================
 
-import type { Client, MessageReaction, PartialMessageReaction, User, PartialUser, TextChannel, Message } from "discord.js";
+import type { Client, MessageReaction, PartialMessageReaction, User, PartialUser, TextChannel, Message, PartialMessage, EmbedBuilder } from "discord.js";
 import type { MongoClient } from "mongodb";
-import { EmbedBuilder, DiscordAPIError } from "discord.js";
+import { DiscordAPIError, RESTJSONErrorCodes } from "discord.js";
 import config from "#root/config.ts";
 import utilities from "#root/utilities.ts";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 import ScraperService from "#root/services/ScraperService.ts";
 import DiscordState from "#root/services/discord/DiscordState.ts";
+import { isReadableByEveryone } from "#root/services/discord/ChannelVisibility.ts";
+import {
+  buildHighlightEmbeds,
+  readQuote,
+  tallyReactions,
+} from "#root/services/discord/HighlightCard.ts";
+import type { ReactionTally } from "#root/services/discord/HighlightCard.ts";
 import EventReactJob from "#root/jobs/event-driven/ReactJob.ts";
 import LogFormatter from "#root/formatters/LogFormatter.ts";
 import MongoService from "#root/services/MongoService.ts";
@@ -23,7 +30,12 @@ import ActivityGold from "#root/commands/utility/gold/activityGold.ts";
 interface QueuedReaction {
   reaction: MessageReaction | PartialMessageReaction;
   user: User | PartialUser;
+  /** The reaction was taken back: only a highlight already posted changes. */
+  removed?: boolean;
 }
+
+/** Different people whose reactions make a message a highlight. */
+const REACTORS_FOR_HIGHLIGHT = 5;
 
 interface HighlightPostDocument {
   messageId: string;
@@ -78,221 +90,157 @@ async function saveHighlightPost(doc: HighlightPostDocument): Promise<void> {
 }
 
 /**
- * Process a single reaction event — check unique reactor count,
- * build/update highlight embed if threshold is met.
+ * Whether a message may be shown in #highlights: not from that channel
+ * itself or the NSFW one, nor from a channel not everyone can read.
  */
-async function processCreateReaction(client: Client, queuedReaction: QueuedReaction) {
-  const functionName = "processCreateReaction";
-  const { reaction, user } = queuedReaction;
+function isHighlightable(message: Message | PartialMessage): boolean {
+  return (
+    message.channelId !== config.CHANNEL_ID_HIGHLIGHTS &&
+    message.channelId !== config.CHANNEL_ID_BOOTY_BAE &&
+    isReadableByEveryone(message.channel)
+  );
+}
 
-  const highlightsChannel = config.CHANNEL_ID_HIGHLIGHTS;
-  const uniqueUserLengthTrigger = 5;
-
-  // Fetch partial messages/reactions
-  if (reaction.partial) {
-    try {
-      await reaction.fetch();
-    } catch (error: unknown) {
-      console.error("Error fetching partial reaction:", error);
-      return;
-    }
-  }
-  if (reaction.message.partial) {
-    try {
-      await reaction.message.fetch();
-    } catch (error: unknown) {
-      console.error("Error fetching partial reaction message:", error);
-      return;
-    }
-  }
-
-  const messageId = reaction.message.id;
-  const channelId = reaction.message.channelId;
-  const channelName = (reaction.message.channel as TextChannel).name;
-  const guildId = reaction.message.guild!.id;
-  const userId = user.id;
-  const content = reaction.message.content;
-
-  // Skip highlights and NSFW channels
-  if (
-    channelId === config.CHANNEL_ID_HIGHLIGHTS ||
-    channelId === config.CHANNEL_ID_BOOTY_BAE
-  )
-    return;
-
-  DiscordState.allUniqueUsers.getOrInsert(messageId, new Set<string>()).add(userId);
-
-  let users;
+/** The whole message a reaction is on, or null when it cannot be fetched. */
+async function fetchReactedMessage(
+  reaction: MessageReaction | PartialMessageReaction,
+): Promise<Message | null> {
   try {
-    users = await reaction.users.fetch();
+    if (reaction.partial) await reaction.fetch();
+    if (reaction.message.partial) await reaction.message.fetch();
+    return reaction.message as Message;
+  } catch (error: unknown) {
+    console.error("Error fetching partial reaction:", error);
+    return null;
+  }
+}
+
+/** The reactions as they stand, or null when the message is gone. */
+async function readTally(message: Message): Promise<ReactionTally | null> {
+  try {
+    return await tallyReactions(message);
   } catch (fetchErr: unknown) {
     // Message was deleted between the reaction event and this fetch — non-critical
-    if (fetchErr instanceof DiscordAPIError && (fetchErr.code === 10008 || fetchErr.code === 10003)) {
-      console.warn(`[ReactionHighlights] Skipping deleted message ${messageId} (code ${fetchErr.code})`);
-      return;
+    if (fetchErr instanceof DiscordAPIError && (fetchErr.code === RESTJSONErrorCodes.UnknownMessage || fetchErr.code === RESTJSONErrorCodes.UnknownChannel)) {
+      console.warn(`[ReactionHighlights] Skipping deleted message ${message.id} (code ${fetchErr.code})`);
+      return null;
     }
     throw fetchErr;
   }
-  const uniqueUsers = DiscordState.allUniqueUsers.getOrInsert(messageId, new Set<string>());
-  users.forEach((reactUser: User) => uniqueUsers.add(reactUser.id));
-  console.log(...LogFormatter.reactionAdded(functionName, user as User, reaction as MessageReaction));
-  if (uniqueUsers.size >= uniqueUserLengthTrigger) {
-    const attachments = reaction.message.attachments;
-    const stickers = reaction.message.stickers;
-    const name = DiscordUtilityService.getDisplayNameFromUserOrMember({
-      member: reaction.message.member as import("discord.js").GuildMember | undefined,
-      user: reaction.message.author as import("discord.js").User | undefined,
-    });
-    const avatarUrl = utilities.getDiscordAvatarUrl(reaction.message.author?.id ?? "", reaction.message.author?.avatar ?? "") || "";
+}
 
-    const emojiId = reaction.emoji.id;
-    const emojiName = reaction.emoji.name;
-    const isEmojiAnimated = reaction.emoji.animated;
-    let emojiUrl: string | undefined;
+/** The animation a Tenor link in the text shows, or null. */
+async function findTenorImage(content: string): Promise<string | null> {
+  const url = content.match(/https:\/\/tenor\.com\/view\/\S*/)?.[0];
+  if (!url) return null;
+  const tenorImage = await ScraperService.scrapeTenor(url).catch(() => null);
+  return tenorImage?.image ?? null;
+}
 
-    const doesContentContainTenorText = content?.includes(
-      "https://tenor.com/view/",
-    );
+/**
+ * Edits the highlight already posted for this message. Posts one when there
+ * is none, or it was deleted from the channel, and `mayPost`.
+ */
+async function publishHighlight(
+  client: Client,
+  message: Message,
+  embeds: EmbedBuilder[],
+  { existingMessageId, mayPost }: { existingMessageId: string | null; mayPost: boolean },
+) {
+  const targetChannel = DiscordUtilityService.getChannelById(
+    client,
+    config.CHANNEL_ID_HIGHLIGHTS!,
+  ) as TextChannel;
 
-    if (!name) return;
-
-    if (emojiId && isEmojiAnimated) {
-      emojiUrl = `https://cdn.discordapp.com/emojis/${emojiId}.gif`;
-    } else if (emojiId && !isEmojiAnimated) {
-      emojiUrl = `https://cdn.discordapp.com/emojis/${emojiId}.png`;
-    }
-
-    const _banner = reaction.message.author?.banner;
-    const reference = reaction.message.reference;
-    const referenceChannelId = reference?.channelId;
-    const _referenceGuildId = reference?.guildId;
-    const referenceMessageId = reference?.messageId;
-    let referenceMessage: Message | undefined;
-
-    if (referenceChannelId) {
-      const currentReferenceChannel = DiscordUtilityService.getChannelById(
-        client,
-        referenceChannelId,
-      ) as TextChannel | undefined;
-
-      if (currentReferenceChannel?.messages) {
-        referenceMessage =
-          await currentReferenceChannel.messages.fetch(referenceMessageId!);
+  if (existingMessageId) {
+    try {
+      const highlight = await targetChannel.messages.fetch(existingMessageId);
+      await highlight.edit({ embeds });
+      DiscordState.reactionMessages.set(message.id, existingMessageId);
+      return;
+    } catch (fetchErr: unknown) {
+      // Highlight message was deleted from the channel — fall through
+      // and post a fresh one. Anything else is a real failure.
+      if (!(fetchErr instanceof DiscordAPIError) || fetchErr.code !== RESTJSONErrorCodes.UnknownMessage) {
+        throw fetchErr;
       }
     }
-
-    const targetChannel = DiscordUtilityService.getChannelById(
-      client,
-      highlightsChannel!,
-    ) as TextChannel;
-
-    const messageURL = utilities.getDiscordMessageUrl(guildId, channelId, messageId);
-
-    const embed = new EmbedBuilder()
-      .setTitle(`#${channelName}`)
-      .setURL(messageURL);
-
-    if (referenceMessage) {
-      const referenceAttachments = referenceMessage.attachments;
-      const referenceStickers = referenceMessage.stickers;
-      if (referenceMessage.content) {
-        embed.addFields({
-          name: "Replying To",
-          value: referenceMessage.content,
-        });
-      }
-      if (referenceAttachments) {
-        for (const attachment of referenceAttachments.values()) {
-          embed.setImage(attachment.url);
-        }
-      }
-      if (referenceStickers) {
-        for (const sticker of referenceStickers.values()) {
-          embed.setImage(sticker.url);
-        }
-      }
-    }
-
-    const uniqueUserCount = DiscordState.allUniqueUsers.get(messageId)?.size ?? 0;
-    const totalReactions =
-      uniqueUserCount > reaction.message.reactions.cache.size
-        ? uniqueUserCount
-        : reaction.message.reactions.cache.size;
-
-    embed.addFields({
-      name: "Reactions",
-      value: `${emojiId ? "❤️" : emojiName} ${totalReactions}`,
-    });
-
-    if (emojiUrl) {
-      embed.setThumbnail(emojiUrl);
-    }
-
-    if (avatarUrl) {
-      embed.setAuthor({ name: name, iconURL: avatarUrl, url: messageURL });
-    } else {
-      embed.setAuthor({ name: name, url: messageURL });
-    }
-
-    if (content) {
-      embed.setDescription(content);
-    }
-
-    if (doesContentContainTenorText) {
-      const regex = /(https:\/\/tenor\.com\/view\/\S*)/;
-      const match = content!.match(regex);
-      const url = match ? match[0] : "";
-      const tenorImage = await ScraperService.scrapeTenor(url);
-      embed.setImage(tenorImage.image ?? null);
-    }
-
-    if (attachments) {
-      for (const attachment of attachments.values()) {
-        embed.setImage(attachment.url);
-      }
-    }
-
-    if (stickers) {
-      for (const sticker of stickers.values()) {
-        embed.setImage(sticker.url);
-      }
-    }
-
-    embed.setTimestamp(new Date(reaction.message.createdTimestamp));
-    embed.setFooter({
-      text: messageId,
-      iconURL:
-        "https://cdn.discordapp.com/icons/609471635308937237/cfeccc9c5372c8ae8130b184fd1c5346.png?size=256",
-    });
-
-    const existingMessageId = await findExistingHighlightId(messageId);
-    if (existingMessageId) {
-      try {
-        const message = await targetChannel.messages.fetch(existingMessageId);
-        await message.edit({ embeds: [embed] });
-        DiscordState.reactionMessages.set(messageId, existingMessageId);
-        return;
-      } catch (fetchErr: unknown) {
-        // Highlight message was deleted from the channel — fall through
-        // and post a fresh one. Anything else is a real failure.
-        if (!(fetchErr instanceof DiscordAPIError) || fetchErr.code !== 10008) {
-          throw fetchErr;
-        }
-      }
-    }
-
-    const message = await targetChannel.send({ embeds: [embed] });
-    DiscordState.reactionMessages.set(messageId, message.id);
-    await saveHighlightPost({
-      messageId,
-      highlightMessageId: message.id,
-      guildId,
-      channelId,
-      createdAt: new Date(),
-    });
-    // First time this message reaches #highlights — silent author bonus.
-    void ActivityGold.grantHighlightBonus(reaction.message as Message);
   }
+  if (!mayPost) return;
+
+  const highlight = await targetChannel.send({ embeds });
+  DiscordState.reactionMessages.set(message.id, highlight.id);
+  await saveHighlightPost({
+    messageId: message.id,
+    highlightMessageId: highlight.id,
+    guildId: message.guild!.id,
+    channelId: message.channelId,
+    createdAt: new Date(),
+  });
+  // First time this message reaches #highlights — silent author bonus.
+  if (!existingMessageId) void ActivityGold.grantHighlightBonus(message);
+}
+
+/**
+ * Process a single reaction event — count the people who reacted,
+ * post/update the highlight if there are enough of them.
+ */
+async function processCreateReaction(client: Client, queuedReaction: QueuedReaction) {
+  const { reaction, user, removed } = queuedReaction;
+
+  const message = await fetchReactedMessage(reaction);
+  if (!message || !isHighlightable(message)) return;
+  if (!removed) {
+    console.log(...LogFormatter.reactionAdded("processCreateReaction", user as User, reaction as MessageReaction));
+  }
+
+  // With fewer reactions than it takes people there is nothing to ask
+  // Discord or Mongo: most messages are settled here.
+  const reactions = message.reactions.cache.reduce((sum, { count }) => sum + (count ?? 0), 0);
+  const isContender = reactions >= REACTORS_FOR_HIGHLIGHT;
+  if (!isContender && !removed && !DiscordState.reactionMessages.has(message.id)) return;
+
+  const existingMessageId = await findExistingHighlightId(message.id);
+  if (!existingMessageId && (removed || !isContender)) return;
+
+  const tally = await readTally(message);
+  if (!tally) return;
+  const mayPost = !removed && tally.people >= REACTORS_FOR_HIGHLIGHT;
+  if (!existingMessageId && !mayPost) return;
+
+  const authorName = DiscordUtilityService.getDisplayNameFromUserOrMember({
+    member: message.member ?? undefined,
+    user: message.author,
+  });
+  if (!authorName) return;
+
+  const embeds = buildHighlightEmbeds({
+    message,
+    authorName,
+    avatarUrl: utilities.getDiscordAvatarUrl(message.author.id, message.author.avatar) || "",
+    tally,
+    quote: await readQuote(client, message),
+    tenorImage: await findTenorImage(message.content),
+  });
+  await publishHighlight(client, message, embeds, { existingMessageId, mayPost });
+}
+
+/** Queues a reaction and works the queue off, one at a time. */
+async function processInOrder(client: Client, queuedReaction: QueuedReaction) {
+  DiscordState.reactionQueue.push(queuedReaction);
+  if (DiscordState.isProcessingOnReactionQueue) return;
+
+  DiscordState.isProcessingOnReactionQueue = true;
+  while (DiscordState.reactionQueue.length > 0) {
+    const nextReaction = DiscordState.reactionQueue.shift() as QueuedReaction;
+    try {
+      await processCreateReaction(client, nextReaction);
+    } catch (err: unknown) {
+      const code = err instanceof DiscordAPIError ? err.code : "N/A";
+      console.error(`[ReactionHighlights] Queue item failed (code ${code}): ${(err as Error).message}`);
+    }
+  }
+  DiscordState.isProcessingOnReactionQueue = false;
 }
 
 /**
@@ -300,13 +248,10 @@ async function processCreateReaction(client: Client, queuedReaction: QueuedReact
  * Runs EventReactJob first, then queues for highlight processing.
  */
 async function handleReactionCreate(client: Client, mongo: MongoClient, reaction: MessageReaction | PartialMessageReaction, user: User | PartialUser) {
-  if (reaction.message.guild!.id !== config.GUILD_ID_PRIMARY) return;
+  // No guild on a reaction in a DM.
+  if (reaction.message.guild?.id !== config.GUILD_ID_PRIMARY) return;
 
   await EventReactJob.processJob(client, mongo, reaction as MessageReaction, user as User);
-  const isHighlightChannel =
-    reaction.message.channelId === config.CHANNEL_ID_HIGHLIGHTS;
-  const isNSFWChannel =
-    reaction.message.channelId === config.CHANNEL_ID_BOOTY_BAE;
 
   // ── Sync reactions to MongoDB ─────────────────────────────────
   // Always sync regardless of channel — keeps the Messages
@@ -329,31 +274,15 @@ async function handleReactionCreate(client: Client, mongo: MongoClient, reaction
     });
   }
 
-  if (isHighlightChannel) return;
-  if (isNSFWChannel) return;
-
-  DiscordState.reactionQueue.push({ reaction, user });
-
-  if (!DiscordState.isProcessingOnReactionQueue) {
-    DiscordState.isProcessingOnReactionQueue = true;
-    while (DiscordState.reactionQueue.length > 0) {
-      const queuedReaction = DiscordState.reactionQueue.shift() as QueuedReaction;
-      try {
-        await processCreateReaction(client, queuedReaction);
-      } catch (err: unknown) {
-        const code = err instanceof DiscordAPIError ? err.code : "N/A";
-        console.error(`[ReactionHighlights] Queue item failed (code ${code}): ${(err as Error).message}`);
-      }
-    }
-    DiscordState.isProcessingOnReactionQueue = false;
-    return;
-  }
+  if (!isHighlightable(reaction.message)) return;
+  await processInOrder(client, { reaction, user });
 }
 
 /**
- * Handle a reaction removal — sync updated reactions to MongoDB.
+ * Handle a reaction removal — sync updated reactions to MongoDB, and
+ * bring the message's highlight, if it has one, down to them.
  */
-async function handleReactionRemove(client: Client, _mongo: MongoClient, reaction: MessageReaction | PartialMessageReaction, _user: User | PartialUser) {
+async function handleReactionRemove(client: Client, _mongo: MongoClient, reaction: MessageReaction | PartialMessageReaction, user: User | PartialUser) {
   if (reaction.message.guild?.id !== config.GUILD_ID_PRIMARY) return;
 
   try {
@@ -363,10 +292,13 @@ async function handleReactionRemove(client: Client, _mongo: MongoClient, reactio
     await DiscordUtilityService.syncReactionsToMongo(reaction.message as Message<boolean>, localMongo);
   } catch (syncErr: unknown) {
     // Partial fetch can fail if the message was deleted — non-critical
-    if (!(syncErr instanceof DiscordAPIError) || syncErr.code !== 10008) {
+    if (!(syncErr instanceof DiscordAPIError) || syncErr.code !== RESTJSONErrorCodes.UnknownMessage) {
       console.warn(`[ReactionHighlights] MongoDB reaction remove sync failed: ${(syncErr as Error).message}`);
     }
   }
+
+  if (!isHighlightable(reaction.message)) return;
+  await processInOrder(client, { reaction, user, removed: true });
 }
 
 export default { handleReactionCreate, handleReactionRemove, processCreateReaction };

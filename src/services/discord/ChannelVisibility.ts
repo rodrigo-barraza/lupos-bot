@@ -5,13 +5,16 @@
 // archive-backed results (message search, stats) inside what the person
 // Lupos is answering can see, and scopeStatsToRequester, which does the
 // same for the whole-guild stats routes whose aggregates tools-service
-// cannot filter after the fact. Reading history means ViewChannel AND
+// cannot filter after the fact. scopeStatsToEveryone is the same for the
+// slash commands: their replies are public, so whoever asks, they cover
+// only what @everyone can read. Reading history means ViewChannel AND
 // ReadMessageHistory; threads inherit their parent's permissions.
 // ============================================================
 
 import { ChannelType, PermissionFlagsBits } from "discord.js";
 import type {
   AnyThreadChannel,
+  Channel,
   Guild,
   GuildBasedChannel,
   GuildMember,
@@ -115,6 +118,22 @@ export function computeVisibleChannels(
   return { channelIds, threadIds };
 }
 
+/**
+ * Whether @everyone can read this channel's messages, so that they may be
+ * repeated in public. Threads answer for their parent; a private thread,
+ * a DM and anything whose permissions are unknown are not public.
+ */
+export function isReadableByEveryone(
+  channel: Channel | null | undefined,
+): boolean {
+  if (!channel || channel.isDMBased()) return false;
+  if (channel.type === ChannelType.PrivateThread) return false;
+  const holder = channel.isThread() ? channel.parent : channel;
+  const everyone = holder?.guild.roles.everyone;
+  if (!holder || !everyone) return false;
+  return holder.permissionsFor(everyone)?.has(READ_FLAGS) ?? false;
+}
+
 /** The contract's wording (§3) for a channel outside the requester's view. */
 export const HIDDEN_CHANNEL_ERROR =
   "Lupos can't look into a channel you can't see.";
@@ -160,4 +179,49 @@ export async function scopeStatsToRequester(
       : { allowed: false, status: 403, error: HIDDEN_CHANNEL_ERROR };
   }
   return { allowed: true, channelFilter: { $in: visible } };
+}
+
+export type PublicStatsScope =
+  | { allowed: true; filter: Record<string, unknown> }
+  | { allowed: false; error: string };
+
+export const NOT_PUBLIC_CHANNEL_ERROR =
+  "Pick a channel everyone here can read: this answer is public.";
+
+/** Thread types whose readers are their parent channel's. */
+const OPEN_THREAD_TYPES = [
+  ChannelType.PublicThread,
+  ChannelType.AnnouncementThread,
+];
+
+/**
+ * The Messages condition for statistics posted in public: `channelId` when
+ * @everyone can read it, else everything @everyone can read. Archived
+ * threads have left the cache, so they are recognised by the parent and
+ * type saved with each message. That branch is an `$expr` on purpose:
+ * MongoDB then checks it per document instead of also walking the
+ * `channel.parentId` index over the whole history.
+ */
+export function scopeStatsToEveryone(
+  guild: Guild | null,
+  channelId?: string,
+): PublicStatsScope {
+  if (!guild) return { allowed: false, error: "This works only in a server." };
+  const { channelIds, threadIds } = computeVisibleChannels(guild, null);
+  const visible = [...channelIds, ...threadIds];
+  if (channelId) {
+    return visible.includes(channelId)
+      ? { allowed: true, filter: { channelId } }
+      : { allowed: false, error: NOT_PUBLIC_CHANNEL_ERROR };
+  }
+  const inOpenThread = {
+    $and: [
+      { $in: ["$channel.parentId", channelIds] },
+      { $in: ["$channel.type", OPEN_THREAD_TYPES] },
+    ],
+  };
+  return {
+    allowed: true,
+    filter: { $or: [{ channelId: { $in: visible } }, { $expr: inOpenThread }] },
+  };
 }

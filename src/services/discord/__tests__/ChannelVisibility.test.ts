@@ -8,9 +8,13 @@
 
 import { describe, it, expect } from "vitest";
 import { ChannelType } from "discord.js";
+import type { Channel } from "discord.js";
 import {
   HIDDEN_CHANNEL_ERROR,
+  NOT_PUBLIC_CHANNEL_ERROR,
   computeVisibleChannels,
+  isReadableByEveryone,
+  scopeStatsToEveryone,
   scopeStatsToRequester,
 } from "#root/services/discord/ChannelVisibility.ts";
 import {
@@ -257,5 +261,82 @@ describe("scopeStatsToRequester", () => {
       allowed: false,
       status: 400,
     });
+  });
+});
+
+describe("scopeStatsToEveryone", () => {
+  it("covers what @everyone can read, and archived threads under it", () => {
+    const { guild } = buildGuild();
+    const scope = scopeStatsToEveryone(asGuild(guild));
+    const visible = computeVisibleChannels(asGuild(guild), null);
+    expect(scope).toEqual({
+      allowed: true,
+      filter: {
+        $or: [
+          {
+            channelId: { $in: [...visible.channelIds, ...visible.threadIds] },
+          },
+          {
+            $expr: {
+              $and: [
+                { $in: ["$channel.parentId", visible.channelIds] },
+                {
+                  $in: [
+                    "$channel.type",
+                    [ChannelType.PublicThread, ChannelType.AnnouncementThread],
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    expect(JSON.stringify(scope)).not.toContain("210000000000000002"); // #staff
+    expect(JSON.stringify(scope)).not.toContain("210000000000000003"); // members
+  });
+
+  it("takes a public channel, refuses one that is not, and a DM", () => {
+    const { guild } = buildGuild();
+    expect(
+      scopeStatsToEveryone(asGuild(guild), "210000000000000001"),
+    ).toEqual({ allowed: true, filter: { channelId: "210000000000000001" } });
+    expect(
+      scopeStatsToEveryone(asGuild(guild), "210000000000000002"),
+    ).toEqual({ allowed: false, error: NOT_PUBLIC_CHANNEL_ERROR });
+    expect(scopeStatsToEveryone(null)).toMatchObject({ allowed: false });
+  });
+});
+
+describe("isReadableByEveryone", () => {
+  /** The channel as discord.js hands it out: it knows its guild and parent. */
+  function channelOf(id: string, parentId?: string) {
+    const { guild } = buildGuild();
+    const channels = guild.channels.cache;
+    const real = (channelId: string) =>
+      Object.assign(channels.get(channelId)!, {
+        guild,
+        isDMBased: () => false,
+      });
+    const parent = parentId ? real(parentId) : null;
+    return Object.assign(real(id), { parent }) as unknown as Channel;
+  }
+
+  it.each([
+    ["a public channel", "210000000000000001", undefined, true],
+    ["a staff channel", "210000000000000002", undefined, false],
+    ["a channel without its history", "210000000000000004", undefined, false],
+    ["a public thread", "220000000000000001", "210000000000000001", true],
+    ["a staff thread", "220000000000000002", "210000000000000002", false],
+    ["a private thread", "220000000000000003", "210000000000000001", false],
+    ["a thread without its parent", "220000000000000001", undefined, false],
+  ])("%s: %s under %s is %s", (_name, id, parentId, readable) => {
+    expect(isReadableByEveryone(channelOf(id, parentId))).toBe(readable);
+  });
+
+  it("a DM and an unknown channel are not public", () => {
+    const direct = { isDMBased: () => true } as unknown as Channel;
+    expect(isReadableByEveryone(direct)).toBe(false);
+    expect(isReadableByEveryone(undefined)).toBe(false);
   });
 });
