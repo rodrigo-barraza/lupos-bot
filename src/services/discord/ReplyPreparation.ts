@@ -5,7 +5,8 @@
 // channel's history is fetched. How long that takes differs from message
 // to message, so a message takes its place in the queue first
 // (DiscordService.acceptAndQueueReply) and is prepared there: whoever asked
-// first is answered first.
+// first is answered first. The queue and whoever had the message accepted
+// wait on the same preparation, which always ends.
 // ============================================================
 
 import type { Client, Collection, Message, TextChannel } from "discord.js";
@@ -17,9 +18,19 @@ import type { ReplyMode } from "#root/services/discord/Addressee.ts";
 import { prefetchMessageCaptions } from "#root/services/discord/ConversationExtractor.ts";
 import DiscordState from "#root/services/discord/DiscordState.ts";
 import type PrepTimings from "#root/services/discord/PrepTimings.ts";
-import { historyFor } from "#root/services/discord/ReplyHistory.ts";
+import {
+  heldHistory,
+  historyFor,
+} from "#root/services/discord/ReplyHistory.ts";
 import { stopTypingIfChannelIdle } from "#root/services/discord/ReplyQueue.ts";
 import { hasRunningTurnIn } from "#root/services/discord/TurnSteering.ts";
+import { answerWithin } from "#root/utilities/PromiseMemo.ts";
+
+/**
+ * The longest a message is prepared for: an answer from less history costs
+ * one person little, a hung request would cost everyone behind it theirs.
+ */
+const PREPARATION_LIMIT_MS = 30_000;
 
 const CHATTER_ROLE_MS = 60 * 1000;
 
@@ -58,12 +69,16 @@ async function startTyping(channel: TextChannel): Promise<void> {
   }
 }
 
-/** Prepare an accepted message's answer. Resolves with its history. */
-export async function prepareReply(
+interface HowAccepted {
+  replyMode: ReplyMode;
+  timings: PrepTimings;
+}
+
+async function prepare(
   client: Client,
   localMongo: MongoClient,
   message: Message,
-  { replyMode, timings }: { replyMode: ReplyMode; timings: PrepTimings },
+  { replyMode, timings }: HowAccepted,
 ): Promise<Collection<string, Message>> {
   // The trigger's own captions start now, alongside the history fetch
   // (and any wait in the queue), instead of after them.
@@ -94,4 +109,28 @@ export async function prepareReply(
     stopTypingIfChannelIdle(channelId);
   }
   return history;
+}
+
+/**
+ * Prepare an accepted message's answer. Resolves with its history, in the
+ * end with the messages at hand: it never fails, and never takes longer
+ * than the limit.
+ */
+export async function prepareReply(
+  client: Client,
+  localMongo: MongoClient,
+  message: Message,
+  how: HowAccepted,
+): Promise<Collection<string, Message>> {
+  try {
+    return await answerWithin(
+      PREPARATION_LIMIT_MS,
+      prepare(client, localMongo, message, how),
+    );
+  } catch (error: unknown) {
+    console.warn(
+      `⚠️ [ReplyPreparation] Answering ${message.id} from the messages at hand: ${(error as Error).message}`,
+    );
+    return heldHistory(message);
+  }
 }

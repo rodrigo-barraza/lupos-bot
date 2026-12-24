@@ -20,7 +20,10 @@ export interface QueuedMessageData {
     string,
     import("discord.js").Message
   >;
-  /** The whole history, once the answer can begin; absent ⇒ it can now. */
+  /**
+   * The whole history, once the answer can begin; absent ⇒ it can now. It
+   * always comes, and in good time (ReplyPreparation).
+   */
   prepared?: Promise<QueuedMessageData["recentMessages"]>;
   actionType: string;
   /** How the reply was triggered; absent ⇒ "mention" (legacy entries). */

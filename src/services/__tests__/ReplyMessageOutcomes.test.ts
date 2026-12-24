@@ -636,6 +636,43 @@ describe("replyMessage — follow-ups folded into the turn", () => {
     }
   });
 
+  it("two handed back, the first one's preparation never ends: both are answered, in turn", async () => {
+    vi.useFakeTimers();
+    try {
+      const [first, second] = [fakeMessage(), fakeMessage()];
+      vi.mocked(PrismService.postAgentInput)
+        .mockResolvedValueOnce("input-1")
+        .mockResolvedValueOnce("input-2");
+      vi.mocked(buildAndGenerateReply).mockResolvedValue(generated() as never);
+      vi.mocked(buildAndGenerateReply).mockImplementationOnce(async (input) => {
+        const { steering } = input as { steering?: Steering };
+        steering!.observe({ type: "user_message", conversationId: "conv-1" });
+        for (const followUp of [first, second]) {
+          const asked = followUp as never;
+          await processMessage(client, mongoClients, asked, "CREATE");
+        }
+        vi.mocked(DiscordUtilityService.fetchMessages).mockReturnValueOnce(
+          new Promise(() => {}),
+        );
+        return generated({ generatedText: null }) as never;
+      });
+      const trigger = fakeMessage() as never;
+      void processMessage(client, mongoClients, trigger, "CREATE");
+      await vi.advanceTimersByTimeAsync(0);
+      // Its place is behind the first one, not behind the first's answer.
+      expect(DiscordState.queuedData.map(({ message }) => message.id)).toEqual([
+        second.id,
+      ]);
+      await vi.advanceTimersByTimeAsync(30_000);
+      const answered = vi
+        .mocked(buildAndGenerateReply)
+        .mock.calls.map(([{ queuedDatum }]) => queuedDatum.message.id);
+      expect(answered.slice(1)).toEqual([first.id, second.id]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("nothing left to say to anyone still asking: posts nothing, not even that it failed", async () => {
     vi.mocked(buildAndGenerateReply).mockResolvedValue(
       generated({ generatedText: null, passed: true }) as never,

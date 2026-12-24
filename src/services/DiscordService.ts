@@ -675,27 +675,31 @@ async function requeueUnansweredFolds(
   localMongo: import("mongodb").MongoClient,
   steering: SteerableTurn,
 ) {
-  for (const fold of await steering.settle()) {
-    if (DiscordState.isMessageCancelled(fold.message.id)) continue;
+  const queued: Promise<void>[] = [];
+  for (const { message, replyMode } of await steering.settle()) {
+    if (DiscordState.isMessageCancelled(message.id)) continue;
     console.log(
-      `🧵 [DiscordService] Follow-up ${fold.message.id} was not answered by the turn it joined — queueing it as its own turn.`,
+      `🧵 [DiscordService] Follow-up ${message.id} was not answered by the turn it joined — queueing it as its own turn.`,
     );
-    try {
-      if (!(await admitAgentTurn(fold.message))) continue;
-      await acceptAndQueueReply(
+    if (!(await admitAgentTurn(message))) continue;
+    // Each takes its place at once: the next one is not to wait until this
+    // one is answered, behind whatever is asked meanwhile.
+    queued.push(
+      acceptAndQueueReply(
         client,
         localMongo,
-        fold.message,
+        message,
         "CREATE",
-        fold.replyMode,
-      );
-    } catch (error: unknown) {
-      console.error(
-        `❌ [DiscordService] Could not queue follow-up ${fold.message.id}:`,
-        error,
-      );
-    }
+        replyMode,
+      ).catch((error: unknown) =>
+        console.error(
+          `❌ [DiscordService] Could not queue follow-up ${message.id}:`,
+          error,
+        ),
+      ),
+    );
   }
+  await Promise.all(queued);
 }
 
 async function luposOnReady(
@@ -1507,9 +1511,8 @@ async function acceptAndQueueReply(
     answer: (queued, steering) => replyMessage(queued, localMongo, steering),
     settle: (steering) => requeueUnansweredFolds(client, localMongo, steering),
   });
-  // Another drain may still have it before it. A failure is that one's to
-  // deal with (ReplyQueue).
-  await prepared.catch(() => {});
+  // Another drain may still have it before it.
+  await prepared;
 }
 
 /**
