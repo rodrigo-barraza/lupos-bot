@@ -250,33 +250,30 @@ export type DailyClaimResult =
 
 /**
  * A lapsed streak survives when the user chatted (earned counted chat
- * messages) on every full UTC day skipped between claims.
+ * messages) on every full UTC day skipped between claims. Rejects when that
+ * cannot be read: a claim must fail then, not start the streak over.
  */
 async function chattedEveryGapDay(
   guildId: string,
   userId: string,
   lastDailyAt: number,
   now: number,
+  session?: ClientSession,
 ): Promise<boolean> {
   const gapDays = computeStreakGapDays(lastDailyAt, now);
   if (gapDays === null || gapDays.length === 0) return false;
-  try {
-    const chattedDays = await getMongoDb()
-      .collection(GOLD_ACTIVITY_DAILY_COLLECTION)
-      .countDocuments({
+  const chattedDays = await getMongoDb()
+    .collection(GOLD_ACTIVITY_DAILY_COLLECTION)
+    .countDocuments(
+      {
         guildId,
         userId,
         day: { $in: gapDays },
         countedMessages: { $gte: 1 },
-      });
-    return chattedDays === gapDays.length;
-  } catch (error: unknown) {
-    console.error(
-      "[gold] Streak chat-rescue lookup failed:",
-      utilities.errorMessage(error),
+      },
+      { session },
     );
-    return false;
-  }
+  return chattedDays === gapDays.length;
 }
 
 /** Whether chatting is what still keeps a lapsed streak going. */
@@ -285,10 +282,12 @@ async function isStreakKeptByChat(
   userId: string,
   wallet: GoldWallet | null,
   now: number,
+  session?: ClientSession,
 ) {
   if (!wallet?.lastDailyAt || (wallet.dailyStreak ?? 0) <= 0) return false;
   if (isWithinStreakGrace(wallet.lastDailyAt, now)) return false;
-  return chattedEveryGapDay(guildId, userId, wallet.lastDailyAt, now);
+  const { lastDailyAt } = wallet;
+  return chattedEveryGapDay(guildId, userId, lastDailyAt, now, session);
 }
 
 /** The streak a claim made now would continue; 0 once it has lapsed. */
@@ -299,7 +298,15 @@ export async function fetchLiveStreak(
 ): Promise<number> {
   const alive =
     isWithinStreakGrace(wallet.lastDailyAt, now) ||
-    (await isStreakKeptByChat(guildId, wallet.userId, wallet, now));
+    (await isStreakKeptByChat(guildId, wallet.userId, wallet, now).catch(
+      (error: unknown) => {
+        console.error(
+          "[gold] Streak chat-rescue lookup failed:",
+          utilities.errorMessage(error),
+        );
+        return false;
+      },
+    ));
   return alive ? (wallet.dailyStreak ?? 0) : 0;
 }
 
@@ -317,6 +324,7 @@ export function claimDaily(
       userId,
       wallet,
       now,
+      session,
     );
     const claim = computeDailyClaim(
       wallet?.lastDailyAt,

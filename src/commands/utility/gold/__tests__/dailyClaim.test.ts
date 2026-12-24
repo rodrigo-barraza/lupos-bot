@@ -122,6 +122,27 @@ describe("a streak that chat kept alive", () => {
     expect(entries.find(({ userId }) => userId === "11")?.dailyStreak).toBe(5);
     expect(await claim("11")).toMatchObject({ claimed: true, streak: 6 });
   });
+
+  it("is not lost by a claim that cannot read the chat", async () => {
+    claimedAgo(72);
+    chatted("2030-03-08");
+    chatted("2030-03-09");
+    collection("GoldActivityDaily").fail("countDocuments");
+    await expect(claim("11")).rejects.toThrow("simulated Mongo failure");
+    expect(balance("11")).toBe(100);
+    expect(await claim("11")).toMatchObject({ claimed: true, streak: 6 });
+  });
+
+  it("leaves the rest of the leaderboard readable when it cannot be told", async () => {
+    claimedAgo(72);
+    chatted("2030-03-08");
+    collection("GoldActivityDaily").fail("countDocuments");
+    const { entries } = await fetchGoldLeaderboard(guild.id);
+    expect(entries.find(({ userId }) => userId === "11")).toMatchObject({
+      balance: 100,
+      dailyStreak: 0,
+    });
+  });
 });
 
 describe("the starting hoard", () => {
