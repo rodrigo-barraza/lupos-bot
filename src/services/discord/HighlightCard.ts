@@ -23,8 +23,10 @@ import {
 import type {
   Attachment,
   Client,
+  Embed,
   Message,
   MessageReaction,
+  MessageSnapshot,
   TextChannel,
   User,
 } from "discord.js";
@@ -208,7 +210,8 @@ function collectMedia(source: MediaSource, sourceUrl: string): CardMedia {
 export interface HighlightQuote extends MediaSource {
   /** Whom it answers; null for a forward. */
   authorName: string | null;
-  content: string | null;
+  content: string;
+  embedPictures: string[];
   url: string;
   /** The message quoted; null for a forward, which holds its own copy. */
   source: {
@@ -233,8 +236,13 @@ export async function readQuote(
     // The forwarder already showed this text here; its source may be private.
     const snapshot = message.messageSnapshots.first();
     if (!snapshot) return null;
-    const { content, attachments, stickers } = snapshot;
-    const media = { attachments, stickers };
+    const { attachments, stickers } = snapshot;
+    const media = {
+      attachments,
+      stickers,
+      embedPictures: embedPictures(snapshot),
+    };
+    const content = wordsOf(snapshot);
     const { url } = message;
     return { authorName: null, content, ...media, url, source: null };
   }
@@ -246,7 +254,7 @@ export async function readQuote(
       reference.messageId,
     );
     if (parent.system) return null;
-    const { content, attachments, stickers, url } = parent;
+    const { attachments, stickers, url } = parent;
     const source = {
       messageId: parent.id,
       channelId: channel.id,
@@ -257,7 +265,15 @@ export async function readQuote(
         member: parent.member ?? undefined,
         user: parent.author,
       }) || "someone";
-    return { authorName, content, attachments, stickers, url, source };
+    return {
+      authorName,
+      content: wordsOf(parent),
+      attachments,
+      stickers,
+      embedPictures: embedPictures(parent),
+      url,
+      source,
+    };
   } catch (error: unknown) {
     if (!isGone(error)) {
       console.warn(
@@ -295,7 +311,7 @@ function describeQuote(quote: HighlightQuote | null, room: number): string {
   const { authorName, content } = quote;
   if (authorName === null) {
     const line = "-# Forwarded\n";
-    return line + clipped(content ?? "", room - line.length);
+    return line + clipped(content, room - line.length);
   }
   if (!content) return "";
   const line = `-# Replying to ${escapeMarkdown(authorName)}: `;
@@ -304,8 +320,14 @@ function describeQuote(quote: HighlightQuote | null, room: number): string {
   return `${line}${clipped(content.replace(/\s+/g, " ").trim(), space)}\n`;
 }
 
+/** A message, or the copy of one that a forward carries, which names no author. */
+type Written = Pick<
+  Message | MessageSnapshot,
+  "author" | "content" | "embeds" | "poll"
+>;
+
 /** A poll's question, and its answers below it; empty without a poll. */
-function describePoll({ poll }: Message): string {
+function describePoll({ poll }: Written): string {
   if (!poll) return "";
   const answers = poll.answers.map(
     ({ emoji, text }) =>
@@ -317,48 +339,59 @@ function describePoll({ poll }: Message): string {
 }
 
 /**
- * What the embeds of another bot's message say, which often has no other
- * text. Below a member's own words an embed is a preview of their link.
+ * The embeds that are part of what was said. Only bots write those: below a
+ * member's own words an embed is a preview of their link, as is any embed of
+ * another type than "rich".
  */
-function describeEmbeds({ content, embeds }: Message): string {
-  if (content) return "";
-  return embeds
-    .flatMap(({ title, description, fields }) => [
+function writtenEmbeds({ author, content, embeds }: Written): Embed[] {
+  if (content && !author?.bot) return [];
+  return embeds.filter(({ data }) => (data.type ?? "rich") === "rich");
+}
+
+function describeEmbeds(written: Written): string {
+  return writtenEmbeds(written)
+    .flatMap(({ author, title, description, fields, footer }) => [
+      author && `**${escapeMarkdown(author.name)}**`,
       title && `**${title}**`,
       description,
       ...fields.map(({ name, value }) => `**${name}**\n${value}`),
+      footer && `-# ${escapeMarkdown(footer.text)}`,
     ])
     .filter(Boolean)
     .join("\n");
 }
 
+/** All that a message says: its text, its poll and its embeds. */
+function wordsOf(written: Written): string {
+  return [written.content, describePoll(written), describeEmbeds(written)]
+    .filter(Boolean)
+    .join("\n");
+}
+
 /** The pictures of those embeds. */
-function embedPictures({ content, embeds }: Message): string[] {
-  if (content) return [];
-  return embeds
+function embedPictures(written: Written): string[] {
+  return writtenEmbeds(written)
     .map(({ image, thumbnail }) => (image ?? thumbnail)?.url)
     .filter((url) => url !== undefined);
 }
 
 /** Whether a card has anything of the message's own to show. */
 export function showsSomething(message: Message): boolean {
-  const { content, attachments, stickers, messageSnapshots, poll } = message;
+  const { attachments, stickers, messageSnapshots } = message;
   const media = attachments.size + stickers.size + messageSnapshots.size;
-  return (
-    Boolean(content || poll || describeEmbeds(message)) ||
-    media + embedPictures(message).length > 0
-  );
+  return wordsOf(message) !== "" || media + embedPictures(message).length > 0;
 }
 
 /** The message's own media, or, when it has none, the quoted message's. */
 function cardMedia(parts: HighlightCardParts): CardMedia {
   const { message, quote, tenorImage } = parts;
   const own = collectMedia(message, message.url);
-  if (own.pictures.length === 0) {
-    own.pictures.push(...(tenorImage ? [tenorImage] : embedPictures(message)));
-  }
+  own.pictures.push(...embedPictures(message));
+  if (own.pictures.length === 0 && tenorImage) own.pictures.push(tenorImage);
   if (own.pictures.length > 0 || own.links.length > 0 || !quote) return own;
-  return collectMedia(quote, quote.url);
+  const quoted = collectMedia(quote, quote.url);
+  quoted.pictures.push(...quote.embedPictures);
+  return quoted;
 }
 
 function buildEmbeds(parts: HighlightCardParts): EmbedBuilder[] {
@@ -385,10 +418,7 @@ function buildEmbeds(parts: HighlightCardParts): EmbedBuilder[] {
     EMBED_DESCRIPTION_LIMIT,
     MESSAGE_EMBEDS_LIMIT - embedLength(card.data),
   );
-  const text = [message.content, describePoll(message), describeEmbeds(message)]
-    .filter(Boolean)
-    .join("\n");
-  const content = clipped(text, room);
+  const content = clipped(wordsOf(message), room);
   const quoted = describeQuote(quote, room - content.length);
   card.setDescription(`${quoted}${content}`.trim() || null);
 

@@ -30,6 +30,8 @@ const HEIGHT = 780;
 // Discord shows it a third as wide: 42 is 14 px there.
 const SMALLEST_WORD = 42;
 const LARGEST_WORD = 180;
+/** At least this large, or words used more would not stand out. */
+const LEAST_LARGEST_WORD = 66;
 /** Few enough to be read at a glance, and to be drawn large. */
 const DRAWN_WORDS = 40;
 /** How much of the picture the words may cover, or some would not fit. */
@@ -176,7 +178,9 @@ function sizeUpTo(largest: number, words: WordFrequency[]) {
 export function sizeWords(
   words: WordFrequency[],
 ): (WordFrequency & { size: number })[] {
-  for (let largest = LARGEST_WORD; largest >= SMALLEST_WORD; largest -= 2) {
+  const isEven = new Set(words.map(({ value }) => value)).size === 1;
+  const floor = isEven ? SMALLEST_WORD : LEAST_LARGEST_WORD;
+  for (let largest = LARGEST_WORD; largest >= floor; largest -= 2) {
     const sized = sizeUpTo(largest, words);
     const area = sized.reduce(
       (sum, { text, size }) => sum + widthOf(text) * size * size,

@@ -177,6 +177,8 @@ describe("the welcome message", () => {
   const roles = { add: vi.fn(), remove: vi.fn(), cache: new Map() };
   const OPEN = new PermissionsBitField(["ViewChannel", "SendMessages"]);
   let greeting = OPEN;
+  const member = { id: "2", user: { username: "member" }, roles };
+  const fetch = vi.fn(async (): Promise<object> => member);
   const guild = {
     id: "1",
     name: "Test Guild",
@@ -188,8 +190,8 @@ describe("the welcome message", () => {
     },
     iconURL: () => "https://cdn.test/icon.png",
     members: {
-      cache: new Map([["2", { id: "2" }]]),
-      fetch: async () => ({ user: { username: "member" }, roles }),
+      cache: new Map(),
+      fetch,
     },
   };
   const client = {
@@ -219,7 +221,9 @@ describe("the welcome message", () => {
   }
 
   it("asks for a month, and leads to the server", () => {
-    const { asks, picked, buttons } = read(buildWelcome(guild as never, "2"));
+    const { asks, picked, buttons } = read(
+      buildWelcome(guild as never, member as never),
+    );
     expect(asks).toBe("What month is your birthday?");
     expect(picked).toBe(0);
     expect(buttons.map(({ label }) => label)).toEqual([
@@ -231,7 +235,7 @@ describe("the welcome message", () => {
 
   it("leads to the server where newcomers cannot write in that channel", () => {
     greeting = new PermissionsBitField("ViewChannel");
-    const { buttons } = read(buildWelcome(guild as never, "2"));
+    const { buttons } = read(buildWelcome(guild as never, member as never));
     greeting = OPEN;
     expect(buttons[0].url).toBe("https://discord.com/channels/1");
   });
@@ -249,6 +253,21 @@ describe("the welcome message", () => {
       { userId: "2", month: "December", monthNumber: 12 },
     ]);
     expect(roles.add).toHaveBeenCalledWith("role");
+  });
+
+  it("leads someone it cannot find to the server", async () => {
+    fetch.mockRejectedValue(new Error("Unknown Member"));
+    const { buttons } = await answer("birthday-no-thanks");
+    fetch.mockResolvedValue(member);
+    expect(buttons[0].url).toBe("https://discord.com/channels/1");
+  });
+
+  it("asks Discord who may write there after a no from someone not cached", async () => {
+    greeting = new PermissionsBitField("ViewChannel");
+    const { buttons } = await answer("birthday-no-thanks");
+    greeting = OPEN;
+    expect(fetch).toHaveBeenCalledWith("2");
+    expect(buttons[0].url).toBe("https://discord.com/channels/1");
   });
 
   it("remembers a no, and leaves the menu for later", async () => {

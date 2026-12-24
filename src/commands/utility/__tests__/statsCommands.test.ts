@@ -503,4 +503,18 @@ describe("sizeWords", () => {
     const least = Math.min(...drawn.map(({ size }) => size));
     expect(least).toBeGreaterThanOrEqual(42);
   });
+
+  it.each([12, 14, 20])(
+    "draws words used more visibly larger, %d letters each",
+    (letters) => {
+      const drawn = sizes(
+        Array.from({ length: 40 }, (_, index) => ({
+          text: String(index).padStart(letters, "a"),
+          value: 400 - index * 10,
+        })),
+      );
+      expect(drawn.length).toBeGreaterThan(10);
+      expect(drawn[0]).toBeGreaterThanOrEqual(drawn.at(-1)! * 1.3);
+    },
+  );
 });

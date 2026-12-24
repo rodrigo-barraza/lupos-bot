@@ -3,7 +3,7 @@
 // ============================================================
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { Collection } from "discord.js";
+import { Collection, Embed, EmbedType, MessageReferenceType } from "discord.js";
 import type { APIEmbed, Client, Message } from "discord.js";
 import {
   PUBLIC_ID,
@@ -98,21 +98,59 @@ describe("refilling #highlights", () => {
     );
   });
 
-  it("shows what another bot's embed says", async () => {
-    const field = { name: "Next", value: "Onyxia" };
-    const embed = {
-      title: "Raid results",
-      description: "First kill!",
-      fields: [field],
-      image: { url: "https://cdn.test/kill.png" },
+  /** An embed as discord.js hands it over. */
+  const embedded = (data: APIEmbed): Embed => Reflect.construct(Embed, [data]);
+  const results = embedded({
+    type: EmbedType.Rich,
+    title: "Raid results",
+    description: "First kill!",
+    fields: [{ name: "Next", value: "Onyxia" }],
+    image: { url: "https://cdn.test/kill.png" },
+  });
+  const said = "**Raid results**\nFirst kill!\n**Next**\nOnyxia";
+  const signed = embedded({
+    author: { name: "Boss down" },
+    footer: { text: "First kill" },
+  });
+  const preview = embedded({ type: EmbedType.Link, title: "A page" });
+  const bot = { id: "bot", username: "Raids", bot: true };
+
+  it.each([
+    ["on its own", "", [results], said],
+    ["below its text", "Raid team", [results], `Raid team\n${said}`],
+    ["in its author and footer", "", [signed], "**Boss down**\n-# First kill"],
+    ["but not the preview of a link", "Read this", [preview], "Read this"],
+  ])(
+    "shows what a bot's embed says %s",
+    async (_name, content, embeds, text) => {
+      holding({ author: bot, content, embeds });
+      expect(await refill(false)).toMatchObject({ refilled: 1 });
+      expect(await refill(true)).toMatchObject({ refilled: 1 });
+      const [card] = edited();
+      expect(card.description).toBe(text);
+      expect(card.image?.url).toBe(embeds[0].image?.url);
+    },
+  );
+
+  it("shows no preview below a member's own words", async () => {
+    holding({ embeds: [results] });
+    await refill(true);
+    expect(edited()[0].description).toBe("look at this");
+  });
+
+  it("shows a forwarded embed", async () => {
+    const snapshot = {
+      ...{ content: "", embeds: [results], poll: null },
+      ...{ attachments: media(), stickers: new Collection() },
     };
-    holding({ content: "", embeds: [embed] });
-    expect(await refill(false)).toMatchObject({ refilled: 1 });
-    expect(await refill(true)).toMatchObject({ refilled: 1 });
+    holding({
+      content: "",
+      reference: { messageId: "far", type: MessageReferenceType.Forward },
+      messageSnapshots: new Collection([["far", snapshot]]),
+    });
+    await refill(true);
     const [card] = edited();
-    expect(card.description).toBe(
-      "**Raid results**\nFirst kill!\n**Next**\nOnyxia",
-    );
+    expect(card.description).toBe(`-# Forwarded\n${said}`);
     expect(card.image?.url).toBe("https://cdn.test/kill.png");
   });
 

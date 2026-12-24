@@ -33,6 +33,7 @@ import type {
 import config from "#root/config.ts";
 import { MONGO_DB_NAME } from "#root/constants.ts";
 import MongoService from "#root/services/MongoService.ts";
+import { fetchMember } from "#root/services/discord/AgentActionGuards.ts";
 import ButtonRouter from "#root/services/discord/ButtonRouter.ts";
 import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
@@ -148,13 +149,17 @@ async function claimWelcome(userId: string): Promise<boolean> {
  * Where a newcomer can say hello: the channel Discord greets them in, unless
  * it is one where they cannot write; then the server.
  */
-function helloUrl(guild: Guild | undefined, userId: string): string {
+function helloUrl(
+  guild: Guild | undefined,
+  member: GuildMember | null,
+): string {
   const server = `https://discord.com/channels/${guild?.id ?? config.GUILD_ID_PRIMARY}`;
   const greeting = guild?.systemChannel;
-  const reader = guild?.members.cache.get(userId) ?? guild?.roles.everyone;
-  const isOpen = greeting
-    ?.permissionsFor(reader!)
-    ?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages]);
+  const isOpen =
+    member &&
+    greeting
+      ?.permissionsFor(member)
+      .has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages]);
   return greeting && isOpen ? `${server}/${greeting.id}` : server;
 }
 
@@ -181,10 +186,13 @@ function describeAnswer(answer: Answer): { title: string; text: string } {
   };
 }
 
-/** The welcome message to this member, as it stands after `answer`. */
+/**
+ * The welcome message as it stands after `answer`, to this member, or to
+ * someone who left the server.
+ */
 export function buildWelcome(
   guild: Guild | undefined,
-  userId: string,
+  member: GuildMember | null,
   answer: Answer = null,
 ) {
   const { title, text } = describeAnswer(answer);
@@ -212,7 +220,7 @@ export function buildWelcome(
     new ButtonBuilder()
       .setLabel("Say hello in the server")
       .setStyle(ButtonStyle.Link)
-      .setURL(helloUrl(guild, userId)),
+      .setURL(helloUrl(guild, member)),
   );
   if (answer === null) {
     buttons.addComponents(
@@ -340,7 +348,7 @@ const BirthdayOnboarding = {
     }
 
     try {
-      await member.send(buildWelcome(primaryGuild(client), member.id));
+      await member.send(buildWelcome(primaryGuild(client), member));
       console.log(
         `🎂 [${functionName}] Sent birthday onboarding DM to ${member.user.username}`,
       );
@@ -375,6 +383,17 @@ const BirthdayOnboarding = {
     return documents.map((document) => document.userId);
   },
 };
+
+/** Puts their answer in the message they gave it on. */
+async function showAnswer(
+  client: Client,
+  interaction: ButtonInteraction | StringSelectMenuInteraction,
+  answer: Answer,
+) {
+  const guild = primaryGuild(client);
+  const member = guild ? await fetchMember(guild, interaction.user.id) : null;
+  await interaction.update(buildWelcome(guild, member, answer));
+}
 
 /** Keeps the month they picked, from the menu or from an older button. */
 async function saveMonth(
@@ -422,9 +441,7 @@ async function saveMonth(
 
   await syncBirthdayRole(client, interaction.user.id, monthNumber);
 
-  await interaction.update(
-    buildWelcome(primaryGuild(client), interaction.user.id, { monthNumber }),
-  );
+  await showAnswer(client, interaction, { monthNumber });
 }
 
 /** They would rather not say: noted, and the question goes. */
@@ -443,9 +460,7 @@ async function decline(client: Client, interaction: ButtonInteraction) {
       // being sent again.
       console.warn("[BirthdayOnboarding] Could not note a no:", error),
     );
-  await interaction.update(
-    buildWelcome(primaryGuild(client), interaction.user.id, "declined"),
-  );
+  await showAnswer(client, interaction, "declined");
 }
 
 ButtonRouter.register(BIRTHDAY_BUTTON_PREFIX, (client, interaction) =>
