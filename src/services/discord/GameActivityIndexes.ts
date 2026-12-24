@@ -15,9 +15,9 @@
 // ============================================================
 
 import type { Collection, Document, ObjectId } from "mongodb";
+import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
 
 const MAX_ATTEMPTS = 3;
-const DUPLICATE_KEY_ERROR = 11000;
 
 /** Fold every duplicated `name` into its first document, summing `count`. Returns documents removed. */
 export async function mergeDuplicateGameActivity(
@@ -54,10 +54,6 @@ export async function mergeDuplicateGameActivity(
     removed += result.deletedCount;
   }
   return removed;
-}
-
-function isDuplicateKeyError(error: unknown): boolean {
-  return (error as { code?: number } | null)?.code === DUPLICATE_KEY_ERROR;
 }
 
 /** Unique `name`, merging duplicates first. Throws only after MAX_ATTEMPTS. */

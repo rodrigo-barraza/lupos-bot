@@ -14,10 +14,10 @@ import type {
 } from "mongodb";
 import { errorMessage } from "#root/services/discord/errors.ts";
 import { ensureGameActivityIndexes } from "#root/services/discord/GameActivityIndexes.ts";
+import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
 
 type IndexDefinition = [IndexSpecification, CreateIndexesOptions?];
 
-const DUPLICATE_KEY_ERROR = 11000;
 const INDEX_CONFLICT_ERRORS = new Set([85, 86]);
 
 /** What the bot's reads of the Messages archive go through. */
@@ -91,10 +91,10 @@ export async function ensureBotIndexes(db: Db): Promise<void> {
 }
 
 function mediaHashIndexAdvice(error: unknown): string {
-  const code = (error as { code?: number } | null)?.code;
-  if (code === DUPLICATE_KEY_ERROR) {
+  if (isDuplicateKeyError(error)) {
     return "the collection holds duplicate hashes: merge them, then restart";
   }
+  const code = (error as { code?: number } | null)?.code;
   if (code !== undefined && INDEX_CONFLICT_ERRORS.has(code)) {
     return "a non-unique hash index stands in its place: merge duplicate hashes, drop that index, then restart";
   }

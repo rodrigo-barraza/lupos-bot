@@ -20,8 +20,7 @@ import {
 } from "#root/services/discord/ArchiveWrites.ts";
 import type { LiveWrites } from "#root/services/discord/ArchiveWrites.ts";
 import { errorMessage } from "#root/services/discord/errors.ts";
-
-const DUPLICATE_KEY_ERROR = 11000;
+import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
 
 /** What became of the messages of a page. */
 export interface PageResult {
@@ -102,8 +101,7 @@ function countFailure(error: unknown, entries: PageEntry[]): PageResult {
     saved: upsertedCount,
     duplicates: 0,
     errors: writeErrors.length,
-    retryable: writeErrors.filter(({ code }) => code === DUPLICATE_KEY_ERROR)
-      .length,
+    retryable: writeErrors.filter(isDuplicateKeyError).length,
   };
 }
 

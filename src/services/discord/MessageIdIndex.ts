@@ -15,8 +15,8 @@ import { MONGO_DB_NAME } from "#root/constants.ts";
 import { inMessageOrder } from "#root/services/discord/ArchiveWrites.ts";
 import { errorMessage } from "#root/services/discord/errors.ts";
 import { mergeMessageCopies } from "#root/services/discord/MessageCopies.ts";
+import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
 
-const DUPLICATE_KEY_ERROR = 11000;
 /** A copy that changes while it is merged is read again, this often. */
 const MERGE_ATTEMPTS = 5;
 /** Live writes can add a copy between the repair and the index. */
@@ -35,9 +35,6 @@ const messagesIn = (mongo: MongoClient, collectionName: string) =>
 
 const createIndex = (collection: Collection<Document>) =>
   collection.createIndex({ id: 1 }, { unique: true, background: true });
-
-const isDuplicateKeyError = (error: unknown) =>
-  (error as { code?: number } | null)?.code === DUPLICATE_KEY_ERROR;
 
 function findStoredTwice(
   collection: Collection<Document>,
