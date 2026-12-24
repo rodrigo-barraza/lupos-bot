@@ -90,10 +90,10 @@ export interface ReminderDocument {
   claimedAt: Date | null;
   claimToken: string | null;
   /**
-   * When the first send whose outcome is unknown began. Absent when nothing
-   * can be in the channel: no send began, or Discord refused it.
+   * When the last send began. Absent or null when nothing can be in the
+   * channel: no send began, or Discord refused it.
    */
-  sendStartedAt?: Date;
+  sendStartedAt?: Date | null;
   /** The Discord message it went out as. */
   sentMessageId?: string;
   /** Deliveries begun, counted when claimed: one that died mid-send counts. */
@@ -129,8 +129,6 @@ const MINUTE_MS = 60_000;
 const MAX_AHEAD_MS = REMINDER_DELAY_MINUTES_MAX * MINUTE_MS;
 /** How often a claim is renewed while its send is pending. */
 const CLAIM_RENEWAL_MS = MINUTE_MS;
-/** Discord remembers a nonce for "the past few minutes"; this is within. */
-const NONCE_HOLDS_MS = 2 * MINUTE_MS;
 /** How far this machine's clock may run ahead of Discord's. */
 const CLOCK_SKEW_MS = 10_000;
 /** ISO 8601 date-time WITH an offset — the bot runs in America/Los_Angeles,
@@ -452,8 +450,9 @@ function unclaimed(nowMs: number) {
 }
 
 const FINISHED_PHRASES: Record<ReminderStatus, string> = {
-  // Only a claimed one is ever refused while pending.
-  pending: "is being delivered right now, so it is too late to cancel",
+  // Only one whose send began is ever refused while pending.
+  pending:
+    "is being delivered or may already have been posted, so it is too late to cancel",
   sent: "already went off",
   cancelled: "was already cancelled",
   failed: "already failed to deliver",
@@ -476,7 +475,8 @@ export async function cancelReminder(
       id: reminderId,
       guildId,
       status: "pending",
-      $and: [mineOrAimedAtMe(userId), unclaimed(nowMs)],
+      sendStartedAt: null,
+      ...mineOrAimedAtMe(userId),
     },
     {
       $set: {
@@ -673,22 +673,12 @@ async function fetchChannel(guild: Guild, channelId: string) {
 }
 
 /**
- * Whether only the channel's history can tell if an earlier attempt posted
- * the reminder. Sooner after it, a second send with its nonce settles that.
- */
-function needsHistory(reminder: ReminderDocument, nowMs: number): boolean {
-  const { sendStartedAt } = reminder;
-  return !!sendStartedAt && nowMs - sendStartedAt.getTime() >= NONCE_HOLDS_MS;
-}
-
-/**
  * Where to post, or why this reminder can never be delivered. Throws when
  * Discord could not be asked: that says nothing about the channel.
  */
 async function resolveDeliveryChannel(
   client: Client,
   reminder: ReminderDocument,
-  nowMs: number,
 ): Promise<GuildTextBasedChannel | string> {
   const guild = client.guilds.cache.get(reminder.guildId);
   if (!guild) return "Lupos is no longer in that server.";
@@ -710,7 +700,7 @@ async function resolveDeliveryChannel(
   }
   // Without it Discord lists no messages, which looks like none was posted.
   if (
-    needsHistory(reminder, nowMs) &&
+    reminder.sendStartedAt &&
     !permissions.has(PermissionFlagsBits.ReadMessageHistory)
   ) {
     return "Lupos could not check whether it was already posted.";
@@ -718,7 +708,11 @@ async function resolveDeliveryChannel(
   return channel;
 }
 
-/** Discord answers a second send of the same nonce with the first post. */
+/**
+ * Discord answers a second send of the same nonce with the first post, but
+ * only for a few minutes, and a send can wait longer than that for its turn.
+ * It guards the send; what an earlier one did, the history tells.
+ */
 function nonceOf(reminder: ReminderDocument): string {
   return `reminder-${reminder.id}`;
 }
@@ -829,7 +823,7 @@ async function postOnce(
   clock: () => number,
 ): Promise<ReminderPost | null> {
   const { sendStartedAt } = reminder;
-  if (sendStartedAt && needsHistory(reminder, clock())) {
+  if (sendStartedAt) {
     const post = await findEarlierPost(
       client,
       channel,
@@ -840,7 +834,7 @@ async function postOnce(
   }
   const nowMs = clock();
   const isOurs = await keepClaim(reminder, nowMs, {
-    sendStartedAt: sendStartedAt ?? new Date(nowMs),
+    sendStartedAt: new Date(nowMs),
   });
   return isOurs ? sendWhileClaimed(channel, reminder, clock) : null;
 }
@@ -851,10 +845,10 @@ async function deliverReminder(
   reminder: ReminderDocument,
   clock: () => number,
 ): Promise<keyof DeliverySummary | null> {
-  let target: GuildTextBasedChannel | string;
+  let target: GuildTextBasedChannel | string | undefined;
   let post: ReminderPost | null = null;
   try {
-    target = await resolveDeliveryChannel(client, reminder, clock());
+    target = await resolveDeliveryChannel(client, reminder);
     if (typeof target !== "string") {
       post = await postOnce(client, target, reminder, clock);
     }
@@ -867,14 +861,18 @@ async function deliverReminder(
     ) {
       return markFailed(reminder, reason, clock());
     }
-    // Transient — release the claim; the next tick tries again. A refusal
-    // settles this attempt's send, not that of an earlier one.
-    const isUnposted = isRefusal(error) && !reminder.sendStartedAt;
+    // Transient — release the claim; the next tick tries again. With the
+    // channel in hand, only the send itself can have been refused.
+    const isUnposted = target !== undefined && isRefusal(error);
     await collection().updateOne(
       { id: reminder.id, claimToken: reminder.claimToken },
       {
-        $set: { claimedAt: null, claimToken: null, lastError: reason },
-        ...(isUnposted ? { $unset: { sendStartedAt: "" } } : {}),
+        $set: {
+          claimedAt: null,
+          claimToken: null,
+          lastError: reason,
+          ...(isUnposted ? { sendStartedAt: null } : {}),
+        },
       },
     );
     console.warn(

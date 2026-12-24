@@ -138,6 +138,11 @@ function deliverAt(
   return deliver(asClient(scene.client));
 }
 
+const cancel = (id: string) =>
+  runAgentAction("cancel", () =>
+    cancelReminder(conversationBody({ reminderId: id })),
+  );
+
 /** The delivery of a process that remembers nothing of the one before. */
 async function restarted() {
   vi.resetModules();
@@ -169,18 +174,53 @@ describe("deliverDueReminders after an attempt without an answer", () => {
     });
   });
 
-  it("leaves it to the nonce while Discord still knows it", async () => {
+  it("does not post again though a retry would wait out the nonce", async () => {
     const scene = makeScene();
     await scheduleDue(scene);
+    const { posts, accept } = rememberPosts(scene);
+    scene.channel.send
+      .mockImplementationOnce(async (payload) => {
+        await accept(payload);
+        throw lostAnswer();
+      })
+      .mockImplementationOnce(async (payload) => {
+        vi.setSystemTime(NOW + 10 * MINUTE);
+        return accept(payload);
+      });
+    await deliverAt(scene, 2);
+    expect(await deliverAt(scene, 2.5)).toMatchObject({ sent: 1 });
+    expect(posts).toHaveLength(1);
+  });
+
+  it("cannot be cancelled while it may already have been posted", async () => {
+    const scene = makeScene();
+    const id = await scheduleDue(scene);
     const { posts, accept } = rememberPosts(scene);
     scene.channel.send.mockImplementationOnce(async (payload) => {
       await accept(payload);
       throw lostAnswer();
     });
     await deliverAt(scene, 2);
+    const refused = await cancel(id);
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toBe(
+      "That reminder is being delivered or may already have been posted, so it is too late to cancel.",
+    );
     expect(await deliverAt(scene, 2.5)).toMatchObject({ sent: 1 });
     expect(posts).toHaveLength(1);
-    expect(scene.channel.messages.fetch).not.toHaveBeenCalled();
+  });
+
+  it("can be cancelled once Discord refused it, and an earlier send left nothing", async () => {
+    const scene = makeScene();
+    const id = await scheduleDue(scene);
+    rememberPosts(scene);
+    scene.channel.send
+      .mockRejectedValueOnce(lostAnswer())
+      .mockRejectedValueOnce(refusal(20028, 429));
+    await deliverAt(scene, 2);
+    expect((await cancel(id)).status).toBe(409);
+    await deliverAt(scene, 2.5);
+    expect((await cancel(id)).status).toBe(200);
   });
 
   it("does not post again after a restart what was never stored as sent", async () => {
@@ -263,18 +303,22 @@ describe("deliverDueReminders after an attempt without an answer", () => {
     expect(posts).toHaveLength(1);
   });
 
-  it("still doubts an earlier send when Discord refuses the next one", async () => {
+  it("still doubts an earlier send when Discord refuses to look up the channel", async () => {
     const scene = makeScene();
     await scheduleDue(scene);
     const { posts, accept } = rememberPosts(scene);
-    scene.channel.send
-      .mockImplementationOnce(async (payload) => {
-        await accept(payload);
-        throw lostAnswer();
-      })
-      .mockRejectedValueOnce(refusal(20028, 429));
+    scene.channel.send.mockImplementationOnce(async (payload) => {
+      await accept(payload);
+      throw lostAnswer();
+    });
     await deliverAt(scene, 2);
-    await deliverAt(scene, 2.5);
+    const { channels } = scene.guild;
+    const channel = channels.cache.get(CHANNEL_ID)!;
+    channels.cache.delete(CHANNEL_ID);
+    channels.fetch
+      .mockRejectedValueOnce(refusal(20028, 429))
+      .mockResolvedValue(channel);
+    expect(await deliverAt(scene, 2.5)).toMatchObject({ retrying: 1 });
     expect(await deliverAt(scene, 10)).toMatchObject({ sent: 1 });
     expect(posts).toHaveLength(1);
   });
@@ -297,11 +341,6 @@ describe("deliverDueReminders after an attempt without an answer", () => {
 });
 
 describe("deliverDueReminders when Discord is slow", () => {
-  const cancel = (id: string) =>
-    runAgentAction("cancel", () =>
-      cancelReminder(conversationBody({ reminderId: id })),
-    );
-
   it("keeps the last of a slow batch from being cancelled mid-send", async () => {
     const scene = makeScene();
     await scheduleDue(scene, "first");
