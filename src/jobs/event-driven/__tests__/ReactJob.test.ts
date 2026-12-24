@@ -109,6 +109,22 @@ describe("ReactJob", () => {
     expect(scene.holders(FLAG)).toEqual([]);
   });
 
+  it("gives the role again to someone who reacts while it is being taken", async () => {
+    const scene = makeFakeGuild({ people: [{ id: "1" }], roleIds: [FLAG] });
+    await react(scene, "1");
+    vi.advanceTimersByTime(31 * MINUTE);
+    const takeRole = scene.removeRole.getMockImplementation()!;
+    scene.removeRole.mockImplementationOnce(async (request) => {
+      await react(scene, "1");
+      return takeRole(request);
+    });
+    await job.clearReactors(scene.client);
+    expect(scene.holders(FLAG)).toEqual(["1"]);
+    vi.advanceTimersByTime(31 * MINUTE);
+    await job.clearReactors(scene.client);
+    expect(scene.holders(FLAG)).toEqual([]);
+  });
+
   it("goes on to the next member, and is still scheduled, when Discord fails", async () => {
     const scene = makeFakeGuild({
       people: [

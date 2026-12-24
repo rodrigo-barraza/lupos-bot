@@ -329,7 +329,12 @@ export async function createReminder(
   assertBotCan(
     channel,
     bot,
-    [PermissionFlagsBits.ViewChannel, sendPermissionFor(channel)],
+    [
+      PermissionFlagsBits.ViewChannel,
+      sendPermissionFor(channel),
+      // How a delivery without an answer finds out whether it was posted.
+      PermissionFlagsBits.ReadMessageHistory,
+    ],
     "post reminders",
   );
   assertClean([text]);

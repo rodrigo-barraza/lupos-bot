@@ -73,7 +73,9 @@ export async function clearReactors(client: Client): Promise<void> {
     // Asked per member, not once for all: someone may react during the sweep.
     if (isRecent(userId)) continue;
     const change = await flagHolders.remove(guild, userId);
-    if (change !== "failed") lastFlagAt.delete(userId);
+    // Someone who reacted during the removal may have lost the new role.
+    if (isRecent(userId)) await flagHolders.add(guild, userId);
+    else if (change !== "failed") lastFlagAt.delete(userId);
   }
   // Before the whole list was read, someone missing from it may well wear
   // the role, and without their time they would get another half hour.

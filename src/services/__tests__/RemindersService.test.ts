@@ -17,6 +17,7 @@ import {
   MEMBER_FLAGS,
   REQUESTER_ID,
   STRANGER_ID,
+  SendMessages,
   ViewChannel,
   asClient,
   conversationBody,
@@ -192,6 +193,12 @@ describe("createReminder", () => {
     const botMuted = await schedule(makeScene({ botFlags: [ViewChannel] }));
     expect(botMuted.status).toBe(403);
     expect(botMuted.body.error).toMatch(/Lupos doesn't have permission to post reminders/);
+  });
+
+  it("takes no reminder for a channel where Lupos could not check that it was posted", async () => {
+    const unread = await schedule(makeScene({ botFlags: [ViewChannel, SendMessages] }));
+    expect(unread.status).toBe(403);
+    expect(reminders().documents).toHaveLength(0);
   });
 
   it("caps pending reminders at 5 per user per guild", async () => {
