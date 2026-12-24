@@ -27,12 +27,12 @@ for (const [key, value] of Object.entries(secrets)) {
 }
 
 // Now import config (relies on process.env being populated)
-import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
 import {
   BodyTooLargeError,
   guardedFetch,
   readCapped,
 } from "#root/utilities/GuardedFetch.ts";
+import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
 const { default: MinioWrapper } = await import("../wrappers/MinioWrapper.ts");
 
 // ─── CLI args ───────────────────────────────────────────────────
