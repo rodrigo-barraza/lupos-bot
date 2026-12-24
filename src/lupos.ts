@@ -3,6 +3,7 @@
 // Environment setup
 process.env.NODE_NO_WARNINGS = "stream/web";
 
+import { mode } from "./botMode.ts";
 import config, { validateConfig } from "./config.ts";
 import { createCorsMiddleware } from "./middleware/corsAllowlist.ts";
 import { createApiAuthMiddleware } from "./middleware/apiAuth.ts";
@@ -32,7 +33,6 @@ try {
 let httpServer: import("node:http").Server | null = null;
 
 const args = process.argv.slice(2);
-const mode = args.find((arg: string) => arg.startsWith("mode="))?.split("=")[1];
 const channelIdsArg = args
   .find((arg: string) => arg.startsWith("channels="))
   ?.split("=")[1];
