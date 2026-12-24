@@ -20,7 +20,7 @@ vi.mock("#root/services/MongoService.ts", () => ({
 const { default: MessageArchive } = await import("../MessageArchive.ts");
 const archiveWrites = await import("../ArchiveWrites.ts");
 const scrape = vi.spyOn(MessageArchive, "fetchAndSaveAllServerMessages");
-const WHOLE = { totalErrors: 0, channelsClosed: 0 };
+const WHOLE = { totalErrors: 0, closedChannelIds: [], foundChannelIds: [] };
 
 const guilds = new Map<string, { name: string; available: boolean }>();
 const client = { guilds: { cache: guilds } } as never;
@@ -81,13 +81,35 @@ describe("rescrape:channels", () => {
   it("counts a server that is down, unknown, or closed where it was asked to read", async () => {
     guilds.set("1", { name: "first", available: false });
     scrape
-      .mockResolvedValueOnce({ ...WHOLE, channelsClosed: 1 } as never)
+      .mockResolvedValueOnce({
+        ...WHOLE,
+        closedChannelIds: ["general"],
+        foundChannelIds: ["general"],
+      } as never)
       .mockResolvedValueOnce(undefined);
     await rescrape({ guildIds: ["1", "2", "3"], channelIds: ["general"] });
     expect(reported()).toContain('"first" (1): Discord has it down');
-    expect(reported()).toContain('"second" (2): 1 channel(s) closed');
+    expect(reported()).toContain('"second" (2): closed to the bot: general');
     expect(reported()).toContain('"3" (3): the bot is not in it');
     expect(exit).toHaveBeenCalledWith(1);
+  });
+
+  it("names the channels it was asked for that no server has, and exits 1", async () => {
+    scrape
+      .mockResolvedValueOnce({ ...WHOLE, foundChannelIds: ["11"] } as never)
+      .mockResolvedValueOnce({ ...WHOLE, foundChannelIds: ["22"] } as never);
+    await rescrape({ channelIds: ["11", "22"] });
+    expect(exit).toHaveBeenLastCalledWith(0);
+
+    vi.resetModules();
+    scrape.mockResolvedValueOnce({
+      ...WHOLE,
+      foundChannelIds: ["11"],
+    } as never);
+    await rescrape({ channelIds: ["11", "33"] });
+    expect(reported()).toContain("channel 33: no server read has it");
+    expect(reported()).not.toContain("channel 11");
+    expect(exit).toHaveBeenLastCalledWith(1);
   });
 
   it("lets a live write land before the database is closed", async () => {

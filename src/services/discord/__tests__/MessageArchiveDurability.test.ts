@@ -202,11 +202,26 @@ describe("a backfill", () => {
     await run();
     expect(fetch).not.toHaveBeenCalled();
     expect(checkpoint()).toBeUndefined();
-    expect(result).toMatchObject({ channelsClosed: 1, retryableErrors: 0 });
+    expect(result).toMatchObject({
+      closedChannelIds: ["general"],
+      retryableErrors: 0,
+    });
     const named = vi
       .mocked(console.warn)
       .mock.calls.filter(([line]) => String(line).includes("is closed to"));
     expect(named).toHaveLength(1);
+  });
+
+  it("names a channel whose history is refused as closed", async () => {
+    const { run, fetch } = backfill();
+    fetch.mockRejectedValueOnce(
+      Object.assign(new Error("Missing Access"), { status: 403 }),
+    );
+    expect(await run()).toMatchObject({
+      closedChannelIds: ["general"],
+      totalErrors: 1,
+      retryableErrors: 0,
+    });
   });
 
   it("reads again what a checkpoint of the earlier scraper called completed", async () => {

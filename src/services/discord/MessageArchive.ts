@@ -433,11 +433,15 @@ const MessageArchive = {
       channels ??
       (await archivableChannels(guild, limitDate, () => unlisted++));
 
+    /** Of the channels asked for by id, the ones this server has. */
+    let foundChannelIds: string[] = [];
+
     // Filter by specific channel IDs if provided (takes precedence)
     if (channelIds && Array.isArray(channelIds) && channelIds.length > 0) {
       textChannels = textChannels.filter((channel) =>
         channelIds.includes(channel.id),
       );
+      foundChannelIds = [...textChannels.keys()];
       console.log(
         `[CHANNELS] Filtering to ${channelIds.length} specific channel(s) — ${textChannels.size} matched`,
       );
@@ -477,10 +481,12 @@ const MessageArchive = {
     }
 
     const openChannels = textChannels.filter(canReadHistory);
-    const channelsClosed = textChannels.size - openChannels.size;
+    const closedChannelIds = new Set(
+      textChannels.keys().filter((id) => !openChannels.has(id)),
+    );
 
     console.log(
-      `[CHANNELS] ${openChannels.size} channel(s) and thread(s) to process, ${channelsClosed} closed to the bot`,
+      `[CHANNELS] ${openChannels.size} channel(s) and thread(s) to process, ${closedChannelIds.size} closed to the bot`,
     );
 
     // ── Statistics ──────────────────────────────────────────────────
@@ -520,6 +526,12 @@ const MessageArchive = {
       DISCORD_USERS.owner, // Rodrigo
       "1198099566088699904", // Lupos (bot)
     ];
+
+    /** A page is lost; a channel that refused it is closed to the bot. */
+    const losePageOf = (channel: TextChannel, error: unknown) => {
+      if (isAccessRefused(error)) closedChannelIds.add(channel.id);
+      return lostPage(error);
+    };
 
     // ── Process a single channel ────────────────────────────────────
     const processChannel = async (channel: TextChannel, live: LiveWrites) => {
@@ -687,7 +699,7 @@ const MessageArchive = {
           console.error(
             `  [ERROR] Failed to fetch messages from #${channel.name}: ${errorMessage(fetchError)}`,
           );
-          countBatch(lostPage(fetchError));
+          countBatch(losePageOf(channel, fetchError));
           hasMoreMessages = false;
         }
       }
@@ -826,7 +838,8 @@ const MessageArchive = {
       guildId,
       guildName: guild.name,
       channelsProcessed,
-      channelsClosed,
+      closedChannelIds: [...closedChannelIds],
+      foundChannelIds,
       totalMessagesSaved,
       totalDuplicates,
       totalErrors,
