@@ -179,7 +179,12 @@ function mediaKind(attachment: Attachment): "image" | LinkedKind {
   return kind === "image" && isSpoiler ? "spoiler" : (kind ?? "file");
 }
 
-function collectMedia(source: MediaSource, sourceUrl: string): CardMedia {
+/** What is attached to this message, and the pictures of its embeds. */
+function collectMedia(
+  source: MediaSource,
+  sourceUrl: string,
+  embedded: string[],
+): CardMedia {
   const pictures: string[] = [];
   const links: string[] = [];
   const counts = { spoiler: 0, video: 0, audio: 0, file: 0 };
@@ -193,6 +198,7 @@ function collectMedia(source: MediaSource, sourceUrl: string): CardMedia {
     if (sticker.format !== StickerFormatType.Lottie) pictures.push(sticker.url);
     else links.push(`Sticker: ${escapeMarkdown(sticker.name)}`);
   }
+  pictures.push(...embedded);
   for (const kind of Object.keys(LINK_LABELS) as LinkedKind[]) {
     const [one, many] = LINK_LABELS[kind];
     const count = counts[kind];
@@ -339,13 +345,17 @@ function describePoll({ poll }: Written): string {
 }
 
 /**
- * The embeds that are part of what was said. Only bots write those: below a
- * member's own words an embed is a preview of their link, as is any embed of
- * another type than "rich".
+ * The embeds that are part of what was said. Only bots write those, always of
+ * type "rich": below a member's own words an embed is a preview of their link.
+ * A forward does not say whose words it carries, but a preview has the address
+ * that stands in them.
  */
 function writtenEmbeds({ author, content, embeds }: Written): Embed[] {
-  if (content && !author?.bot) return [];
-  return embeds.filter(({ data }) => (data.type ?? "rich") === "rich");
+  if (content && author && !author.bot) return [];
+  return embeds.filter(({ data, url }) => {
+    const isPreview = !author && url && content?.includes(url);
+    return (data.type ?? "rich") === "rich" && !isPreview;
+  });
 }
 
 function describeEmbeds(written: Written): string {
@@ -385,13 +395,10 @@ export function showsSomething(message: Message): boolean {
 /** The message's own media, or, when it has none, the quoted message's. */
 function cardMedia(parts: HighlightCardParts): CardMedia {
   const { message, quote, tenorImage } = parts;
-  const own = collectMedia(message, message.url);
-  own.pictures.push(...embedPictures(message));
+  const own = collectMedia(message, message.url, embedPictures(message));
   if (own.pictures.length === 0 && tenorImage) own.pictures.push(tenorImage);
   if (own.pictures.length > 0 || own.links.length > 0 || !quote) return own;
-  const quoted = collectMedia(quote, quote.url);
-  quoted.pictures.push(...quote.embedPictures);
-  return quoted;
+  return collectMedia(quote, quote.url, quote.embedPictures);
 }
 
 function buildEmbeds(parts: HighlightCardParts): EmbedBuilder[] {

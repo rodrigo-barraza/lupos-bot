@@ -482,11 +482,12 @@ describe("sizeWords", () => {
   });
 
   it("keeps a long word narrower than the picture", () => {
-    const [size] = sizes([
+    const [{ text, size }] = sizeWords([
       { text: "a".repeat(34), value: 9 },
       { text: "short", value: 1 },
     ]);
-    expect(size * 34 * 0.6).toBeLessThan(1200);
+    expect(size * text.length * 0.6).toBeLessThan(1200);
+    expect(text).toMatch(/^a{20,}…$/);
   });
 
   it.each([
@@ -504,12 +505,12 @@ describe("sizeWords", () => {
     expect(least).toBeGreaterThanOrEqual(42);
   });
 
-  it.each([12, 14, 20])(
+  it.each([12, 14, 20, 41, 60])(
     "draws words used more visibly larger, %d letters each",
     (letters) => {
       const drawn = sizes(
         Array.from({ length: 40 }, (_, index) => ({
-          text: String(index).padStart(letters, "a"),
+          text: String(index).padEnd(letters, "a"),
           value: 400 - index * 10,
         })),
       );

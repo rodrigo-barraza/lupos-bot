@@ -236,6 +236,7 @@ export function media(...files: [name: string, contentType?: string][]) {
 }
 
 export const emptyMedia = () => ({
+  embeds: [],
   attachments: media(),
   stickers: new Collection<string, object>(),
   messageSnapshots: new Collection<string, object>(),
@@ -257,7 +258,6 @@ export function makeReacted(reactions: FakeReaction[], overrides: object = {}) {
     createdTimestamp: 1_700_000_000_000,
     reference: null,
     system: false,
-    embeds: [],
     ...emptyMedia(),
     reactions: {
       cache: new Collection(reactions.map((r, i) => [String(i), react(r)])),

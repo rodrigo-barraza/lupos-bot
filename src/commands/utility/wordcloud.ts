@@ -32,6 +32,8 @@ const SMALLEST_WORD = 42;
 const LARGEST_WORD = 180;
 /** At least this large, or words used more would not stand out. */
 const LEAST_LARGEST_WORD = 66;
+/** In multiples of its font size: as wide as fits the picture that large. */
+const WIDEST_WORD = (WIDTH * 0.85) / LEAST_LARGEST_WORD;
 /** Few enough to be read at a glance, and to be drawn large. */
 const DRAWN_WORDS = 40;
 /** How much of the picture the words may cover, or some would not fit. */
@@ -155,6 +157,14 @@ function widthOf(text: string): number {
   );
 }
 
+/** A word cut short where it could not be drawn both whole and large. */
+function shortened(text: string): string {
+  if (widthOf(text) <= WIDEST_WORD) return text;
+  const letters = [...text];
+  while (widthOf(letters.join("")) > WIDEST_WORD - 1) letters.pop();
+  return `${letters.join("")}…`;
+}
+
 /** Every word at its size, when the largest is drawn as large as this. */
 function sizeUpTo(largest: number, words: WordFrequency[]) {
   const roots = words.map(({ value }) => Math.sqrt(value));
@@ -162,10 +172,11 @@ function sizeUpTo(largest: number, words: WordFrequency[]) {
   const range = Math.max(...roots) - least;
   return words.map((word, index) => {
     const share = range === 0 ? 0.5 : (roots[index] - least) / range;
-    const size = SMALLEST_WORD + (largest - SMALLEST_WORD) * share;
-    // One very long word is drawn smaller than the smallest, or not at all.
-    const widest = (WIDTH * 0.85) / widthOf(word.text);
-    return { ...word, size: Math.min(size, widest) };
+    const text = shortened(word.text);
+    // A long word has less room to grow in, and still grows with its count.
+    const top = Math.min(largest, (WIDTH * 0.85) / widthOf(text));
+    const size = SMALLEST_WORD + (top - SMALLEST_WORD) * share;
+    return { ...word, text, size };
   });
 }
 

@@ -12,6 +12,7 @@ import {
   channel,
   client,
   edited,
+  emptyMedia,
   highlights,
   knows,
   makeReacted,
@@ -138,10 +139,21 @@ describe("refilling #highlights", () => {
     expect(edited()[0].description).toBe("look at this");
   });
 
-  it("shows a forwarded embed", async () => {
+  const tweet = embedded({
+    type: EmbedType.Rich,
+    url: "https://x.test/1",
+    description: "A post",
+  });
+  const link = "Look: https://x.test/1";
+
+  it.each([
+    ["an embed on its own", "", [results], said],
+    ["an embed below its text", "Raid team", [results], `Raid team\n${said}`],
+    ["no preview of a link", link, [tweet], link],
+  ])("shows of a forward %s", async (_name, content, embeds, text) => {
     const snapshot = {
-      ...{ content: "", embeds: [results], poll: null },
-      ...{ attachments: media(), stickers: new Collection() },
+      ...emptyMedia(),
+      ...{ content, embeds, poll: null, author: null },
     };
     holding({
       content: "",
@@ -150,8 +162,21 @@ describe("refilling #highlights", () => {
     });
     await refill(true);
     const [card] = edited();
-    expect(card.description).toBe(`-# Forwarded\n${said}`);
-    expect(card.image?.url).toBe("https://cdn.test/kill.png");
+    expect(card.description).toBe(`-# Forwarded\n${text}`);
+    expect(card.image?.url).toBe(embeds[0].image?.url);
+  });
+
+  it("counts the pictures of embeds among those it has no room for", async () => {
+    const picture = (name: string) =>
+      embedded({ image: { url: `https://cdn.test/${name}.png` } });
+    holding({
+      author: bot,
+      attachments: media(["1.png", "image/png"]),
+      embeds: ["2", "3", "4", "5"].map(picture),
+    });
+    await refill(true);
+    expect(edited()).toHaveLength(4);
+    expect(edited()[0].fields?.[0].value).toContain("See all 5 pictures");
   });
 
   it("goes by who may read the channel at that moment", async () => {
