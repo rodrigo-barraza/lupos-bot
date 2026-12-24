@@ -310,16 +310,22 @@ export async function getHeistCooldownRemaining(
   guildId: string,
 ): Promise<number> {
   const db = getMongoDb();
+  // In this order: settling a heist takes its ending away and writes its
+  // history in one go, so an ending already gone is in the history by now.
+  const unsettled = await db
+    .collection<HeistSnapshot>(ACTIVE_HEISTS_COLLECTION)
+    .find({ guildId, ending: { $exists: true } })
+    .toArray();
   const [last] = await db
     .collection(HEIST_HISTORY_COLLECTION)
     .find({ guildId })
     .sort({ endedAt: -1 })
     .limit(1)
     .toArray();
-  const unsettled = await db
-    .collection<HeistSnapshot>(ACTIVE_HEISTS_COLLECTION)
-    .findOne({ guildId, ending: { $exists: true } });
-  const endedAt = unsettled?.ending?.record.endedAt ?? last?.endedAt ?? 0;
+  const endedAt = Math.max(
+    last?.endedAt ?? 0,
+    ...unsettled.map(({ ending }) => ending?.record.endedAt ?? 0),
+  );
   return Math.max(0, HEIST_COOLDOWN_MS - (Date.now() - endedAt));
 }
 

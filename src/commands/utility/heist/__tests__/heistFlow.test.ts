@@ -33,7 +33,8 @@ vi.mock(
 );
 
 const { executeHeist } = await import("../heistGame.ts");
-const { recoverHeists } = await import("../heistPersistence.ts");
+const { getHeistCooldownRemaining, recoverHeists } =
+  await import("../heistPersistence.ts");
 const { settleGold } = await import("../../gold/settlement.ts");
 
 const MINUTE = 60_000;
@@ -106,6 +107,9 @@ async function playStage(success: boolean) {
 async function playAll(...successes: boolean[]) {
   for (const success of successes) await playStage(success);
 }
+
+const restart = () =>
+  settleGold("interrupted heists", () => recoverHeists(guild.asClient()));
 
 beforeEach(() => {
   ({ guild, alice, bob, carol } = startOver());
@@ -351,9 +355,38 @@ describe("the time between two heists", () => {
     collection("GoldWallets").fail("findOneAndUpdate");
     await playStage(true);
     vi.clearAllTimers();
-    const { getHeistCooldownRemaining } =
-      await import("../heistPersistence.ts");
     expect(await getHeistCooldownRemaining(guild.id)).toBeGreaterThan(0);
+  });
+
+  it("runs from a heist that is settled while it is looked up", async () => {
+    await playBeforeRestart(async () => {
+      await job();
+      await playAll(true, true);
+      collection("GoldWallets").fail("findOneAndUpdate");
+      await playStage(true);
+    });
+    vi.setSystemTime(snapshots()[0].ending.record.endedAt + MINUTE);
+    // The recovery gets through right after the first of the two reads.
+    let isSettled = false;
+    for (const name of ["LuposActiveHeists", "LuposHeistHistory"]) {
+      const store = collection(name);
+      const find = store.find.bind(store);
+      vi.spyOn(store, "find").mockImplementation((filter) => {
+        const cursor = find(filter);
+        const { toArray } = cursor;
+        cursor.toArray = async () => {
+          const found = await toArray();
+          if (!isSettled) {
+            isSettled = true;
+            await restart();
+          }
+          return found;
+        };
+        return cursor;
+      });
+    }
+    expect(await getHeistCooldownRemaining(guild.id)).toBeGreaterThan(0);
+    expect(history()).toHaveLength(1);
   });
 
   it("opens no lobby when nobody can say how long it has been", async () => {
@@ -380,12 +413,17 @@ describe("a mauled crew", () => {
       /a minute of their dignity.*\n.*ransom/,
     );
   });
+
+  it("is offered one only for those the game timed out", async () => {
+    await job();
+    alice.timeOutByModerator(60 * MINUTE);
+    await playAll(false, false, false);
+    expect(lastPosted().content).toContain("/gold ransom <@12> out.");
+    expect(lastPosted().content).not.toContain("a minute of");
+  });
 });
 
 describe("after a restart", () => {
-  const restart = () =>
-    settleGold("interrupted heists", () => recoverHeists(guild.asClient()));
-
   it("returns the stakes of an unfinished heist", async () => {
     await playBeforeRestart(job);
     await restart();

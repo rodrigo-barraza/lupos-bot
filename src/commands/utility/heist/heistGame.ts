@@ -856,18 +856,19 @@ function describeScore(
   );
 }
 
-/** `mauled`: whether the wolf's timeout stands for anyone on the crew. */
+/** `mauled`: whom of the crew the wolf's timeout stands for. */
 function describeBust(
   state: HeistState,
   outcome: HeistOutcome,
   payout: HeistPayout | null,
-  mauled: boolean,
+  mauled: string[],
 ) {
   const forfeited = formatGold(state.buyin * state.crew.length);
+  const captives = mauled.map((userId) => `<@${userId}>`).join(", ");
   const bust = outcome.mauled
-    ? `🩸 **MAULED.** The wolf was awake the whole time. He takes the crew's stakes (**${forfeited}**)${mauled ? " and a minute of their dignity" : ""}.\n` +
-      (mauled
-        ? `-# 💰 Anyone can /gold ransom them out. The wolf finds this funny.\n`
+    ? `🩸 **MAULED.** The wolf was awake the whole time. He takes the crew's stakes (**${forfeited}**)${mauled.length === state.crew.length ? " and a minute of their dignity" : ""}.\n` +
+      (captives
+        ? `-# 💰 Anyone can /gold ransom ${captives} out. The wolf finds this funny.\n`
         : "")
     : `🚨 **BUSTED!** One slip too many — the crew scatters empty-handed and the wolf keeps the stakes (**${forfeited}**).\n`;
   return payout
@@ -875,9 +876,9 @@ function describeBust(
     : bust + SETTLEMENT_PENDING;
 }
 
-/** Times the crew out. Resolves with whether it stands for any of them. */
-async function maulCrew(guild: Guild, state: HeistState): Promise<boolean> {
-  let mauled = false;
+/** Times the crew out. Resolves with those the timeout now stands for. */
+async function maulCrew(guild: Guild, state: HeistState): Promise<string[]> {
+  const mauled: string[] = [];
   for (const { userId } of state.crew) {
     const member = await guild.members.fetch(userId).catch(() => null);
     if (!member) continue;
@@ -886,7 +887,7 @@ async function maulCrew(guild: Guild, state: HeistState): Promise<boolean> {
       MAULED_TIMEOUT_MS,
       "Mauled by the wolf guarding his hoard (failed heist)",
     );
-    mauled ||= ok;
+    if (ok) mauled.push(userId);
   }
   return mauled;
 }
@@ -905,7 +906,7 @@ async function finishHeist(
   const payout = await settleHeist(heistId, state, outcome, wolfId, () =>
     releaseGuild(heistId, state.guildId),
   );
-  const mauled = outcome.mauled && (await maulCrew(guild, state));
+  const mauled = outcome.mauled ? await maulCrew(guild, state) : [];
 
   const recap = state.stageResults
     .map(
