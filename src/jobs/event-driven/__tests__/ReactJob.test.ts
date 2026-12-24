@@ -65,11 +65,33 @@ describe("ReactJob", () => {
     expect(scene.holders(FLAG)).toEqual([]);
   });
 
-  it("takes the role from a forgotten holder who is not in memory", async () => {
+  it("takes the role from a forgotten holder half an hour after noticing them", async () => {
     const scene = makeFakeGuild({
       people: [{ id: "1", roleIds: [FLAG] }],
       roleIds: [FLAG],
     });
+    await job.clearReactors(scene.client, mongo);
+    expect(scene.holders(FLAG)).toEqual(["1"]);
+    vi.advanceTimersByTime(20 * MINUTE);
+    await restart(); // the half hour does not start over
+    await job.clearReactors(scene.client, mongo);
+    vi.advanceTimersByTime(11 * MINUTE);
+    await job.clearReactors(scene.client, mongo);
+    expect(scene.holders(FLAG)).toEqual([]);
+  });
+
+  it("leaves a new role alone when a restart follows its failed write at once", async () => {
+    const scene = makeFakeGuild({ people: [{ id: "1" }], roleIds: [FLAG] });
+    vi.spyOn(db.collection("BotState"), "updateOne").mockRejectedValueOnce(
+      new Error("mongo down"),
+    );
+    await react(scene, "1");
+    await restart();
+    await job.clearReactors(scene.client, mongo);
+    vi.advanceTimersByTime(29 * MINUTE);
+    await job.clearReactors(scene.client, mongo);
+    expect(scene.holders(FLAG)).toEqual(["1"]);
+    vi.advanceTimersByTime(2 * MINUTE);
     await job.clearReactors(scene.client, mongo);
     expect(scene.holders(FLAG)).toEqual([]);
   });
@@ -136,7 +158,7 @@ describe("ReactJob", () => {
     });
     scene.removeRole.mockRejectedValueOnce(networkError());
     await job.default.startJob(scene.client, mongo);
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(31 * MINUTE);
     expect(scene.holders(FLAG)).toEqual(["1"]);
     await vi.advanceTimersByTimeAsync(MINUTE);
     expect(scene.holders(FLAG)).toEqual([]);

@@ -32,6 +32,12 @@ const lastFlagAt = new Map<string, number>();
 const unstored = new Map<string, number>();
 let isRestored = false;
 
+function noteFlag(userId: string) {
+  const now = Date.now();
+  lastFlagAt.set(userId, now);
+  unstored.set(userId, now);
+}
+
 function stateCollection(mongo: MongoClient) {
   return mongo.db(MONGO_DB_NAME).collection<FlagStateDocument>("BotState");
 }
@@ -112,17 +118,18 @@ async function generateReactors(
   if (emojiId !== config.EMOJI_ID_FLAG) return;
   const flag = flagRole(client);
   if (!flag) return;
-  // Noted and stored before the role is given: the sweep takes the role
-  // from any wearer without a recent reaction, and may run in between, or
-  // after a restart.
-  const now = Date.now();
-  lastFlagAt.set(user.id, now);
-  unstored.set(user.id, now);
+  // Noted and stored before the role is given: the sweep goes by these
+  // times, and may run in between, or after a restart.
+  noteFlag(user.id);
   await storeFlags(mongo);
   await flag.flagHolders.add(flag.guild, user.id);
 }
 
-/** Take the flag role from everyone whose last flag is over 30 minutes old. */
+/**
+ * Take the flag role from everyone whose last flag is over 30 minutes old.
+ * A wearer whose time is unknown may have got it a moment ago, with the
+ * database away: their half hour counts from now.
+ */
 export async function clearReactors(
   client: Client,
   mongo: MongoClient,
@@ -130,17 +137,25 @@ export async function clearReactors(
   const flag = flagRole(client);
   if (!flag) return;
   await restoreFlagTimes(mongo);
-  await storeFlags(mongo);
   const isRecent = (userId: string) =>
     (lastFlagAt.get(userId) ?? 0) >= Date.now() - FLAG_ROLE_MS;
 
+  const stillWearing = new Set<string>();
   for (const userId of await flag.flagHolders.current(flag.guild)) {
+    if (!lastFlagAt.has(userId)) noteFlag(userId);
     // Asked per member, not once for all: someone may react during the sweep.
-    if (!isRecent(userId)) await flag.flagHolders.remove(flag.guild, userId);
+    if (isRecent(userId)) continue;
+    const change = await flag.flagHolders.remove(flag.guild, userId);
+    if (change === "failed") stillWearing.add(userId);
   }
+  await storeFlags(mongo);
+  // Whoever could not be relieved of the role keeps their time, or the next
+  // sweep would count another half hour.
   await forgetFlags(
     mongo,
-    [...lastFlagAt.keys()].filter((userId) => !isRecent(userId)),
+    [...lastFlagAt.keys()].filter(
+      (userId) => !isRecent(userId) && !stillWearing.has(userId),
+    ),
   );
 }
 
