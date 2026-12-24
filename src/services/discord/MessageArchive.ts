@@ -285,10 +285,7 @@ const MessageArchive = {
     let unlisted = 0;
     let textChannels =
       channels ??
-      // Channels asked for by id are missed by their id, not by a list.
-      (await archivableChannels(guild, limitDate, () => {
-        if (!channelIds?.length) unlisted++;
-      }));
+      (await archivableChannels(guild, limitDate, () => unlisted++));
 
     /** Of the channels asked for by id, the ones this server has. */
     let foundChannelIds: string[] = [];
@@ -299,6 +296,8 @@ const MessageArchive = {
         channelIds.includes(channel.id),
       );
       foundChannelIds = [...textChannels.keys()];
+      // Nothing is missing when all are there, whatever else was not listed.
+      if (channelIds.every((id) => textChannels.has(id))) unlisted = 0;
       console.log(
         `[CHANNELS] Filtering to ${channelIds.length} specific channel(s) — ${textChannels.size} matched`,
       );

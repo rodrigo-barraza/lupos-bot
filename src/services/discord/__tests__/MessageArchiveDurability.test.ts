@@ -162,6 +162,9 @@ describe("a backfill", () => {
     expect(await run()).toMatchObject({ totalErrors: 1 });
     const asked = { channelIds: ["general"], forceUpdate: true };
     expect(await run(asked)).toMatchObject({ totalErrors: 0 });
+    // One that is not there may be a thread on the list that did not come.
+    const thread = { channelIds: ["general", "thread"], forceUpdate: true };
+    expect(await run(thread)).toMatchObject({ totalErrors: 1 });
     expect(savedIds()).toEqual(["4", "3", "2"]);
   });
 
