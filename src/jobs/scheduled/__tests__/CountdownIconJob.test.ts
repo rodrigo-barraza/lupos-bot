@@ -4,8 +4,8 @@
 // The last midnight before the target uploads a "1" badge; Discord
 // keeps whatever was uploaded last. These pin that reaching the
 // date is an upload of the pristine base icon, and only over the
-// badge itself — across deploys, which is why the badge's hash is in
-// the database.
+// badge itself — across deploys, which is why what went up is in the
+// database — and that an icon the moderators chose is left alone.
 // ============================================================
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -13,7 +13,6 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import sharp from "sharp";
-import { DiscordAPIError } from "discord.js";
 import type { Client } from "discord.js";
 import { createFakeDb } from "#root/services/__tests__/support/fakeMongo.ts";
 
@@ -59,17 +58,32 @@ afterEach(() => {
 const TEST_GUILD_ID = "countdown-icon-job-test-guild";
 const TEST_BASE_ICON = `${TEST_GUILD_ID}-base.png`;
 
-/** What Discord does with an icon: `guild.icon` becomes the picture's hash. */
+const MODERATORS_ICON = "chosen-by-a-moderator";
+
+/**
+ * What Discord does with an icon: `guild.icon` becomes the picture's hash,
+ * and the picture is served from there, encoded anew.
+ */
 function makeGuild() {
+  const pictures = new Map<string, Buffer>();
   const guild = {
     id: TEST_GUILD_ID,
-    icon: "chosen-by-a-moderator",
-    iconURL: () => null,
+    icon: MODERATORS_ICON,
+    iconURL: () => `https://cdn.test/${guild.icon}`,
     setIcon: vi.fn(async (picture: Buffer, _reason: string) => {
       guild.icon = createHash("md5").update(picture).digest("hex");
+      pictures.set(guild.icon, picture);
       return guild;
     }),
   };
+  const cdn = vi.fn(async (url: string) => {
+    const picture =
+      pictures.get(url.split("/").pop()!) ?? (await solidIcon("teal"));
+    return new Response(
+      new Uint8Array(await sharp(picture).resize(128).webp().toBuffer()),
+    );
+  });
+  vi.stubGlobal("fetch", cdn);
   const client = {
     guilds: { cache: new Map([[TEST_GUILD_ID, guild]]) },
   } as unknown as Client;
@@ -79,20 +93,16 @@ function makeGuild() {
     targetDate: TARGET,
     baseIconFilename: TEST_BASE_ICON,
   };
-  return { guild, configuration };
+  return { guild, cdn, configuration };
 }
 
-async function writeTestBaseIcon(): Promise<Buffer> {
-  const buffer = await sharp({
-    create: {
-      width: 32,
-      height: 32,
-      channels: 4,
-      background: { r: 10, g: 20, b: 30, alpha: 1 },
-    },
-  })
+const solidIcon = (background: string) =>
+  sharp({ create: { width: 256, height: 256, channels: 4, background } })
     .png()
     .toBuffer();
+
+async function writeTestBaseIcon(): Promise<Buffer> {
+  const buffer = await solidIcon("rgb(10, 120, 200)");
   fs.writeFileSync(path.join(BASE_ICON_DIR, TEST_BASE_ICON), buffer);
   return buffer;
 }
@@ -119,21 +129,49 @@ describe("CountdownIconJob", () => {
   });
   afterEach(() => {
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
     cleanTestFiles();
   });
 
   /** The day before the target: the guild ends up wearing a "1". */
-  async function lastBadge(duringUpload = () => {}) {
+  async function lastBadge() {
     const baseIcon = await writeTestBaseIcon();
-    const { guild, configuration } = makeGuild();
-    const upload = guild.setIcon.getMockImplementation()!;
-    guild.setIcon.mockImplementationOnce(async (...icon) => {
-      duringUpload();
+    const scene = makeGuild();
+    await updateCountdownIcon(scene.configuration);
+    expect(scene.guild.setIcon.mock.calls[0][1]).toContain(
+      "1 days until 2026-12-24",
+    );
+    return { ...scene, baseIcon, badge: scene.guild.icon };
+  }
+
+  /** The same, but nothing can be recorded once the upload has begun. */
+  async function unrecordedBadge() {
+    const baseIcon = await writeTestBaseIcon();
+    const scene = makeGuild();
+    const upload = scene.guild.setIcon.getMockImplementation()!;
+    scene.guild.setIcon.mockImplementationOnce(async (...icon) => {
+      databaseDown = true;
       return upload(...icon);
     });
-    await updateCountdownIcon(configuration);
-    expect(guild.setIcon.mock.calls[0][1]).toContain("1 days until 2026-12-24");
-    return { baseIcon, guild, configuration, badge: guild.icon };
+    await expect(updateCountdownIcon(scene.configuration)).rejects.toThrow(
+      "mongo down",
+    );
+    databaseDown = false;
+    return { ...scene, baseIcon };
+  }
+
+  /** The last badge gets no further than the bot's own network. */
+  async function badgeThatNeverWentUp() {
+    const baseIcon = await writeTestBaseIcon();
+    const scene = makeGuild();
+    vi.setSystemTime(TARGET.getTime() - 36 * HOUR);
+    await updateCountdownIcon(scene.configuration);
+    vi.setSystemTime(TARGET.getTime() - 12 * HOUR);
+    scene.guild.setIcon.mockRejectedValueOnce(new Error("no network"));
+    await expect(updateCountdownIcon(scene.configuration)).rejects.toThrow(
+      "no network",
+    );
+    return { ...scene, baseIcon };
   }
 
   const hashOf = (picture: Buffer) =>
@@ -162,29 +200,75 @@ describe("CountdownIconJob", () => {
   });
 
   it("restores the base icon though the last badge could not be recorded before a deploy", async () => {
-    const { baseIcon, guild, configuration } = await lastBadge(() => {
-      databaseDown = true;
-    });
-    databaseDown = false;
+    const { baseIcon, guild, configuration } = await unrecordedBadge();
     await deploy();
     vi.setSystemTime(TARGET);
     await updateCountdownIcon(configuration);
     expect(guild.icon).toBe(hashOf(baseIcon));
 
-    guild.icon = "chosen-by-a-moderator";
+    guild.icon = MODERATORS_ICON;
     await deploy();
     await updateCountdownIcon(configuration);
-    expect(guild.icon).toBe("chosen-by-a-moderator");
+    expect(guild.icon).toBe(MODERATORS_ICON);
   });
 
   it("restores the base icon though a later badge never went up", async () => {
-    const { baseIcon, guild, configuration } = await lastBadge();
-    guild.setIcon.mockRejectedValueOnce(new Error("no network"));
-    await expect(updateCountdownIcon(configuration)).rejects.toThrow();
+    const { baseIcon, guild, configuration } = await badgeThatNeverWentUp();
     await deploy();
     vi.setSystemTime(TARGET);
     await updateCountdownIcon(configuration);
     expect(guild.icon).toBe(hashOf(baseIcon));
+  });
+
+  it("leaves the icon a moderator chose after a badge that never went up", async () => {
+    const { guild, configuration } = await badgeThatNeverWentUp();
+    guild.icon = MODERATORS_ICON;
+    await deploy();
+    vi.setSystemTime(TARGET);
+    await updateCountdownIcon(configuration);
+    await updateCountdownIcon(configuration);
+    expect(guild.icon).toBe(MODERATORS_ICON);
+  });
+
+  it("leaves the icon alone while it cannot tell whose it is", async () => {
+    const { baseIcon, guild, cdn, configuration } = await unrecordedBadge();
+    const badge = guild.icon;
+    await deploy();
+    vi.setSystemTime(TARGET);
+    cdn.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await expect(updateCountdownIcon(configuration)).rejects.toThrow("503");
+    expect(guild.icon).toBe(badge);
+    await updateCountdownIcon(configuration);
+    expect(guild.icon).toBe(hashOf(baseIcon));
+  });
+
+  it.each([
+    ["recorded", lastBadge],
+    ["not recorded", unrecordedBadge],
+  ])("puts no badge up again on the day it went up, %s", async (_, start) => {
+    vi.setSystemTime(TARGET.getTime() - 12 * HOUR);
+    const { guild, configuration } = await start();
+    await deploy();
+    await updateCountdownIcon(configuration);
+    guild.icon = MODERATORS_ICON;
+    await deploy();
+    await updateCountdownIcon(configuration);
+    expect(guild.setIcon).toHaveBeenCalledTimes(1);
+    expect(guild.icon).toBe(MODERATORS_ICON);
+  });
+
+  it("puts the next day's badge over an icon the moderators chose", async () => {
+    await writeTestBaseIcon();
+    const { guild, configuration } = makeGuild();
+    vi.setSystemTime(TARGET.getTime() - 36 * HOUR);
+    await updateCountdownIcon(configuration);
+    guild.icon = MODERATORS_ICON;
+    vi.setSystemTime(TARGET.getTime() - 12 * HOUR);
+    await updateCountdownIcon(configuration);
+    expect(guild.setIcon.mock.calls.map(([, reason]) => reason)).toEqual([
+      "Countdown: 2 days until 2026-12-24",
+      "Countdown: 1 days until 2026-12-24",
+    ]);
   });
 
   it("uploads no badge it could not account for", async () => {
@@ -199,31 +283,11 @@ describe("CountdownIconJob", () => {
 
   it("leaves the icon the moderators chose after the last badge", async () => {
     const { guild, configuration } = await lastBadge();
-    guild.icon = "chosen-by-a-moderator";
+    guild.icon = MODERATORS_ICON;
     await deploy();
     vi.setSystemTime(TARGET);
     await updateCountdownIcon(configuration);
-    expect(guild.icon).toBe("chosen-by-a-moderator");
-  });
-
-  it("leaves the icon the moderators chose after Discord refused a badge", async () => {
-    const { guild, configuration } = await lastBadge();
-    guild.setIcon.mockRejectedValueOnce(
-      new DiscordAPIError(
-        { code: 50013, message: "Missing Permissions" },
-        50013,
-        403,
-        "PATCH",
-        "u",
-        {},
-      ),
-    );
-    await expect(updateCountdownIcon(configuration)).rejects.toThrow();
-    guild.icon = "chosen-by-a-moderator";
-    await deploy();
-    vi.setSystemTime(TARGET);
-    await updateCountdownIcon(configuration);
-    expect(guild.icon).toBe("chosen-by-a-moderator");
+    expect(guild.icon).toBe(MODERATORS_ICON);
   });
 
   it("leaves the icon alone in a new process that knows of no badge", async () => {
@@ -240,32 +304,44 @@ describe("CountdownIconJob", () => {
     databaseDown = true;
     await updateCountdownIcon(configuration);
     databaseDown = false;
-    guild.icon = "chosen-by-a-moderator";
+    guild.icon = MODERATORS_ICON;
 
     await deploy();
     await updateCountdownIcon(configuration);
-    expect(guild.icon).toBe("chosen-by-a-moderator");
+    expect(guild.icon).toBe(MODERATORS_ICON);
   });
 
-  it("records a badge later when the database was away", async () => {
-    const { badge } = await lastBadge(() => {
+  it("records a badge within minutes when the database was away, and uploads it once", async () => {
+    await writeTestBaseIcon();
+    const { guild, configuration } = makeGuild();
+    const upload = guild.setIcon.getMockImplementation()!;
+    guild.setIcon.mockImplementationOnce(async (...icon) => {
       databaseDown = true;
+      return upload(...icon);
     });
+    CountdownIconJob.startJob(configuration);
+    await vi.waitFor(() => expect(databaseDown).toBe(true));
+    await vi.advanceTimersByTimeAsync(0.5 * MINUTE);
     databaseDown = false;
     const [state] = db.collection("BotState").documents;
-    expect(state.uploadedIcon).toBeUndefined();
-    await vi.advanceTimersByTimeAsync(10 * MINUTE);
-    expect(state).toMatchObject({
-      uploadedIcon: { [TEST_GUILD_ID]: badge },
-      uploading: {},
-    });
+    expect(state.badges).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    await vi.waitFor(() =>
+      expect(state).toMatchObject({
+        badges: { [TEST_GUILD_ID]: { icon: guild.icon, daysLeft: 1 } },
+        uploads: {},
+      }),
+    );
+    expect(guild.setIcon).toHaveBeenCalledTimes(1);
   });
 
   it("tries again within minutes when the base icon cannot be found or put back", async () => {
-    const { baseIcon, guild, configuration, badge } = await lastBadge();
+    const { baseIcon, guild, cdn, configuration, badge } = await lastBadge();
     cleanTestFiles();
     vi.setSystemTime(TARGET.getTime() + 12 * HOUR);
+    cdn.mockRejectedValueOnce(new Error("no network"));
     CountdownIconJob.startJob(configuration);
+    await vi.waitFor(() => expect(cdn).toHaveBeenCalledTimes(1));
     await vi.advanceTimersByTimeAsync(0);
     expect(guild.icon).toBe(badge);
 
@@ -282,7 +358,6 @@ describe("CountdownIconJob", () => {
     vi.stubEnv("TZ", "Asia/Tokyo");
     const { baseIcon, guild, configuration, badge } = await lastBadge();
     CountdownIconJob.startJob(configuration);
-    await vi.waitFor(() => expect(guild.setIcon).toHaveBeenCalledTimes(2));
     await vi.advanceTimersByTimeAsync(11.9 * HOUR);
     expect(guild.icon).toBe(badge);
     await vi.advanceTimersByTimeAsync(0.2 * HOUR);
@@ -290,7 +365,8 @@ describe("CountdownIconJob", () => {
   });
 
   it("does not let a slow upload put yesterday's badge over the base icon", async () => {
-    const { baseIcon, guild, configuration } = await lastBadge();
+    const baseIcon = await writeTestBaseIcon();
+    const { guild, configuration } = makeGuild();
     let answer!: () => void;
     const upload = guild.setIcon.getMockImplementation()!;
     guild.setIcon.mockImplementationOnce(async (...icon) => {
@@ -298,10 +374,10 @@ describe("CountdownIconJob", () => {
       return upload(...icon);
     });
     CountdownIconJob.startJob(configuration);
-    await vi.waitFor(() => expect(guild.setIcon).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(guild.setIcon).toHaveBeenCalledTimes(1));
     await vi.advanceTimersByTimeAsync(13 * HOUR);
     answer();
-    await vi.waitFor(() => expect(guild.setIcon).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(guild.setIcon).toHaveBeenCalledTimes(2));
     expect(guild.icon).toBe(hashOf(baseIcon));
   });
 });

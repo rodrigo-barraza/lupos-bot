@@ -3,13 +3,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import utilities from "#root/utilities.ts";
 import MongoService from "#root/services/MongoService.ts";
-import { isRefusal } from "#root/services/discord/errors.ts";
 import { runNowAndEveryMidnight } from "#root/jobs/schedule.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 import {
   overlayCountdownNumber,
   calculateDaysUntilTarget,
 } from "#root/utilities/CountdownIconOverlay.ts";
+import {
+  fingerprintOf,
+  isSamePicture,
+} from "#root/utilities/ImageFingerprint.ts";
 import type { Client, Guild } from "discord.js";
 
 const { consoleLog } = utilities;
@@ -39,6 +42,12 @@ function labelOf(targetDate: Date): string {
   );
 }
 
+async function downloadImage(url: string): Promise<Buffer> {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return Buffer.from(await response.arrayBuffer());
+}
+
 async function downloadToFile(
   url: string,
   destinationPath: string,
@@ -49,16 +58,7 @@ async function downloadToFile(
       fs.mkdirSync(BASE_ICON_DIR, { recursive: true });
     }
 
-    const response = await fetch(url);
-    if (!response.ok) {
-      consoleLog(
-        "!",
-        `${logPrefix} Failed to download base icon: HTTP ${response.status}`,
-      );
-      return null;
-    }
-
-    const imageBuffer = Buffer.from(await response.arrayBuffer());
+    const imageBuffer = await downloadImage(url);
     fs.writeFileSync(destinationPath, imageBuffer);
     consoleLog(
       "=",
@@ -118,27 +118,37 @@ function detectImageExtension(imageBuffer: Buffer): string {
 }
 
 const STATE_ID = "countdownIcon";
-const RECORD_RETRY_MS = 10 * 60 * 1000;
+
+/** One day of a countdown: this many days before this date. */
+interface CountdownDay {
+  targetDate: string;
+  daysLeft: number;
+}
+
+/** The last day done: its badge went up, or a moderator's icon took its place. */
+interface CountdownBadge extends CountdownDay {
+  /** The hash of the last icon that was a badge. */
+  icon: string | null;
+}
+
+interface BadgeUpload extends CountdownDay {
+  /** The hash of the icon the guild wore when the upload began. */
+  iconBefore: string | null;
+  fingerprint: string;
+}
 
 /**
- * What tells the countdown's own badge from an icon the moderators chose.
- * In the database, because the bot can restart between the last badge and
- * the target date.
+ * What tells the countdown's own badge from an icon the moderators chose,
+ * by guild id. In the database, because the bot can restart between the
+ * last badge and the target date.
  */
 interface CountdownIconStateDocument {
   _id: string;
-  /** Hash of the last badge uploaded to each guild, by guild id. */
-  uploadedIcon?: Record<string, string>;
-  /**
-   * The icon a guild wore when a badge upload began, by guild id. There for
-   * as long as it is not recorded what became of that upload.
-   */
-  uploading?: Record<string, string | null>;
+  badges?: Record<string, CountdownBadge>;
+  /** Uploads begun; still there when it is not known what became of one. */
+  uploads?: Record<string, BadgeUpload>;
   updatedAt: Date;
 }
-
-/** Hashes of badges uploaded but not recorded yet, by guild id. */
-const unrecordedIcon = new Map<string, string>();
 
 function stateCollection() {
   return MongoService.getDb("local").collection<CountdownIconStateDocument>(
@@ -147,73 +157,77 @@ function stateCollection() {
 }
 
 /** Note that a badge is about to go up, and over which icon. */
-async function openUpload(guild: Guild): Promise<void> {
+async function openUpload(guild: Guild, upload: BadgeUpload): Promise<void> {
   await stateCollection().updateOne(
     { _id: STATE_ID },
-    { $set: { [`uploading.${guild.id}`]: guild.icon, updatedAt: new Date() } },
+    { $set: { [`uploads.${guild.id}`]: upload, updatedAt: new Date() } },
     { upsert: true },
   );
 }
 
-/**
- * The hash of the last badge the guild got, if any. First records what
- * became of an upload cut short: a guild whose icon changed since it began
- * got the badge.
- */
-async function settleUpload(guild: Guild): Promise<string | undefined> {
-  const state = await stateCollection().findOne({ _id: STATE_ID });
-  const recorded = state?.uploadedIcon?.[guild.id];
-  const iconBefore = state?.uploading?.[guild.id];
-  if (iconBefore === undefined) return recorded;
-
-  const arrived = guild.icon !== iconBefore ? guild.icon : null;
-  const badge = unrecordedIcon.get(guild.id) ?? arrived ?? recorded;
+async function closeUpload(guild: Guild, badge: CountdownBadge): Promise<void> {
   await stateCollection().updateOne(
     { _id: STATE_ID },
     {
-      $set: {
-        ...(badge ? { [`uploadedIcon.${guild.id}`]: badge } : {}),
-        updatedAt: new Date(),
-      },
-      $unset: { [`uploading.${guild.id}`]: "" },
+      $set: { [`badges.${guild.id}`]: badge, updatedAt: new Date() },
+      $unset: { [`uploads.${guild.id}`]: "" },
     },
   );
-  unrecordedIcon.delete(guild.id);
+}
+
+/** Throws when Discord's copy of the icon cannot be had: it may be ours. */
+async function wearsPicture(guild: Guild, fingerprint: string) {
+  const url = guild.iconURL({ size: 256, forceStatic: false });
+  if (!url) return false;
+  return isSamePicture(
+    fingerprint,
+    await fingerprintOf(await downloadImage(url)),
+  );
+}
+
+/**
+ * The last badge the guild got, if any. First finds out what became of an
+ * upload whose end was not recorded. If another icon is up instead, that
+ * day counts as done too: what a moderator chose stays until midnight.
+ */
+async function lastBadgeOf(guild: Guild): Promise<CountdownBadge | undefined> {
+  const state = await stateCollection().findOne({ _id: STATE_ID });
+  const recorded = state?.badges?.[guild.id];
+  const upload = state?.uploads?.[guild.id];
+  const { icon } = guild;
+  if (!upload || upload.iconBefore === icon) return recorded;
+
+  const { targetDate, daysLeft, fingerprint } = upload;
+  const badge = {
+    targetDate,
+    daysLeft,
+    icon: (await wearsPicture(guild, fingerprint))
+      ? icon
+      : (recorded?.icon ?? null),
+  };
+  await closeUpload(guild, badge);
   return badge;
 }
 
-/** Record the badge that just went up, however long it takes. */
-async function recordUpload(guild: Guild): Promise<void> {
-  // The next run may have recorded it while this one waited to try again.
-  if (!unrecordedIcon.has(guild.id)) return;
-  try {
-    await settleUpload(guild);
-  } catch (error: unknown) {
-    console.error(
-      `❌ [CountdownIconJob:${guild.id}] Could not record the uploaded icon, trying again:`,
-      error,
-    );
-    setTimeout(() => void recordUpload(guild), RECORD_RETRY_MS).unref();
-  }
-}
-
-/** Make this picture the guild's icon, on record as the countdown's. */
+/**
+ * Make this picture the guild's icon, on record as that day's badge. If the
+ * end cannot be recorded, the next run finds the badge by its picture.
+ */
 async function uploadBadge(
   guild: Guild,
   picture: Buffer,
-  reason: string,
+  day: CountdownDay,
 ): Promise<void> {
-  await settleUpload(guild);
-  await openUpload(guild);
-  try {
-    const { icon } = await guild.setIcon(picture, reason);
-    if (icon) unrecordedIcon.set(guild.id, icon);
-  } catch (error: unknown) {
-    // Nothing went up, so an icon that appears from here on is no badge.
-    if (isRefusal(error)) await settleUpload(guild);
-    throw error;
-  }
-  await recordUpload(guild);
+  await openUpload(guild, {
+    ...day,
+    iconBefore: guild.icon,
+    fingerprint: await fingerprintOf(picture),
+  });
+  const { icon } = await guild.setIcon(
+    picture,
+    `Countdown: ${day.daysLeft} days until ${day.targetDate}`,
+  );
+  await closeUpload(guild, { ...day, icon });
 }
 
 /**
@@ -228,11 +242,11 @@ async function uploadBadge(
 async function restoreBaseIcon(
   jobConfiguration: CountdownIconJobConfiguration,
   guild: Guild,
+  badge: CountdownBadge | undefined,
   targetDateLabel: string,
   logPrefix: string,
 ): Promise<void> {
-  const badge = await settleUpload(guild);
-  if (!badge || badge !== guild.icon) {
+  if (!badge?.icon || badge.icon !== guild.icon) {
     consoleLog(
       "=",
       `${logPrefix} 📅 ${targetDateLabel} is past and the server wears an icon of its own — leaving it`,
@@ -277,8 +291,28 @@ async function updateCountdownIcon(
   const daysRemaining = calculateDaysUntilTarget(targetDate);
   const targetDateLabel = labelOf(targetDate);
 
+  const badge = await lastBadgeOf(guild);
+
   if (daysRemaining <= 0) {
-    await restoreBaseIcon(jobConfiguration, guild, targetDateLabel, logPrefix);
+    await restoreBaseIcon(
+      jobConfiguration,
+      guild,
+      badge,
+      targetDateLabel,
+      logPrefix,
+    );
+    return;
+  }
+
+  // A second upload would undo what a moderator chose since the first.
+  if (
+    badge?.targetDate === targetDateLabel &&
+    badge.daysLeft === daysRemaining
+  ) {
+    consoleLog(
+      "=",
+      `${logPrefix} 📅 Today's badge (${daysRemaining} days) has been up — leaving the icon`,
+    );
     return;
   }
 
@@ -313,11 +347,10 @@ async function updateCountdownIcon(
   fs.writeFileSync(generatedPath, overlaidBuffer);
 
   // Update the Discord guild icon
-  await uploadBadge(
-    guild,
-    overlaidBuffer,
-    `Countdown: ${daysRemaining} days until ${targetDateLabel}`,
-  );
+  await uploadBadge(guild, overlaidBuffer, {
+    targetDate: targetDateLabel,
+    daysLeft: daysRemaining,
+  });
 
   consoleLog(
     "=",
