@@ -79,7 +79,7 @@ function archiveWith(...documents: Document[]) {
   messages.push(...documents);
   const collection = archive.collection("Messages");
   collection.createIndex.mockImplementation(async () => {
-    const ids = messages.map(({ id }) => id);
+    const ids = messages.map(({ id }) => id ?? null);
     if (new Set(ids).size === ids.length) return;
     throw Object.assign(new Error("E11000 dup key"), { code: 11000 });
   });
@@ -145,6 +145,20 @@ describe("the repair", () => {
       { _id: "d", id: "2", content: "single" },
     ]);
     expect(await ensureUniqueMessageIds(mongo)).toBe(true);
+  });
+
+  it("says how many documents have no id, and does not try again in vain", async () => {
+    const { mongo, messages, collection } = archiveWith(
+      { _id: "a", id: "1" },
+      { _id: "b", id: "1" },
+      { _id: "c", id: null },
+      { _id: "d" },
+    );
+    await expect(repairUniqueMessageIds(mongo)).rejects.toThrow(
+      '2 documents in "Messages" have no message id',
+    );
+    expect(collection.createIndex).toHaveBeenCalledTimes(1);
+    expect(messages.map(({ _id }) => _id)).toEqual(["b", "c", "d"]);
   });
 
   it("removes no copy when the merged document was not written", async () => {

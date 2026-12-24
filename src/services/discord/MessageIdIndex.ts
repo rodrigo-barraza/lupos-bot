@@ -36,6 +36,10 @@ const messagesIn = (mongo: MongoClient, collectionName: string) =>
 const createIndex = (collection: Collection<Document>) =>
   collection.createIndex({ id: 1 }, { unique: true, background: true });
 
+/** Nothing says which messages these are, so no repair can merge them. */
+const countWithoutId = (collection: Collection<Document>) =>
+  collection.countDocuments({ id: null });
+
 function findStoredTwice(
   collection: Collection<Document>,
 ): Promise<StoredTwice[]> {
@@ -126,8 +130,9 @@ export async function ensureUniqueMessageIds(
   } catch (error: unknown) {
     if (!isDuplicateKeyError(error)) throw error;
     const { length } = await findStoredTwice(collection);
+    const withoutId = await countWithoutId(collection);
     console.error(
-      `❌ [MessageIdIndex] No unique index on the message id: ${length} id(s) are stored more than once. "${REPAIR_COMMAND}" merges them and builds it. (${errorMessage(error)})`,
+      `❌ [MessageIdIndex] No unique index on the message id: ${length} id(s) are stored more than once. "${REPAIR_COMMAND}" merges them and builds it, unless more than one document has no id (${withoutId} now). (${errorMessage(error)})`,
     );
     return false;
   }
@@ -146,6 +151,13 @@ export async function repairUniqueMessageIds(
     } catch (error: unknown) {
       if (!isDuplicateKeyError(error) || attempt > REPAIR_ATTEMPTS) throw error;
       await mergeStoredTwice(collection);
+      const withoutId = await countWithoutId(collection);
+      if (withoutId > 1) {
+        throw new Error(
+          `${withoutId} documents in "${collectionName}" have no message id: the unique index cannot be built while more than one has none`,
+          { cause: error },
+        );
+      }
     }
   }
   console.log(`[INDEX] Ensured unique index on "${collectionName}.id"`);
