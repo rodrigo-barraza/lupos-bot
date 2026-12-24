@@ -27,6 +27,12 @@ import {
   transformMessageRoot,
   transformReaction,
 } from "#root/services/discord/transformers.ts";
+import {
+  inMessageOrder,
+  remarkDeleted,
+  writeOrKeep,
+} from "#root/services/discord/ArchiveWrites.ts";
+import { ensureMessageIndexes } from "#root/services/discord/DatabaseIndexes.ts";
 import { errorMessage } from "#root/services/discord/errors.ts";
 import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
 import { DISCORD_USERS } from "@rodrigo-barraza/utilities-library/taxonomy";
@@ -48,6 +54,12 @@ interface FetchAndSaveOptions {
   channelIds?: string[] | null;
   forceUpdate?: boolean;
   autoResume?: boolean;
+  /**
+   * For a small catch-up over known channels: take the channels from the
+   * cache instead of listing every archived thread, and leave the indexes
+   * as they are.
+   */
+  cachedChannelsOnly?: boolean;
 }
 
 /** Options for purgeDeletedMessagesForUsers */
@@ -80,6 +92,8 @@ interface BulkSaveResult {
   saved: number;
   duplicates: number;
   errors: number;
+  /** The whole batch, or part of it, never reached the database. */
+  writeFailed?: boolean;
   _lastDate?: string;
 }
 
@@ -162,6 +176,17 @@ const THREAD_PARENT_TYPES = new Set([
   ChannelType.GuildMedia,
 ]);
 
+/** The text-based channels and threads the gateway already told us of. */
+function cachedTextChannels(
+  guild: Guild,
+): Collection<string, GuildTextBasedChannel> {
+  const channels = new Collection<string, GuildTextBasedChannel>();
+  for (const channel of guild.channels.cache.values()) {
+    if (channel.isTextBased()) channels.set(channel.id, channel);
+  }
+  return channels;
+}
+
 /**
  * Every guild channel whose messages the live archive keeps: text-based
  * channels (text, announcement, voice and stage chat) and threads, active
@@ -172,11 +197,8 @@ export async function archivableChannels(
   guild: Guild,
   since: Date | null,
 ): Promise<Collection<string, GuildTextBasedChannel>> {
-  const channels = new Collection<string, GuildTextBasedChannel>();
-  for (const channel of guild.channels.cache.values()) {
-    // Threads the cache holds count even when the active fetch below fails.
-    if (channel.isTextBased()) channels.set(channel.id, channel);
-  }
+  // Threads the cache holds count even when the active fetch below fails.
+  const channels = cachedTextChannels(guild);
   try {
     const active = await guild.channels.fetchActiveThreads();
     for (const thread of active.threads.values()) {
@@ -261,6 +283,75 @@ async function archivedThreads(
   return found;
 }
 
+/**
+ * What the archive stores for a message, its media copied to MinIO
+ * (content-addressable, deduped by SHA-256) and linked from there. Media
+ * that cannot be copied never keeps the message out of the archive.
+ */
+async function archiveDocument(
+  message: Message,
+): Promise<Record<string, unknown>> {
+  const document = transformMessageRoot(message);
+  if (!MediaArchivalService.isAvailable()) return document;
+  try {
+    const archiveMap = await MediaArchivalService.archiveMessageMedia(message);
+    if (Object.keys(archiveMap).length > 0) {
+      document.mediaArchive = archiveMap;
+      MediaArchivalService.rewriteDocumentUrls(document, archiveMap);
+    }
+  } catch (error: unknown) {
+    console.warn(
+      `📦 Media archival failed for message ${message.id}: ${errorMessage(error)}`,
+    );
+  }
+  return document;
+}
+
+/** Write one live message, in order with the other writes about it. */
+async function writeLiveMessage(
+  message: Message,
+  mongo: import("mongodb").MongoClient,
+  collectionName: string,
+  options: { replaceAll?: boolean } = {},
+): Promise<void> {
+  await inMessageOrder(message.id, async () => {
+    const document = await archiveDocument(message);
+    const update = archiveUpdate(message, document, options);
+    await writeOrKeep(`Message ${message.id}`, async () => {
+      await mongo
+        .db(MONGO_DB_NAME)
+        .collection(collectionName)
+        .updateOne({ id: document.id }, update, { upsert: true });
+      await remarkDeleted(mongo, [message.id], collectionName);
+    });
+  });
+}
+
+/**
+ * The unique index on a message's id, which every upsert goes through.
+ * Duplicates left by earlier runs are removed first when they stand in
+ * its way.
+ */
+async function ensureUniqueMessageIds(
+  mongo: import("mongodb").MongoClient,
+  collectionName: string,
+): Promise<void> {
+  const collection = mongo.db(MONGO_DB_NAME).collection(collectionName);
+  const createIndex = () =>
+    collection.createIndex({ id: 1 }, { unique: true, background: true });
+  try {
+    await createIndex();
+  } catch (error: unknown) {
+    if ((error as { code?: number } | null)?.code !== 11000) throw error;
+    console.log(
+      `[INDEX] Duplicate keys found — deduplicating before indexing...`,
+    );
+    await MessageArchive.deleteDuplicateMessagesByID(mongo, collectionName);
+    await createIndex();
+  }
+  console.log(`[INDEX] Ensured unique index on "${collectionName}.id"`);
+}
+
 const MessageArchive = {
   // Fetches and saves all messages from a Discord server to MongoDB.
   // Supports category filtering, date limits, auto-resume via checkpoints,
@@ -281,6 +372,7 @@ const MessageArchive = {
       channelIds = null,
       forceUpdate = false,
       autoResume = true,
+      cachedChannelsOnly = false,
     } = options;
 
     const startTime = Date.now();
@@ -307,60 +399,9 @@ const MessageArchive = {
     const collection = db.collection(collectionName);
     const checkpointCollection = db.collection("MessageScrapeCheckpoints");
 
-    // Ensure unique index on `id` — turns upsert lookups from O(n) → O(log n)
-    // If duplicates exist from previous runs, clean them first then retry.
-    try {
-      await collection.createIndex(
-        { id: 1 },
-        { unique: true, background: true },
-      );
-      console.log(`[INDEX] Ensured unique index on "${collectionName}.id"`);
-    } catch (indexError: unknown) {
-      if (
-        indexError instanceof Error &&
-        "code" in indexError &&
-        (indexError as Error & { code: number }).code === 11000
-      ) {
-        console.log(
-          `[INDEX] Duplicate keys found — deduplicating before indexing...`,
-        );
-        await MessageArchive.deleteDuplicateMessagesByID(
-          mongo,
-          collectionName as string,
-        );
-        await collection.createIndex(
-          { id: 1 },
-          { unique: true, background: true },
-        );
-        console.log(`[INDEX] Unique index created after deduplication`);
-      } else {
-        throw indexError;
-      }
-    }
-
-    try {
-      await collection.createIndex(
-        { guildId: 1, createdTimestamp: -1 },
-        { background: true },
-      );
-      await collection.createIndex(
-        { guildId: 1, channelId: 1, createdTimestamp: -1 },
-        { background: true },
-      );
-      await collection.createIndex(
-        { guildId: 1, "mentions.users.id": 1, createdTimestamp: -1 },
-        { background: true },
-      );
-      await collection.createIndex(
-        { guildId: 1, "author.id": 1, createdTimestamp: -1 },
-        { background: true },
-      );
-      console.log(`[INDEX] Ensured compound indexes on "${collectionName}"`);
-    } catch (indexError: unknown) {
-      console.error(
-        `[INDEX] Failed to create compound indexes on "${collectionName}":`,
-        indexError,
-      );
+    if (!cachedChannelsOnly) {
+      await ensureUniqueMessageIds(mongo, collectionName);
+      await ensureMessageIndexes(collection, collectionName);
     }
 
     // ── Resume logic ────────────────────────────────────────────────
@@ -400,7 +441,9 @@ const MessageArchive = {
     }
 
     // ── Channel filtering ───────────────────────────────────────────
-    let textChannels = await archivableChannels(guild, limitDate);
+    let textChannels = cachedChannelsOnly
+      ? cachedTextChannels(guild)
+      : await archivableChannels(guild, limitDate);
 
     // Filter by specific channel IDs if provided (takes precedence)
     if (channelIds && Array.isArray(channelIds) && channelIds.length > 0) {
@@ -471,24 +514,7 @@ const MessageArchive = {
 
       for (const message of messages) {
         try {
-          const document = transformMessageRoot(message);
-
-          // Archive media to MinIO (content-addressable, deduped by SHA-256)
-          if (MediaArchivalService.isAvailable()) {
-            try {
-              const archiveMap =
-                await MediaArchivalService.archiveMessageMedia(message);
-              if (Object.keys(archiveMap).length > 0) {
-                document.mediaArchive = archiveMap;
-                MediaArchivalService.rewriteDocumentUrls(document, archiveMap);
-              }
-            } catch (archiveErr: unknown) {
-              console.warn(
-                `  [ARCHIVE] Media archival failed for ${message.id}: ${errorMessage(archiveErr)}`,
-              );
-            }
-          }
-
+          const document = await archiveDocument(message);
           documents.push({ message, document });
         } catch (transformError: unknown) {
           console.error(
@@ -514,6 +540,11 @@ const MessageArchive = {
         }));
 
         const result = await collection.bulkWrite(bulkOps, { ordered: false });
+        await remarkDeleted(
+          mongo,
+          documents.map(({ message }) => message.id),
+          collectionName,
+        );
 
         // When forceUpdate is true, matchedCount = docs that existed and were
         // updated via $set. modifiedCount = subset that actually changed.
@@ -539,11 +570,17 @@ const MessageArchive = {
             saved: savedCount,
             duplicates: 0,
             errors: bulkError.writeErrors.length + transformErrorCount,
+            writeFailed: true,
           };
         }
 
         console.error(`  [ERROR] Bulk save failed: ${errorMessage(error)}`);
-        return { saved: 0, duplicates: 0, errors: messages.length };
+        return {
+          saved: 0,
+          duplicates: 0,
+          errors: messages.length,
+          writeFailed: true,
+        };
       }
     };
 
@@ -583,6 +620,27 @@ const MessageArchive = {
       let channelMessageCount = 0;
       let channelDuplicates = 0;
       let channelErrors = 0;
+      // Whether the scan lost anything on its way: a checkpoint never moves
+      // past the loss, and the channel is not marked completed.
+      let lostMessages = false;
+
+      const countBatch = (result: BulkSaveResult) => {
+        channelMessageCount += result.saved;
+        channelDuplicates += result.duplicates;
+        channelErrors += result.errors;
+        totalMessagesSaved += result.saved;
+        totalDuplicates += result.duplicates;
+        totalErrors += result.errors;
+        if (result.saved > 0) {
+          console.log(
+            `  [PROGRESS] #${channel.name}: +${result.saved} saved (${result.duplicates} skipped) | Date: ${result._lastDate}`,
+          );
+        } else if (result.duplicates > 0) {
+          console.log(
+            `  [SKIP] #${channel.name}: ${result.duplicates} messages already exist | Date: ${result._lastDate}`,
+          );
+        }
+      };
 
       // Track message IDs from the target users found on Discord
       const discordUserMessageIds = new Set<string>();
@@ -624,24 +682,7 @@ const MessageArchive = {
 
           // Wait for previous batch's write to complete before accumulating stats
           if (pendingWrite) {
-            const result = await pendingWrite;
-            channelMessageCount += result.saved;
-            channelDuplicates += result.duplicates;
-            channelErrors += result.errors;
-            totalMessagesSaved += result.saved;
-            totalDuplicates += result.duplicates;
-            totalErrors += result.errors;
-
-            // Log progress for previously written batch
-            if (result.saved > 0) {
-              console.log(
-                `  [PROGRESS] #${channel.name}: +${result.saved} saved (${result.duplicates} skipped) | Date: ${result._lastDate}`,
-              );
-            } else if (result.duplicates > 0) {
-              console.log(
-                `  [SKIP] #${channel.name}: ${result.duplicates} messages already exist | Date: ${result._lastDate}`,
-              );
-            }
+            countBatch(await pendingWrite);
             pendingWrite = null;
           }
 
@@ -704,8 +745,10 @@ const MessageArchive = {
           pendingWrite = (async () => {
             const result = await bulkSaveNewMessages(messageBatch);
 
+            lostMessages ||= Boolean(result.writeFailed);
+
             // Persist checkpoint for crash recovery
-            if (autoResume && lastId) {
+            if (autoResume && lastId && !lostMessages) {
               await checkpointCollection.updateOne(
                 { guildId, channelId: channel.id },
                 {
@@ -734,6 +777,7 @@ const MessageArchive = {
           );
           channelErrors++;
           totalErrors++;
+          lostMessages = true;
           hasMoreMessages = false;
         }
       }
@@ -741,24 +785,14 @@ const MessageArchive = {
       // Drain the final pipelined write
       if (pendingWrite) {
         try {
-          const result = await pendingWrite;
-          channelMessageCount += result.saved;
-          channelDuplicates += result.duplicates;
-          channelErrors += result.errors;
-          totalMessagesSaved += result.saved;
-          totalDuplicates += result.duplicates;
-          totalErrors += result.errors;
-          if (result.saved > 0) {
-            console.log(
-              `  [PROGRESS] #${channel.name}: +${result.saved} saved (${result.duplicates} skipped) | Date: ${result._lastDate}`,
-            );
-          }
+          countBatch(await pendingWrite);
         } catch (writeError: unknown) {
           console.error(
             `  [ERROR] Final batch write failed for #${channel.name}: ${errorMessage(writeError)}`,
           );
           channelErrors++;
           totalErrors++;
+          lostMessages = true;
         }
       }
 
@@ -837,7 +871,7 @@ const MessageArchive = {
       }
 
       // Mark channel as completed so future runs skip it
-      if (autoResume) {
+      if (autoResume && !lostMessages) {
         await checkpointCollection.updateOne(
           { guildId, channelId: channel.id },
           {
@@ -1267,31 +1301,7 @@ const MessageArchive = {
     mongo: import("mongodb").MongoClient,
     collectionName: string = "Messages",
   ) {
-    const db = mongo.db(MONGO_DB_NAME);
-    const collection = db.collection(collectionName);
-    const messageObject = transformMessageRoot(message);
-
-    // Archive media to MinIO (content-addressable, deduped by SHA-256)
-    if (MediaArchivalService.isAvailable()) {
-      try {
-        const archiveMap =
-          await MediaArchivalService.archiveMessageMedia(message);
-        if (Object.keys(archiveMap).length > 0) {
-          messageObject.mediaArchive = archiveMap;
-          MediaArchivalService.rewriteDocumentUrls(messageObject, archiveMap);
-        }
-      } catch (error: unknown) {
-        console.warn(
-          `📦 Media archival failed for message ${message.id}: ${errorMessage(error)}`,
-        );
-      }
-    }
-
-    await collection.updateOne(
-      { id: messageObject.id },
-      archiveUpdate(message, messageObject),
-      { upsert: true },
-    );
+    await writeLiveMessage(message, mongo, collectionName);
   },
   async updateMessageInMongo(
     edited: Message | PartialMessage,
@@ -1303,32 +1313,10 @@ const MessageArchive = {
       ? await edited.fetch().catch(() => null)
       : edited;
     if (!message) return;
-    const db = mongo.db(MONGO_DB_NAME);
-    const collection = db.collection(collectionName);
-    const messageObject = transformMessageRoot(message);
-
-    // Archive media to MinIO (content-addressable, deduped by SHA-256)
-    if (MediaArchivalService.isAvailable()) {
-      try {
-        const archiveMap =
-          await MediaArchivalService.archiveMessageMedia(message);
-        if (Object.keys(archiveMap).length > 0) {
-          messageObject.mediaArchive = archiveMap;
-          MediaArchivalService.rewriteDocumentUrls(messageObject, archiveMap);
-        }
-      } catch (error: unknown) {
-        console.warn(
-          `📦 Media archival failed for message ${message.id}: ${errorMessage(error)}`,
-        );
-      }
-    }
-
     // An edit whose create was missed is archived whole.
-    await collection.updateOne(
-      { id: messageObject.id },
-      archiveUpdate(message, messageObject, { replaceAll: true }),
-      { upsert: true },
-    );
+    await writeLiveMessage(message, mongo, collectionName, {
+      replaceAll: true,
+    });
   },
   /**
    * Sync only the reactions field for a message to MongoDB.
@@ -1345,9 +1333,13 @@ const MessageArchive = {
       const transformedReactions = reactionMessage.reactions.cache.map(
         (r: MessageReaction) => transformReaction(r),
       );
-      await collection.updateOne(
-        { id: reactionMessage.id },
-        { $set: { reactions: transformedReactions } },
+      await inMessageOrder(reactionMessage.id, () =>
+        writeOrKeep(`Reactions of message ${reactionMessage.id}`, () =>
+          collection.updateOne(
+            { id: reactionMessage.id },
+            { $set: { reactions: transformedReactions } },
+          ),
+        ),
       );
     } catch (error: unknown) {
       console.warn(

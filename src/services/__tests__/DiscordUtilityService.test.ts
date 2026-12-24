@@ -84,3 +84,25 @@ describe("DiscordUtilityService - Pure Functions", () => {
     });
   });
 });
+
+describe("deletions, which Discord sends one by one or as a purge", () => {
+  const listenersAfter = (register: (client: never) => unknown) => {
+    const events: string[] = [];
+    register({ on: (event: string) => events.push(event) } as never);
+    return events.sort();
+  };
+
+  it("are both heard by whoever archives them and by whoever forgets them", () => {
+    const both = ["messageDelete", "messageDeleteBulk"];
+    expect(
+      listenersAfter((client) =>
+        DiscordUtilityService.onEventMessageDelete(client, {} as never, vi.fn()),
+      ),
+    ).toEqual(both);
+    expect(
+      listenersAfter((client) =>
+        DiscordUtilityService.onEventMessageDeleteForget(client),
+      ),
+    ).toEqual(both);
+  });
+});

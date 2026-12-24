@@ -15,6 +15,7 @@ import MinioWrapper from "#root/wrappers/MinioWrapper.ts";
 import ScraperService from "#root/services/ScraperService.ts";
 import utilities from "#root/utilities.ts";
 import MongoService from "#root/services/MongoService.ts";
+import { ensureMediaHashIndex } from "#root/services/discord/DatabaseIndexes.ts";
 
 // ─── Types ──────────────────────────────────────────────────────
 
@@ -176,17 +177,11 @@ const MediaArchivalService = {
 
   /**
    * Ensure the MediaHashes collection has required indexes.
-   * Called once at boot.
+   * Called once at boot, after Mongo is connected.
    */
   async ensureIndexes() {
     const collection = this._getCollection();
-    if (!collection) return;
-    try {
-      await collection.createIndex({ hash: 1 }, { unique: true, background: true });
-      console.log(`📦 MediaArchivalService: MediaHashes index ensured`);
-    } catch (error: unknown) {
-      console.warn(`📦 MediaArchivalService: index warning: ${(error as Error).message}`);
-    }
+    if (collection) await ensureMediaHashIndex(collection);
   },
 
   /**

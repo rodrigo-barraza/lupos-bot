@@ -28,6 +28,7 @@ for (const [key, value] of Object.entries(secrets)) {
 
 // Now import config (relies on process.env being populated)
 import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
+import { ensureMediaHashIndex } from "#root/services/discord/DatabaseIndexes.ts";
 const { default: MinioWrapper } = await import("../wrappers/MinioWrapper.ts");
 
 // ─── CLI args ───────────────────────────────────────────────────
@@ -271,7 +272,7 @@ async function main() {
   const mediaHashesCol = db.collection("MediaHashes");
 
   // Ensure index
-  await mediaHashesCol.createIndex({ hash: 1 }, { unique: true, background: true });
+  await ensureMediaHashIndex(mediaHashesCol);
 
   // ── Init MinIO ──────────────────────────────────────────────
   const minioEndpoint = process.env.MINIO_ENDPOINT;

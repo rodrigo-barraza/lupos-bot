@@ -2,7 +2,7 @@ import {
   mentionOptions,
   type ReplyDelivery,
 } from "#root/services/discord/ReplyDelivery.ts";
-import { forgetDeletedMessage } from "#root/services/discord/DeletedMessageLogger.ts";
+import DeletedMessageLogger from "#root/services/discord/DeletedMessageLogger.ts";
 import utilities from "#root/utilities.ts";
 const { consoleLog } = utilities;
 import config from "#root/config.ts";
@@ -402,11 +402,17 @@ const DiscordUtilityService = {
       },
     );
   },
+  /**
+   * Hear deletions for the archive: `customFunction` takes one message, a
+   * purge always goes to DeletedMessageLogger. Together, so that no mode
+   * that archives the one can miss the other.
+   */
   onEventMessageDelete(
     client: Client,
     mongo: import("mongodb").MongoClient,
     customFunction: (...args: unknown[]) => void,
   ) {
+    DeletedMessageLogger.archivePurges(client, mongo);
     return client.on(Events.MessageDelete, (message) => {
       void runEventHandler(
         "messageDelete",
@@ -422,14 +428,7 @@ const DiscordUtilityService = {
    * forgetDeletedMessage): one message, or every message of a purge.
    */
   onEventMessageDeleteForget(client: Client) {
-    client.on(Events.MessageDelete, (message) =>
-      forgetDeletedMessage(message.channelId, message.id),
-    );
-    return client.on(Events.MessageBulkDelete, (messages, channel) => {
-      for (const message of messages.values()) {
-        forgetDeletedMessage(channel.id, message.id);
-      }
-    });
+    return DeletedMessageLogger.forgetOnDelete(client);
   },
   onEventMessageReactionAdd(
     client: Client,
