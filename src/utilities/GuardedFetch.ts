@@ -9,6 +9,9 @@
 //   - http and https only;
 //   - a private, loopback, link-local, CGNAT or reserved address is
 //     refused, IPv4 and IPv6, in every spelling the URL parser knows;
+//   - so is a name that means something only on the network that gave it,
+//     whatever it leads to: a machine at home may well have a public IPv6
+//     address;
 //   - a host name is checked as the request CONNECTS (its `lookup`), so
 //     the address checked is the address used and a name that answers
 //     differently a moment later gains nothing;
@@ -65,6 +68,29 @@ for (const [network, prefix] of [
   ["ff00::", 8], // multicast
 ] as const) {
   internalIpv6.addSubnet(network, prefix, "ipv6");
+}
+
+// Top-level names kept for local networks and for examples, by standard
+// (.arpa holds home.arpa) or by custom. No public site lives under one.
+const LOCAL_SUFFIXES = new Set([
+  "arpa",
+  "corp",
+  "example",
+  "home",
+  "internal",
+  "intranet",
+  "invalid",
+  "lan",
+  "local",
+  "localhost",
+  "private",
+  "test",
+]);
+
+/** Whether a host name, as the URL parser spells it, is a local one. */
+function isLocalName(hostname: string): boolean {
+  const labels = hostname.replace(/\.+$/, "").split(".");
+  return labels.length < 2 || LOCAL_SUFFIXES.has(labels[labels.length - 1]);
 }
 
 /** Whether an IP address is not a public one (not an IP at all counts too). */
@@ -133,7 +159,7 @@ function checkedUrl(rawUrl: string, base?: URL): URL {
   }
   // A literal address never reaches `lookup`, so it is checked here.
   const host = url.hostname.replace(/^\[|\]$/g, "");
-  if (isIP(host) && addressPolicy.isBlocked(host)) {
+  if (isIP(host) ? addressPolicy.isBlocked(host) : isLocalName(host)) {
     throw new RefusedUrlError(`${host} is on an internal network`);
   }
   return url;

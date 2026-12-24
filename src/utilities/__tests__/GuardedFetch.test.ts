@@ -1,6 +1,7 @@
 // A chat link may be opened only on the public internet, whatever name,
 // spelling or redirect it hides behind, and only up to a size.
 
+import { lookup } from "node:dns";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -10,9 +11,15 @@ import {
   guardedFetch,
   hashCapped,
   isInternalAddress,
+  isPublicUrl,
   readCapped,
   RefusedUrlError,
 } from "../GuardedFetch.ts";
+
+vi.mock("node:dns", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:dns")>();
+  return { ...original, lookup: vi.fn(original.lookup) };
+});
 
 const requests: string[] = [];
 let respond: http.RequestListener = (_request, response) => response.end("ok");
@@ -104,6 +111,27 @@ describe("guardedFetch", () => {
       );
     }
     expect(requests).toEqual([]);
+  });
+
+  it("refuses a name that is local by definition, whatever it would lead to", async () => {
+    vi.mocked(lookup).mockClear();
+    const reserved =
+      "local localhost internal intranet lan home corp private test invalid example";
+    for (const host of [
+      "nas",
+      "nas.",
+      "files.home.arpa",
+      "Files.Home.ARPA.",
+      "1.86.168.192.in-addr.arpa",
+      ...reserved.split(" ").flatMap((name) => [name, `nas.${name}`]),
+    ]) {
+      const url = `http://${host}:9000/a.png`;
+      expect(await isPublicUrl(url), host).toBe(false);
+      await expect(guardedFetch(url, soon()), host).rejects.toBeInstanceOf(
+        RefusedUrlError,
+      );
+    }
+    expect(lookup).not.toHaveBeenCalled();
   });
 
   it("refuses a redirect from a public page into the home network", async () => {

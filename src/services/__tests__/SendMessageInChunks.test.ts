@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import DiscordState from "../discord/DiscordState.ts";
 import { isTargetGone } from "../discord/ReplySender.ts";
@@ -7,7 +8,7 @@ import type { Message } from "discord.js";
 /** Where each host name leads; any other is not found. */
 const HOSTS: Record<string, string> = vi.hoisted(() => ({
   "storage.example.com": "93.184.215.14",
-  "files.home.arpa": "192.168.1.20",
+  "files.home.arpa": "2606:4700::6810:84e5",
   "storage.example.net": "10.0.0.7",
 }));
 vi.mock("node:dns", async (importOriginal) => ({
@@ -18,7 +19,7 @@ vi.mock("node:dns", async (importOriginal) => ({
     done: (error: Error | null, addresses?: object[]) => void,
   ) =>
     HOSTS[host]
-      ? done(null, [{ address: HOSTS[host], family: 4 }])
+      ? done(null, [{ address: HOSTS[host], family: isIP(HOSTS[host]) }])
       : done(new Error(`ENOTFOUND ${host}`)),
 }));
 
@@ -273,7 +274,10 @@ describe("sendMessageInChunks", () => {
       ["in the store", "minio://prism/generations/abc.png"],
       ["at a private address", "http://192.168.1.20:9000/prism/abc.png"],
       ["at a bare host name", "http://minio:9000/prism/abc.png"],
-      ["at a home network's name", "https://files.home.arpa/prism/abc.png"],
+      [
+        "at a home network's name for a public address",
+        "https://files.home.arpa/prism/abc.png",
+      ],
       [
         "at a public name for a private address",
         "https://storage.example.net/prism/abc.png",
