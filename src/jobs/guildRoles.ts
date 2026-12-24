@@ -9,7 +9,7 @@
 // cache, where every member would stay in the heap until the next restart.
 // ============================================================
 
-import { RESTJSONErrorCodes, Routes } from "discord.js";
+import { Events, RESTJSONErrorCodes, Routes } from "discord.js";
 import type { APIGuildMember, Guild } from "discord.js";
 import { assertGuildMembersIntent } from "#root/wrappers/DiscordWrapper.ts";
 
@@ -71,6 +71,24 @@ export function listGuildMembers(guild: Guild): Promise<ListedMember[]> {
   return read;
 }
 
+/** Keep the shared list true, so that a job run again does not repeat this. */
+function noteInRecentRead(
+  guild: Guild,
+  action: "add" | "remove",
+  userId: string,
+  roleId: string,
+): void {
+  recentReads.get(guild.id)?.then(
+    (members) => {
+      const member = members.find(({ id }) => id === userId);
+      if (!member) return;
+      const others = member.roleIds.filter((id) => id !== roleId);
+      member.roleIds = action === "add" ? [...others, roleId] : others;
+    },
+    () => {}, // whoever asked for the list hears that it failed
+  );
+}
+
 /** Give or take a role by user id, whether or not the member is in memory. */
 export async function changeRole(
   guild: Guild,
@@ -84,6 +102,7 @@ export async function changeRole(
     } else {
       await guild.members.removeRole({ user: userId, role: roleId });
     }
+    noteInRecentRead(guild, action, userId, roleId);
     return "done";
   } catch (error: unknown) {
     if (isNotInGuild(error)) return "gone";
@@ -97,20 +116,32 @@ export async function changeRole(
 
 /**
  * The wearers of one role that a job passes around. The member list is
- * read once per process; from then on the job's own changes, plus whoever
- * discord.js has in memory, keep it current.
+ * read once per process; from then on the job's own changes, departures
+ * and whoever discord.js has in memory keep it current. Anyone whose roles
+ * change by other hands, or who comes back, is in memory from then on.
  */
 export class RoleHolders {
   readonly roleId: string;
   private readonly known = new Set<string>();
   private isListed = false;
   private listAgainAt = 0;
+  private isWatching = false;
 
   constructor(roleId: string) {
     this.roleId = roleId;
   }
 
+  /** Leaving the server takes the role too. */
+  private watchDepartures(guild: Guild): void {
+    if (this.isWatching) return;
+    this.isWatching = true;
+    guild.client.on(Events.GuildMemberRemove, (member) => {
+      if (member.guild.id === guild.id) this.known.delete(member.id);
+    });
+  }
+
   async current(guild: Guild): Promise<Set<string>> {
+    this.watchDepartures(guild);
     if (!this.isListed && Date.now() >= this.listAgainAt) {
       try {
         for (const member of await listGuildMembers(guild)) {
@@ -123,6 +154,12 @@ export class RoleHolders {
           `❌ [guildRoles] Could not list who holds role ${this.roleId}; going by the members in memory for now:`,
           error,
         );
+      }
+    }
+    for (const userId of this.known) {
+      const member = guild.members.cache.get(userId);
+      if (member && !member.partial && !member.roles.cache.has(this.roleId)) {
+        this.known.delete(userId);
       }
     }
     const inMemory = guild.roles.cache.get(this.roleId)?.members;

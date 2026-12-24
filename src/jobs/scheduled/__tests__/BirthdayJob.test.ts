@@ -92,6 +92,19 @@ describe("assignBirthdayRoles", () => {
     expect(scene.holders(ROLE)).toEqual(["500001", "500002"]);
   });
 
+  it("repeats only the change that failed", async () => {
+    const scene = decemberGuild();
+    scene.addRole.mockRejectedValueOnce(networkError());
+    await expect(assignBirthdayRoles(scene.client, mongo)).rejects.toThrow();
+    scene.addRole.mockClear();
+    scene.removeRole.mockClear();
+    await assignBirthdayRoles(scene.client, mongo);
+    expect(scene.addRole.mock.calls).toEqual([
+      [{ user: "500001", role: ROLE }],
+    ]);
+    expect(scene.removeRole).not.toHaveBeenCalled();
+  });
+
   it("goes by the month in Los Angeles", async () => {
     vi.setSystemTime(new Date("2027-01-01T05:00:00Z")); // still Dec 31 there
     await assignBirthdayRoles(decemberGuild().client, mongo);

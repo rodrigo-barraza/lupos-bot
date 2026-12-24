@@ -3,11 +3,12 @@
 // ============================================================
 // `people` is the truth at Discord. The member list is served over REST in
 // real pages, roles change through members.addRole/removeRole, and
-// `inMemory` names the few members the discord.js cache would hold.
+// `inMemory` names the few members the discord.js cache would hold. Leaving
+// and coming back reach the client as the events Discord sends.
 // ============================================================
 
 import { vi } from "vitest";
-import { Collection } from "discord.js";
+import { Collection, Events } from "discord.js";
 import type { Client, Guild } from "discord.js";
 
 export const GUILD_ID = "609471635308937237";
@@ -67,18 +68,32 @@ export function makeFakeGuild({
     rolesOf(user).delete(role);
   });
 
+  type Listener = (subject: object) => void;
+  const listeners: [string, Listener][] = [];
   const client = {
     rest: { get: listMembers },
     guilds: { cache: new Map() },
     channels: { cache: new Map() },
     users: { cache: new Map() },
-    on: vi.fn(),
+    on: vi.fn((event: string, listener: Listener) => {
+      listeners.push([event, listener]);
+    }),
   };
+  const emit = (event: string, subject: object) => {
+    for (const [name, listener] of listeners) {
+      if (name === event) listener(subject);
+    }
+  };
+  const cached = new Set(inMemory);
+  const cachedMember = (userId: string) =>
+    cached.has(userId) && roles.has(userId)
+      ? { partial: false, roles: { cache: roles.get(userId)! } }
+      : undefined;
   const guild = {
     id: GUILD_ID,
     name: "Test Guild",
     client,
-    members: { addRole, removeRole },
+    members: { addRole, removeRole, cache: { get: cachedMember } },
     roles: {
       cache: new Collection(
         roleIds.map((roleId) => [
@@ -88,7 +103,7 @@ export function makeFakeGuild({
             name: `role-${roleId}`,
             get members() {
               return new Map(
-                inMemory
+                [...cached]
                   .filter((userId) => roles.get(userId)?.has(roleId))
                   .map((userId) => [userId, {}]),
               );
@@ -112,7 +127,17 @@ export function makeFakeGuild({
       [...roles]
         .filter(([, held]) => held.has(roleId))
         .map(([userId]) => userId),
-    leave: (userId: string) => roles.delete(userId),
+    emit,
+    leave: (userId: string) => {
+      roles.delete(userId);
+      cached.delete(userId);
+      emit(Events.GuildMemberRemove, { id: userId, guild });
+    },
+    /** Without the roles they had. discord.js keeps who it saw join. */
+    comeBack: (userId: string) => {
+      roles.set(userId, new Set());
+      cached.add(userId);
+    },
   };
 }
 
