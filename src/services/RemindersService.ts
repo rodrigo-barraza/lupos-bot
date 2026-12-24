@@ -36,6 +36,11 @@ import type {
 import type { Collection } from "mongodb";
 import MongoService from "#root/services/MongoService.ts";
 import { errorMessage, isRefusal } from "#root/services/discord/errors.ts";
+import {
+  formatReminderMessage,
+  pingedUserId,
+  readDueAt,
+} from "#root/services/ReminderText.ts";
 import { historyPermissions } from "#root/services/discord/ArchivableChannels.ts";
 import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
 import {
@@ -57,10 +62,7 @@ import {
   DISCORD_PAGE_SIZE,
   REMINDERS_COLLECTION,
   REMINDER_CLAIM_TTL_MS,
-  REMINDER_DELAY_MINUTES_MAX,
-  REMINDER_DELAY_MINUTES_MIN,
   REMINDER_DELIVERIES_PER_TICK,
-  REMINDER_LATE_AFTER_MS,
   REMINDER_MAX_DELIVERY_ATTEMPTS,
   REMINDER_MAX_PENDING_PER_GUILD,
   REMINDER_MAX_PENDING_PER_TARGET,
@@ -128,24 +130,19 @@ export interface DeliverySummary {
 }
 
 const MINUTE_MS = 60_000;
-const MAX_AHEAD_MS = REMINDER_DELAY_MINUTES_MAX * MINUTE_MS;
 /** How often a claim is renewed while its send is pending. */
 const CLAIM_RENEWAL_MS = MINUTE_MS;
 /** How far this machine's clock may run ahead of Discord's. */
 const CLOCK_SKEW_MS = 10_000;
-/** ISO 8601 date-time WITH an offset — the bot runs in America/Los_Angeles,
- * so an offset-less time would silently mean Pacific. */
-const ISO_WITH_OFFSET =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/i;
-
 // ─── Collection ───────────────────────────────────────────────────────
 
 let indexesEnsured = false;
 
 function collection(): Collection<ReminderDocument> {
-  const reminders = MongoService.getDb("local").collection<ReminderDocument>(
-    REMINDERS_COLLECTION,
-  );
+  const reminders =
+    MongoService.getDb("local").collection<ReminderDocument>(
+      REMINDERS_COLLECTION,
+    );
   if (!indexesEnsured) {
     indexesEnsured = true;
     ensureIndexes(reminders).catch((error: unknown) =>
@@ -174,11 +171,6 @@ async function ensureIndexes(
 /** Test hook: the next collection() call re-ensures indexes. */
 export function resetRemindersIndexState(): void {
   indexesEnsured = false;
-}
-
-/** Whom the reminder pings: the named member, else the requester. */
-function pingedUserId(reminder: Pick<ReminderDocument, "userId" | "targetUserId">): string {
-  return reminder.targetUserId ?? reminder.userId;
 }
 
 export function toPublicReminder(reminder: ReminderDocument): PublicReminder {
@@ -214,67 +206,6 @@ async function withGuildLock<Result>(
 
 // ─── Schedule ─────────────────────────────────────────────────────────
 
-function isPresent(value: unknown): boolean {
-  return value !== undefined && value !== null && value !== "";
-}
-
-/** `delayMinutes` (1–43200) OR `dueAt` (ISO 8601, 1 min–30 days ahead). */
-export function readDueAt(body: ActionBody, nowMs: number): Date {
-  const hasDelay = isPresent(body.delayMinutes);
-  const hasDueAt = isPresent(body.dueAt);
-  if (hasDelay && hasDueAt) {
-    throw new ActionError(400, "Give either delayMinutes or dueAt, not both.");
-  }
-  if (!hasDelay && !hasDueAt) {
-    throw new ActionError(
-      400,
-      `Give delayMinutes (${REMINDER_DELAY_MINUTES_MIN}–${REMINDER_DELAY_MINUTES_MAX}) or dueAt (an ISO 8601 time 1 minute to 30 days ahead).`,
-    );
-  }
-
-  if (hasDelay) {
-    const minutes =
-      typeof body.delayMinutes === "number" ||
-      typeof body.delayMinutes === "string"
-        ? Number(body.delayMinutes)
-        : NaN;
-    if (
-      !Number.isFinite(minutes) ||
-      minutes < REMINDER_DELAY_MINUTES_MIN ||
-      minutes > REMINDER_DELAY_MINUTES_MAX
-    ) {
-      throw new ActionError(
-        400,
-        `delayMinutes must be between ${REMINDER_DELAY_MINUTES_MIN} and ${REMINDER_DELAY_MINUTES_MAX} (30 days).`,
-      );
-    }
-    return new Date(nowMs + Math.round(minutes * MINUTE_MS));
-  }
-
-  const raw = body.dueAt;
-  const dueAtMs =
-    typeof raw === "string" && ISO_WITH_OFFSET.test(raw.trim())
-      ? Date.parse(raw.trim())
-      : NaN;
-  if (Number.isNaN(dueAtMs)) {
-    throw new ActionError(
-      400,
-      "dueAt must be an ISO 8601 time with a timezone offset, e.g. 2026-09-23T17:00:00Z or 2026-09-23T10:00:00-07:00.",
-    );
-  }
-  const aheadMs = dueAtMs - nowMs;
-  if (aheadMs < MINUTE_MS) {
-    throw new ActionError(
-      400,
-      `dueAt must be at least 1 minute from now (now is ${new Date(nowMs).toISOString()}).`,
-    );
-  }
-  if (aheadMs > MAX_AHEAD_MS) {
-    throw new ActionError(400, "dueAt can be at most 30 days from now.");
-  }
-  return new Date(dueAtMs);
-}
-
 function newReminderId(): string {
   return randomBytes(4).toString("hex");
 }
@@ -305,6 +236,48 @@ async function resolveReminderTarget(
   return target;
 }
 
+/** Refuses one more reminder than the caps allow. */
+async function assertRoomForOne(
+  guild: Guild,
+  requester: GuildMember,
+  target: GuildMember | null,
+) {
+  const reminders = collection();
+  const [userPending, guildPending, targetPending] = await Promise.all([
+    reminders.countDocuments({
+      guildId: guild.id,
+      userId: requester.id,
+      status: "pending",
+    }),
+    reminders.countDocuments({ guildId: guild.id, status: "pending" }),
+    target
+      ? reminders.countDocuments({
+          guildId: guild.id,
+          targetUserId: target.id,
+          status: "pending",
+        })
+      : Promise.resolve(0),
+  ]);
+  if (userPending >= REMINDER_MAX_PENDING_PER_USER) {
+    throw new ActionError(
+      429,
+      `You already have ${REMINDER_MAX_PENDING_PER_USER} reminders pending in this server — cancel one or wait for one to go off.`,
+    );
+  }
+  if (guildPending >= REMINDER_MAX_PENDING_PER_GUILD) {
+    throw new ActionError(
+      429,
+      `This server already has ${REMINDER_MAX_PENDING_PER_GUILD} reminders pending — try again after some go off.`,
+    );
+  }
+  if (target && targetPending >= REMINDER_MAX_PENDING_PER_TARGET) {
+    throw new ActionError(
+      429,
+      `${target.user.username} already has ${REMINDER_MAX_PENDING_PER_TARGET} reminders from other people pending in this server — wait for one to go off.`,
+    );
+  }
+}
+
 /**
  * Schedules a reminder in the conversation's channel for the requester,
  * or for one other member (`pingUserId`). The requester and Lupos must
@@ -320,7 +293,10 @@ export async function createReminder(
   const dueAt = readDueAt(body, nowMs);
   const pingUserId = readOptionalSnowflake(body.pingUserId, "pingUserId");
 
-  const { guild, channel, requester } = await resolveActionContext(client, body);
+  const { guild, channel, requester } = await resolveActionContext(
+    client,
+    body,
+  );
   assertRequesterCan(channel, requester, [], "set reminders");
   // Naming yourself is just a reminder of your own.
   const target =
@@ -342,39 +318,7 @@ export async function createReminder(
 
   const reminders = collection();
   return withGuildLock(guild.id, async () => {
-    const [userPending, guildPending, targetPending] = await Promise.all([
-      reminders.countDocuments({
-        guildId: guild.id,
-        userId: requester.id,
-        status: "pending",
-      }),
-      reminders.countDocuments({ guildId: guild.id, status: "pending" }),
-      target
-        ? reminders.countDocuments({
-            guildId: guild.id,
-            targetUserId: target.id,
-            status: "pending",
-          })
-        : Promise.resolve(0),
-    ]);
-    if (userPending >= REMINDER_MAX_PENDING_PER_USER) {
-      throw new ActionError(
-        429,
-        `You already have ${REMINDER_MAX_PENDING_PER_USER} reminders pending in this server — cancel one or wait for one to go off.`,
-      );
-    }
-    if (guildPending >= REMINDER_MAX_PENDING_PER_GUILD) {
-      throw new ActionError(
-        429,
-        `This server already has ${REMINDER_MAX_PENDING_PER_GUILD} reminders pending — try again after some go off.`,
-      );
-    }
-    if (target && targetPending >= REMINDER_MAX_PENDING_PER_TARGET) {
-      throw new ActionError(
-        429,
-        `${target.user.username} already has ${REMINDER_MAX_PENDING_PER_TARGET} reminders from other people pending in this server — wait for one to go off.`,
-      );
-    }
+    await assertRoomForOne(guild, requester, target);
 
     const document: ReminderDocument = {
       id: newReminderId(),
@@ -504,7 +448,10 @@ export async function cancelReminder(
       ...mineOrAimedAtMe(userId),
     });
     if (own) {
-      throw new ActionError(409, `That reminder ${FINISHED_PHRASES[own.status]}.`);
+      throw new ActionError(
+        409,
+        `That reminder ${FINISHED_PHRASES[own.status]}.`,
+      );
     }
     throw new ActionError(
       404,
@@ -518,27 +465,6 @@ export async function cancelReminder(
 }
 
 // ─── Delivery ─────────────────────────────────────────────────────────
-
-/**
- * `⏰ <@user> text` — signed with the requester when it pings someone
- * else, and with a late note when it went out well after its time (the
- * bot was down, or Discord was failing). Only the pinged user is in
- * `allowedMentions`, so the signature names the requester silently.
- */
-export function formatReminderMessage(
-  reminder: Pick<ReminderDocument, "userId" | "targetUserId" | "text" | "dueAt">,
-  nowMs: number,
-): string {
-  const lines = [`⏰ <@${pingedUserId(reminder)}> ${reminder.text}`];
-  if (reminder.targetUserId) {
-    lines.push(`-# Reminder from <@${reminder.userId}>`);
-  }
-  if (nowMs - reminder.dueAt.getTime() > REMINDER_LATE_AFTER_MS) {
-    const dueUnixSeconds = Math.floor(reminder.dueAt.getTime() / 1000);
-    lines.push(`-# Sorry, this is late — it was due <t:${dueUnixSeconds}:R>.`);
-  }
-  return lines.join("\n");
-}
 
 /**
  * Atomically takes the most overdue unclaimed reminder (or a stale
@@ -705,10 +631,7 @@ async function resolveDeliveryChannel(
     return "Lupos can no longer post in that channel.";
   }
   // Without it Discord lists no messages, which looks like none was posted.
-  if (
-    reminder.sendStartedAt &&
-    !permissions.has(historyPermissions(channel))
-  ) {
+  if (reminder.sendStartedAt && !permissions.has(historyPermissions(channel))) {
     return "Lupos could not check whether it was already posted.";
   }
   return channel;
@@ -933,8 +856,6 @@ const RemindersService = {
   listReminders,
   cancelReminder,
   deliverDueReminders,
-  formatReminderMessage,
-  readDueAt,
 };
 
 export default RemindersService;
