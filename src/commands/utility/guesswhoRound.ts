@@ -10,6 +10,7 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  DiscordjsError,
   EmbedBuilder,
   RESTJSONErrorCodes,
 } from "discord.js";
@@ -20,6 +21,7 @@ import type {
   InteractionCollector,
   Message,
 } from "discord.js";
+import { isRefusal } from "#root/services/discord/errors.ts";
 import { WRONG_GUESS_ROASTS } from "../../constants/GuessWhoConstants.ts";
 import { clipped } from "#root/services/discord/ReplyChunks.ts";
 import { getMongoDb } from "./commandUtils.ts";
@@ -342,11 +344,9 @@ async function askForUnanswered(round: Round) {
   );
 }
 
-/** Whether Discord said no, rather than being out of reach. */
-function isRefusal(error: unknown) {
-  const { status = 0 } = error as { status?: number };
-  return status >= 400 && status < 500;
-}
+/** Refused by Discord, or by discord.js because the channel is gone. */
+const isFinal = (error: unknown) =>
+  isRefusal(error) || error instanceof DiscordjsError;
 
 /**
  * Shows the answer on the round's message, or on a new one when Discord
@@ -358,7 +358,7 @@ async function postEnding(round: Round, message: Message): Promise<Message> {
   try {
     return await message.edit(ended);
   } catch (error: unknown) {
-    if (!isRefusal(error)) throw error;
+    if (!isFinal(error)) throw error;
     const { code } = error as { code?: number };
     if (code === RESTJSONErrorCodes.UnknownMessage) return message;
     console.error(
@@ -368,8 +368,11 @@ async function postEnding(round: Round, message: Message): Promise<Message> {
   }
   const { channel } = round.interaction;
   if (!channel || !("send" in channel)) return message;
-  return channel.send(ended).catch((error: unknown) => {
-    if (!isRefusal(error)) throw error;
+  // A send whose answer was lost is not posted twice when it is repeated.
+  const nonce = `${round.interaction.id}-${round.unanswered.size}`;
+  const anew = { ...ended, nonce, enforceNonce: true };
+  return channel.send(anew).catch((error: unknown) => {
+    if (!isFinal(error)) throw error;
     return message;
   });
 }

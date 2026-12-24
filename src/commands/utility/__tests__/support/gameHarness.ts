@@ -7,7 +7,12 @@
 // ============================================================
 
 import { EventEmitter } from "node:events";
-import { ChannelType, Events } from "discord.js";
+import {
+  ChannelType,
+  DiscordAPIError,
+  Events,
+  RESTJSONErrorCodes,
+} from "discord.js";
 import type { ChatInputCommandInteraction, Client, Guild } from "discord.js";
 import { vi } from "vitest";
 import { collection, resetMongo } from "./walletMongo.ts";
@@ -38,6 +43,10 @@ export const discordFailures = {
   editReply: 0,
   timeout: 0,
 };
+
+/** What discord.js throws when Discord says no. */
+export const refusal = (code: number) =>
+  new DiscordAPIError({ code, message: "" }, code, 404, "PATCH", "", {});
 
 function discordCall(kind: keyof typeof discordFailures) {
   if (discordFailures[kind] <= 0) return;
@@ -150,12 +159,7 @@ export class FakeMessage {
   }
 
   async edit(changes: Payload) {
-    if (this.deleted) {
-      throw Object.assign(new Error("Unknown Message"), {
-        code: 10008,
-        status: 404,
-      });
-    }
+    if (this.deleted) throw refusal(RESTJSONErrorCodes.UnknownMessage);
     discordCall("edit");
     refuseTooLong(changes);
     return Object.assign(this, changes);

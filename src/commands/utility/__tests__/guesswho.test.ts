@@ -1,3 +1,8 @@
+import {
+  DiscordjsError,
+  DiscordjsErrorCodes,
+  RESTJSONErrorCodes,
+} from "discord.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CHANNEL_ID,
@@ -9,6 +14,7 @@ import {
   failCommit,
   ledger,
   posted,
+  refusal,
   rigRandom,
   runCommand,
   settle,
@@ -223,16 +229,43 @@ describe("a round", () => {
 
   it("reveals the answer anew once its message takes no more edits", async () => {
     const message = await round();
-    const expired = Object.assign(new Error("Invalid Webhook Token"), {
-      code: 50027,
-      status: 401,
-    });
-    vi.spyOn(message, "edit").mockRejectedValue(expired);
+    vi.spyOn(message, "edit").mockRejectedValue(
+      refusal(RESTJSONErrorCodes.InvalidWebhookToken),
+    );
     await vi.advanceTimersByTimeAsync(60_000);
     expect(posted).toHaveLength(2);
     expect(embed(posted[1]).title).toContain("ENDED");
     await vi.advanceTimersByTimeAsync(600_000);
     expect(posted).toHaveLength(2);
+  });
+
+  it("names its new message, so that one whose answer was lost is not posted twice", async () => {
+    const message = await round();
+    vi.spyOn(message, "edit").mockRejectedValue(
+      refusal(RESTJSONErrorCodes.InvalidWebhookToken),
+    );
+    const send = vi.spyOn(message.channel, "send");
+    send.mockRejectedValueOnce(new Error("socket hang up"));
+    await vi.advanceTimersByTimeAsync(65_000);
+    const [first, second] = send.mock.calls.map(([payload]) => payload);
+    expect(first).toMatchObject({ enforceNonce: true });
+    expect(second).toMatchObject({ nonce: (first as { nonce?: string }).nonce });
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it("gives up once its channel is gone", async () => {
+    const message = await round();
+    const gone = vi.spyOn(message, "edit").mockImplementation(async () => {
+      // What discord.js says of a message whose channel it no longer has.
+      throw new DiscordjsError(DiscordjsErrorCodes.ChannelNotCached);
+    });
+    vi.spyOn(message.channel, "send").mockRejectedValue(
+      refusal(RESTJSONErrorCodes.UnknownChannel),
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+    const asked = gone.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(gone).toHaveBeenCalledTimes(asked);
   });
 
   it("goes by the guess that was saved when the next click asks for it", async () => {
