@@ -241,12 +241,15 @@ describe("assignActivityRoles", () => {
   });
 
   it("counts reactors past the first hundred, and super reactions", async () => {
+    // 5000 leads by 4 to 3, and has 2 as soon as either kind is missed.
     const hundred = Array.from({ length: 100 }, (_, i) => String(1000 + i));
+    const crowded = { fire: [...hundred, "5000"] };
     const scene = makeScene(
       [
-        makeMessage(1, 5, "1", { fire: [...hundred, "5000"] }),
-        makeMessage(2, 4, "1", { wolf: ["1000"] }, { moon: ["5000"] }),
-        makeMessage(3, 3, "1", {}, { moon: ["5000"] }),
+        makeMessage(1, 5, "1", crowded),
+        makeMessage(2, 4, "1", crowded),
+        makeMessage(3, 3, "1", { wolf: ["1000"] }, { moon: ["5000"] }),
+        makeMessage(4, 2, "1", {}, { moon: ["5000"] }),
       ],
       [{ id: "1" }, { id: "1000" }, { id: "5000" }],
     );
