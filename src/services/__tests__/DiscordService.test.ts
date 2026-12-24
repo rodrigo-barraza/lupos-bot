@@ -10,6 +10,7 @@ vi.mock("discord.js", () => ({
   ButtonBuilder: vi.fn(),
   ButtonStyle: {},
   MessageFlags: {},
+  PermissionFlagsBits: {},
   Events: {},
   ActivityType: { Custom: 4 },
   GatewayIntentBits: {},
@@ -54,9 +55,6 @@ vi.mock("../../wrappers/DiscordWrapper", () => ({
 vi.mock("../YouTubeService", () => ({
   default: {},
 }));
-vi.mock("../LightsService", () => ({
-  default: {},
-}));
 vi.mock("../MongoService", () => ({
   default: {
     getClient: vi.fn().mockReturnValue(null),
@@ -89,6 +87,12 @@ vi.mock("../AccountGuardService", () => ({
   kickIfForbiddenCombo: vi.fn(),
   purgeByAccountAge: vi.fn(),
 }));
+vi.mock("../discord/ReactionHighlights", () => ({
+  default: {},
+}));
+vi.mock("../discord/DeletedThreadWatch", () => ({
+  default: {},
+}));
 
 // ── Jobs ─────────────────────────────────────────────────────────────────────
 vi.mock("../../jobs/scheduled/BirthdayJob", () => ({
@@ -110,8 +114,7 @@ vi.mock("../../jobs/event-driven/ReactJob", () => ({
   default: {},
 }));
 
-const DiscordService = (await import("../DiscordService.ts"))
-  .default;
+const DiscordService = (await import("../DiscordService.ts")).default;
 
 describe("DiscordService", () => {
   it("should be defined", () => {

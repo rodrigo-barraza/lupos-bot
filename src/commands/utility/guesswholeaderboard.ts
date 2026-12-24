@@ -93,7 +93,10 @@ export default {
       name: "📈 Stats",
       value: [
         `**Best:** ${bestPlayer.displayName} (${bestPlayer.score} pts)`,
-        `**Worst:** ${worstPlayer.displayName} (${worstPlayer.score} pts)`,
+        // Alone, the best player is not the worst one too.
+        ...(totalPlayers > 1
+          ? [`**Worst:** ${worstPlayer.displayName} (${worstPlayer.score} pts)`]
+          : []),
         `**Average Score:** ${avgScore.toFixed(1)} pts`,
         `**Total Players:** ${totalPlayers}`,
       ].join("\n"),

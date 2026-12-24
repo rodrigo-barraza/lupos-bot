@@ -11,22 +11,29 @@
  * mugs together) per day in a guild.
  */
 
+import { randomUUID } from "node:crypto";
 import type { Client, Guild, Message } from "discord.js";
+import type { ClientSession } from "mongodb";
 import { getMongoDb } from "../commandUtils.ts";
 import {
-  adjustGold,
+  fetchLiveStreak,
   fetchWallet,
-  getGoldCollections,
+  seedHoard,
+  userInfoFromMember,
+  walletsCollection,
 } from "./goldRepository.ts";
+import type { GoldMovement } from "./goldRepository.ts";
+import { transferGold } from "./goldEscrow.ts";
+import type { Transfer } from "./goldEscrow.ts";
+import { GoldRefusal, tryOnce } from "./goldTransaction.ts";
 import { computeScatterPileCount, formatGold, utcDay } from "./goldMath.ts";
 import ActivityGold from "./activityGold.ts";
 import {
   buildScatterAssignments,
-  creditScatter,
   formatScatterLine,
   pickScatterTargets,
 } from "./goldScatter.ts";
-import type { ScatterTarget } from "./goldScatter.ts";
+import type { ScatterAssignment, ScatterTarget } from "./goldScatter.ts";
 
 // ─── Hard Caps (enforced here, not in the persona prompt) ─────────────
 
@@ -53,129 +60,71 @@ const DAILY_ACTIONS_COLLECTION = "LuposGoldDailyActions";
 // (guildId, targetId, day), which requester documents do not have.
 const REQUESTER_DAILY_ACTIONS_COLLECTION = "LuposGoldRequesterDailyActions";
 
-let dailyActionsIndexEnsured = false;
-let requesterActionsIndexEnsured = false;
+// ─── Moving the Wolf's Gold ───────────────────────────────────────────
 
-function getDailyActionsCollection() {
-  const collection = getMongoDb().collection(DAILY_ACTIONS_COLLECTION);
-  if (!dailyActionsIndexEnsured) {
-    dailyActionsIndexEnsured = true;
-    collection
-      .createIndex({ guildId: 1, targetId: 1, day: 1 }, { unique: true })
-      .catch((err: unknown) =>
-        console.error("Failed to ensure LuposGoldDailyActions index:", err),
-      );
-  }
-  return collection;
-}
-
-/**
- * Atomically consumes one unit of today's gift/mug allowance for a
- * target. Returns false when the cap is already spent.
- */
-async function tryConsumeDailyAllowance(
-  guildId: string,
-  targetId: string,
-  kind: "gifts" | "mugs",
-): Promise<boolean> {
-  const collection = getDailyActionsCollection();
-  const day = utcDay();
-  const cap =
-    kind === "gifts"
-      ? LUPOS_GIFTS_PER_TARGET_PER_DAY
-      : LUPOS_MUGS_PER_TARGET_PER_DAY;
-
-  try {
-    const doc = await collection.findOneAndUpdate(
-      { guildId, targetId, day, [kind]: { $not: { $gte: cap } } },
-      { $inc: { [kind]: 1 }, $set: { updatedAt: Date.now() } },
-      { upsert: true, returnDocument: "after" },
-    );
-    return doc !== null;
-  } catch (error: unknown) {
-    if ((error as { code?: number }).code === 11000) {
-      // Doc exists but the filter rejected it (cap hit), or we lost an
-      // upsert race — retry once without upsert to disambiguate.
-      const doc = await collection.findOneAndUpdate(
-        { guildId, targetId, day, [kind]: { $not: { $gte: cap } } },
-        { $inc: { [kind]: 1 }, $set: { updatedAt: Date.now() } },
-        { returnDocument: "after" },
-      );
-      return doc !== null;
-    }
-    throw error;
-  }
-}
-
-function getRequesterActionsCollection() {
-  const collection = getMongoDb().collection(
-    REQUESTER_DAILY_ACTIONS_COLLECTION,
+/** Spends one of the day's `cap`, or refuses the movement it is part of. */
+async function spendAllowance(
+  session: ClientSession,
+  collectionName: string,
+  whose: { guildId: string; day: string } & Record<string, string>,
+  counter: string,
+  cap: number,
+  refusal: "daily_cap" | "requester_cap",
+) {
+  const collection = getMongoDb().collection(collectionName);
+  const spent = await collection.findOne(whose, { session });
+  if ((spent?.[counter] ?? 0) >= cap) throw new GoldRefusal(refusal);
+  await collection.updateOne(
+    whose,
+    { $inc: { [counter]: 1 }, $set: { updatedAt: Date.now() } },
+    { session, upsert: true },
   );
-  if (!requesterActionsIndexEnsured) {
-    requesterActionsIndexEnsured = true;
-    collection
-      .createIndex({ guildId: 1, requesterId: 1, day: 1 }, { unique: true })
-      .catch((err: unknown) =>
-        console.error(
-          "Failed to ensure LuposGoldRequesterDailyActions index:",
-          err,
-        ),
-      );
-  }
-  return collection;
+}
+
+interface WolfAction {
+  kind: "gifts" | "mugs";
+  targetId: string;
+  /** Whom Lupos is answering; nobody outside a Discord conversation. */
+  requesterId: string | undefined;
+  from: { userId: string; userInfo: { username: string; displayName: string } };
+  to: GoldMovement[];
+  meta: Record<string, unknown>;
 }
 
 /**
- * Atomically consumes one of today's gold actions for a requester —
- * the same capped upsert as tryConsumeDailyAllowance. Returns false
- * when all five are spent.
+ * Moves gold because Lupos wants to. The day's limits are spent by the
+ * same transaction, so only an action that moved gold counts.
  */
-async function tryConsumeRequesterAllowance(
-  guildId: string,
-  requesterId: string,
-  day: string,
-): Promise<boolean> {
-  const collection = getRequesterActionsCollection();
-  const filter = {
-    guildId,
-    requesterId,
-    day,
-    actions: { $not: { $gte: LUPOS_GOLD_ACTIONS_PER_REQUESTER_PER_DAY } },
-  };
-  const update = { $inc: { actions: 1 }, $set: { updatedAt: Date.now() } };
-  try {
-    const doc = await collection.findOneAndUpdate(filter, update, {
-      upsert: true,
-      returnDocument: "after",
-    });
-    return doc !== null;
-  } catch (error: unknown) {
-    if ((error as { code?: number }).code === 11000) {
-      // Cap hit (the upsert collided with the capped doc) or a lost
-      // upsert race — retry once without upsert to disambiguate.
-      const doc = await collection.findOneAndUpdate(filter, update, {
-        returnDocument: "after",
-      });
-      return doc !== null;
-    }
-    throw error;
-  }
-}
-
-/** Hands back an action that moved no gold (so only real ones count). */
-async function refundRequesterAllowance(
-  guildId: string,
-  requesterId: string,
-  day: string,
-): Promise<void> {
-  await getRequesterActionsCollection()
-    .updateOne(
-      { guildId, requesterId, day, actions: { $gt: 0 } },
-      { $inc: { actions: -1 }, $set: { updatedAt: Date.now() } },
-    )
-    .catch((err: unknown) =>
-      console.error("Failed to refund a requester gold action:", err),
-    );
+function moveForWolf(guildId: string, action: WolfAction) {
+  const { kind, targetId, requesterId, from, to, meta } = action;
+  const day = utcDay();
+  return tryOnce<Transfer, "daily_cap" | "requester_cap" | "insufficient">(
+    randomUUID(),
+    async (session) => {
+      if (requesterId) {
+        await spendAllowance(
+          session,
+          REQUESTER_DAILY_ACTIONS_COLLECTION,
+          { guildId, requesterId, day },
+          "actions",
+          LUPOS_GOLD_ACTIONS_PER_REQUESTER_PER_DAY,
+          "requester_cap",
+        );
+      }
+      await spendAllowance(
+        session,
+        DAILY_ACTIONS_COLLECTION,
+        { guildId, targetId, day },
+        kind,
+        kind === "gifts"
+          ? LUPOS_GIFTS_PER_TARGET_PER_DAY
+          : LUPOS_MUGS_PER_TARGET_PER_DAY,
+        "daily_cap",
+      );
+      const reason = kind === "gifts" ? "lupos_gift" : "lupos_mug";
+      return transferGold(session, guildId, from, reason, to, meta);
+    },
+  );
 }
 
 export interface RequesterCapResult {
@@ -184,60 +133,32 @@ export interface RequesterCapResult {
   summary: string;
 }
 
-/**
- * Runs a gold action against the requester's daily allowance: refused
- * up front when it is spent, refunded when the action moves no gold.
- * No requester (a caller outside a Discord conversation) = no cap.
- */
-async function withRequesterAllowance<Result extends { ok: boolean }>(
-  guildId: string,
-  requesterUserId: string | undefined,
-  action: () => Promise<Result>,
-): Promise<Result | RequesterCapResult> {
-  if (!requesterUserId) return action();
-  const day = utcDay();
-  const allowed = await tryConsumeRequesterAllowance(
-    guildId,
-    requesterUserId,
-    day,
-  );
-  if (!allowed) {
-    return {
-      ok: false,
-      reason: "requester_cap",
-      summary: `You've already had Lupos move gold ${LUPOS_GOLD_ACTIONS_PER_REQUESTER_PER_DAY} times today — no more gifts or muggings on your say-so until tomorrow (UTC).`,
-    };
-  }
-  let result: Result;
-  try {
-    result = await action();
-  } catch (error: unknown) {
-    await refundRequesterAllowance(guildId, requesterUserId, day);
-    throw error;
-  }
-  if (!result.ok) {
-    await refundRequesterAllowance(guildId, requesterUserId, day);
-  }
-  return result;
-}
+const REQUESTER_CAP: RequesterCapResult = {
+  ok: false,
+  reason: "requester_cap",
+  summary: `You've already had Lupos move gold ${LUPOS_GOLD_ACTIONS_PER_REQUESTER_PER_DAY} times today — no more gifts or muggings on your say-so until tomorrow (UTC).`,
+};
+
+/** Mongo went silent at the wrong moment, and cannot be asked either. */
+const UNCLEAR = {
+  ok: false,
+  reason: "unknown",
+  summary:
+    "The gold may or may not have moved: the bank stopped answering. Check the balances before trying again.",
+} as const;
+
+const WOLF_INFO = { username: "Lupos", displayName: "Lupos" };
 
 /**
- * Ensures the wolf's wallet exists in this guild, seeding the hoard on
- * first touch so the wolf has something to give before his first mug.
+ * The wolf's wallet in this guild, with the starting hoard paid in once:
+ * gold may have reached the wallet (a scatter, a tribute) before the wolf
+ * first needed it, so its existence says nothing about the seed.
  * Exported for the heist (the hoard is the raid target).
  */
 export async function ensureWolfWallet(guildId: string, botUserId: string) {
   const wallet = await fetchWallet(guildId, botUserId);
-  if (wallet) return wallet;
-  await adjustGold(
-    guildId,
-    botUserId,
-    LUPOS_HOARD_SEED_GOLD,
-    "lupos_hoard_seed",
-    {
-      userInfo: { username: "Lupos", displayName: "Lupos" },
-    },
-  );
+  if (wallet?.hoardSeeded) return wallet;
+  await seedHoard(guildId, botUserId, LUPOS_HOARD_SEED_GOLD, WOLF_INFO);
   return fetchWallet(guildId, botUserId);
 }
 
@@ -265,9 +186,8 @@ export async function luposGetGoldBalance(
 
   let rank: number | null = null;
   if (wallet) {
-    const { walletsCollection } = getGoldCollections();
     rank =
-      (await walletsCollection.countDocuments({
+      (await walletsCollection().countDocuments({
         guildId,
         balance: { $gt: wallet.balance },
       })) + 1;
@@ -279,7 +199,7 @@ export async function luposGetGoldBalance(
     balance: wallet?.balance ?? 0,
     balanceDisplay: formatGold(wallet?.balance ?? 0),
     lifetimeEarned: wallet?.lifetimeEarned ?? 0,
-    dailyStreak: wallet?.dailyStreak ?? 0,
+    dailyStreak: wallet ? await fetchLiveStreak(guildId, wallet) : 0,
     earnedTodayFromActivity: todayActivity.totalEarned,
     todayActivity,
     leaderboardRank: rank,
@@ -300,7 +220,12 @@ export type LuposGiftResult =
     }
   | {
       ok: false;
-      reason: "daily_cap" | "hoard_empty" | "target_is_bot" | "failed";
+      reason:
+        | "daily_cap"
+        | "hoard_empty"
+        | "target_is_bot"
+        | "failed"
+        | "unknown";
       summary: string;
     };
 
@@ -308,7 +233,7 @@ export type LuposGiftResult =
  * Gives gold from the wolf's hoard to a member. Clamped to 1-5g and at
  * most once per target per UTC day, regardless of what the model asks;
  * with a `requesterUserId`, it also spends one of their five daily gold
- * actions (refunded if no gold moves).
+ * actions.
  */
 export async function luposGiveGold(
   client: Client,
@@ -318,18 +243,6 @@ export async function luposGiveGold(
   note: string | undefined,
   requesterUserId?: string,
 ): Promise<LuposGiftResult | RequesterCapResult> {
-  return withRequesterAllowance(guild.id, requesterUserId, () =>
-    giveGold(client, guild, targetUserId, requestedAmount, note),
-  );
-}
-
-async function giveGold(
-  client: Client,
-  guild: Guild,
-  targetUserId: string,
-  requestedAmount: number,
-  note: string | undefined,
-): Promise<LuposGiftResult> {
   const botUserId = client.user!.id;
   const targetMember = await guild.members
     .fetch(targetUserId)
@@ -348,56 +261,61 @@ async function giveGold(
     LUPOS_GIFT_MAX,
   );
 
-  const allowed = await tryConsumeDailyAllowance(
-    guild.id,
-    targetUserId,
-    "gifts",
-  );
-  if (!allowed) {
-    return {
-      ok: false,
-      reason: "daily_cap",
-      summary: `Already gifted ${targetMember.displayName} today — one gift per person per day.`,
-    };
-  }
+  const hoardEmpty: LuposGiftResult = {
+    ok: false,
+    reason: "hoard_empty",
+    summary:
+      "The hoard is empty — the wolf has nothing left to give. Mug someone first.",
+  };
+  const wolfWallet = await ensureWolfWallet(guild.id, botUserId);
+  if ((wolfWallet?.balance ?? 0) < amount) return hoardEmpty;
 
-  await ensureWolfWallet(guild.id, botUserId);
-  const debit = await adjustGold(guild.id, botUserId, -amount, "lupos_gift", {
-    userInfo: { username: "Lupos", displayName: "Lupos" },
+  const gift = await moveForWolf(guild.id, {
+    kind: "gifts",
+    targetId: targetUserId,
+    requesterId: requesterUserId,
+    from: { userId: botUserId, userInfo: WOLF_INFO },
+    to: [
+      {
+        userId: targetUserId,
+        amount,
+        reason: "lupos_gift",
+        userInfo: userInfoFromMember(targetMember, targetMember.user),
+        meta: { from: botUserId, note },
+      },
+    ],
     meta: { to: targetUserId, note },
   });
-  if (!debit.ok) {
-    return {
-      ok: false,
-      reason: debit.error === "insufficient" ? "hoard_empty" : "failed",
-      summary:
-        debit.error === "insufficient"
-          ? "The hoard is empty — the wolf has nothing left to give. Mug someone first."
-          : "The gift failed — no gold moved.",
-    };
+  if (!gift.ok) {
+    switch (gift.error) {
+      case "requester_cap":
+        return REQUESTER_CAP;
+      case "daily_cap":
+        return {
+          ok: false,
+          reason: "daily_cap",
+          summary: `Already gifted ${targetMember.displayName} today — one gift per person per day.`,
+        };
+      case "insufficient":
+        return hoardEmpty;
+      case "unknown":
+        return UNCLEAR;
+      case "failed":
+        return {
+          ok: false,
+          reason: "failed",
+          summary: "The gift failed — no gold moved.",
+        };
+    }
   }
 
-  const credit = await adjustGold(
-    guild.id,
-    targetUserId,
-    amount,
-    "lupos_gift",
-    {
-      userInfo: {
-        username: targetMember.user.username,
-        displayName: targetMember.displayName,
-      },
-      meta: { from: botUserId, note },
-    },
-  );
-  const targetBalance = credit.ok ? credit.balance : 0;
-
+  const [targetBalance] = gift.received;
   return {
     ok: true,
     amount,
     targetBalance,
-    hoardBalance: debit.balance,
-    summary: `Gave ${formatGold(amount)} from the hoard to ${targetMember.displayName} (their balance: ${formatGold(targetBalance)}, hoard: ${formatGold(debit.balance)}).`,
+    hoardBalance: gift.balance,
+    summary: `Gave ${formatGold(amount)} from the hoard to ${targetMember.displayName} (their balance: ${formatGold(targetBalance)}, hoard: ${formatGold(gift.balance)}).`,
   };
 }
 
@@ -416,7 +334,7 @@ export type LuposMugResult =
     }
   | {
       ok: false;
-      reason: "daily_cap" | "broke" | "target_is_bot" | "failed";
+      reason: "daily_cap" | "broke" | "target_is_bot" | "failed" | "unknown";
       summary: string;
     };
 
@@ -425,8 +343,7 @@ export type LuposMugResult =
  * per target per UTC day. Half the time the wolf fumbles and the loot
  * scatters across recent talkers in the channel — the wolf himself is in
  * that pool and may snatch a pile of his own stolen gold. With a
- * `requesterUserId`, it also spends one of their five daily gold actions
- * (refunded if no gold moves).
+ * `requesterUserId`, it also spends one of their five daily gold actions.
  */
 export async function luposMugGold(
   client: Client,
@@ -437,19 +354,6 @@ export async function luposMugGold(
   note: string | undefined,
   requesterUserId?: string,
 ): Promise<LuposMugResult | RequesterCapResult> {
-  return withRequesterAllowance(guild.id, requesterUserId, () =>
-    mugGold(client, guild, channelId, targetUserId, requestedAmount, note),
-  );
-}
-
-async function mugGold(
-  client: Client,
-  guild: Guild,
-  channelId: string | undefined,
-  targetUserId: string,
-  requestedAmount: number,
-  note: string | undefined,
-): Promise<LuposMugResult> {
   const botUserId = client.user!.id;
   const targetMember = await guild.members
     .fetch(targetUserId)
@@ -477,91 +381,123 @@ async function mugGold(
     };
   }
 
-  const allowed = await tryConsumeDailyAllowance(
-    guild.id,
-    targetUserId,
-    "mugs",
-  );
-  if (!allowed) {
-    return {
-      ok: false,
-      reason: "daily_cap",
-      summary: `${targetMember.displayName} has already been shaken down ${LUPOS_MUGS_PER_TARGET_PER_DAY} times today — even wolves have limits.`,
-    };
-  }
-
-  const debit = await adjustGold(guild.id, targetUserId, -amount, "lupos_mug", {
-    userInfo: {
-      username: targetMember.user.username,
-      displayName: targetMember.displayName,
-    },
-    meta: { by: botUserId, note },
-  });
-  if (!debit.ok) {
-    return {
-      ok: false,
-      reason: "failed",
-      summary: "The mugging failed — no gold moved.",
-    };
-  }
-
-  await ensureWolfWallet(guild.id, botUserId);
+  const wolfWallet = await ensureWolfWallet(guild.id, botUserId);
 
   // 50/50: the loot joins the hoard, or the wolf fumbles it and it
-  // scatters across the recent conversation.
+  // scatters across the recent conversation. With nobody around to catch
+  // the fumble, the wolf keeps it after all.
   const fumbled = Math.random() < LUPOS_MUG_DROP_CHANCE;
-  if (fumbled) {
-    const pool = await buildChannelBystanderPool(
-      guild,
-      channelId,
-      targetUserId,
-      botUserId,
-    );
-    const targets = pickScatterTargets(
-      pool,
-      computeScatterPileCount(amount, pool.length),
-    );
-    if (targets.length > 0) {
-      const assignments = buildScatterAssignments(amount, targets);
-      await creditScatter(guild.id, assignments, "mug_pickup", {
-        muggedFrom: targetUserId,
-        muggedBy: botUserId,
-        note,
-      });
-      const scatterText = formatScatterLine(assignments);
-      const wolfPile = assignments.find(
-        (assignment) => assignment.target.userId === botUserId,
-      );
-      const wolfWallet = await fetchWallet(guild.id, botUserId);
-      return {
-        ok: true,
-        outcome: "scattered",
-        amount,
-        victimBalance: debit.balance,
-        hoardBalance: wolfWallet?.balance ?? 0,
-        scatterText,
-        summary:
-          `Mugged ${formatGold(amount)} from ${targetMember.displayName} but FUMBLED it — the loot scattered: ${scatterText}` +
-          (wolfPile
-            ? ` (the wolf snatched ${formatGold(wolfPile.amount)} back)`
-            : ""),
-      };
+  const piles = fumbled
+    ? await scatterMuggedGold(guild, channelId, targetUserId, botUserId, amount)
+    : [];
+  const shares =
+    piles.length > 0
+      ? piles
+      : [{ target: { userId: botUserId, ...WOLF_INFO }, amount }];
+
+  const mugging = await moveForWolf(guild.id, {
+    kind: "mugs",
+    targetId: targetUserId,
+    requesterId: requesterUserId,
+    from: {
+      userId: targetUserId,
+      userInfo: userInfoFromMember(targetMember, targetMember.user),
+    },
+    to: shares.map(({ target, amount: pile }) => ({
+      userId: target.userId,
+      amount: pile,
+      reason: piles.length > 0 ? "mug_pickup" : "lupos_mug",
+      userInfo: { username: target.username, displayName: target.displayName },
+      meta: { muggedFrom: targetUserId, muggedBy: botUserId, note },
+    })),
+    meta: { by: botUserId, note },
+  });
+  if (!mugging.ok) {
+    switch (mugging.error) {
+      case "requester_cap":
+        return REQUESTER_CAP;
+      case "daily_cap":
+        return {
+          ok: false,
+          reason: "daily_cap",
+          summary: `${targetMember.displayName} has already been shaken down ${LUPOS_MUGS_PER_TARGET_PER_DAY} times today — even wolves have limits.`,
+        };
+      case "unknown":
+        return UNCLEAR;
+      case "insufficient":
+      case "failed":
+        return {
+          ok: false,
+          reason: "failed",
+          summary: "The mugging failed — no gold moved.",
+        };
     }
-    // Nobody around to catch the fumble — the wolf keeps it after all.
   }
 
-  const hoard = await adjustGold(guild.id, botUserId, amount, "lupos_mug", {
-    userInfo: { username: "Lupos", displayName: "Lupos" },
-    meta: { from: targetUserId, note },
+  const wolfShare = shares.findIndex(
+    ({ target }) => target.userId === botUserId,
+  );
+  return describeMugging({
+    amount,
+    victimName: targetMember.displayName,
+    victimBalance: mugging.balance,
+    hoardBalance: mugging.received[wolfShare] ?? wolfWallet?.balance ?? 0,
+    piles,
+    wolfPile: piles[wolfShare]?.amount,
   });
+}
+
+/** Splits fumbled loot across the channel; empty when nobody is there. */
+async function scatterMuggedGold(
+  guild: Guild,
+  channelId: string | undefined,
+  victimId: string,
+  botUserId: string,
+  amount: number,
+): Promise<ScatterAssignment[]> {
+  const pool = await buildChannelBystanderPool(
+    guild,
+    channelId,
+    victimId,
+    botUserId,
+  );
+  const count = computeScatterPileCount(amount, pool.length);
+  return buildScatterAssignments(amount, pickScatterTargets(pool, count));
+}
+
+function describeMugging(mugging: {
+  amount: number;
+  victimName: string;
+  victimBalance: number;
+  hoardBalance: number;
+  piles: ScatterAssignment[];
+  wolfPile: number | undefined;
+}): LuposMugResult {
+  const { amount, victimName, victimBalance, hoardBalance, piles } = mugging;
+  if (piles.length === 0) {
+    return {
+      ok: true,
+      outcome: "hoarded",
+      amount,
+      victimBalance,
+      hoardBalance,
+      scatterText: null,
+      summary: `Mugged ${formatGold(amount)} from ${victimName} straight into the hoard (their balance: ${formatGold(victimBalance)}, hoard: ${formatGold(hoardBalance)}).`,
+    };
+  }
+  const scatterText = formatScatterLine(piles);
   return {
     ok: true,
-    outcome: "hoarded",
+    outcome: "scattered",
     amount,
-    victimBalance: debit.balance,
-    hoardBalance: hoard.ok ? hoard.balance : 0,
-    scatterText: null,
-    summary: `Mugged ${formatGold(amount)} from ${targetMember.displayName} straight into the hoard (their balance: ${formatGold(debit.balance)}, hoard: ${formatGold(hoard.ok ? hoard.balance : 0)}).`,
+    victimBalance,
+    hoardBalance,
+    scatterText,
+    summary:
+      `Mugged ${formatGold(amount)} from ${victimName} but FUMBLED it — the loot scattered: ${scatterText}` +
+      (mugging.wolfPile
+        ? ` (the wolf snatched ${formatGold(mugging.wolfPile)} back)`
+        : ""),
   };
 }
 
@@ -588,8 +524,7 @@ async function buildChannelBystanderPool(
     if (author.bot && author.id !== botUserId) continue;
     pool.set(author.id, {
       userId: author.id,
-      username: author.username,
-      displayName: message.member?.displayName ?? author.username,
+      ...userInfoFromMember(message.member, author),
     });
   }
   return Array.from(pool.values());

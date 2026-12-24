@@ -5,8 +5,11 @@ import { describe, expect, it, vi } from "vitest";
 import { Collection } from "discord.js";
 import type { Message } from "discord.js";
 
-import { earlierChainImages, firstPictureOf } from "../ReplyChainImages.ts";
-import { REPLY_CHAIN_DEPTH } from "../ConversationExtractor.ts";
+import {
+  earlierChainImages,
+  firstPictureOf,
+  REPLY_CHAIN_DEPTH,
+} from "../ReplyChainImages.ts";
 
 const BOT_ID = "1198099566088699904";
 

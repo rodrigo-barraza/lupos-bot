@@ -61,7 +61,9 @@ export function formatCampaignStatus(status: CampaignStatus): string {
 export default {
   data: new SlashCommandBuilder()
     .setName("dm-campaign")
-    .setDescription("Owner-only: manage the Crusader Strike → Whitemane invite-DM campaign")
+    .setDescription(
+      "Owner-only: manage the Crusader Strike → Whitemane invite-DM campaign",
+    )
     .setDefaultMemberPermissions(0n)
     .addSubcommand((subcommand: SlashCommandSubcommandBuilder) =>
       subcommand
@@ -90,10 +92,7 @@ export default {
   // Only registered in the testing guild (Lupos Logs) — see deploy-commands.
   guildIds: [config.GUILD_ID_TESTING].filter(Boolean) as string[],
   async execute(interaction: ChatInputCommandInteraction) {
-    if (
-      !config.OWNER_USER_ID ||
-      interaction.user.id !== config.OWNER_USER_ID
-    ) {
+    if (!config.OWNER_USER_ID || interaction.user.id !== config.OWNER_USER_ID) {
       await interaction.reply({
         content: "This command is owner-only.",
         ephemeral: true,

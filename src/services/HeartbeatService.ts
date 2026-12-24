@@ -9,7 +9,12 @@
 // the switch the same way a crash does. The alert comes from the external
 // watcher by design — a wedged bot can't report its own silence. A Discord
 // gateway that stays disconnected trips it too: the process, its HTTP API
-// and its scheduled jobs all keep running while the bot hears nothing.
+// and its scheduled jobs all keep running while the bot hears nothing. So
+// does a database that stays away: nothing said is archived then.
+//
+// The same verdict answers /health (503 when not alive), which marks the
+// container unhealthy. It never ends the process: Docker does not restart
+// an unhealthy container, and a restart could not bring Mongo back.
 //
 // Two monitor flavors are supported, detected from the URL shape:
 // - Uptime Kuma push URLs (…/api/push/<token>) — GET only, with
@@ -21,20 +26,30 @@
 // ============================================================
 
 import config from "#root/config.ts";
+import type { MongoClient } from "mongodb";
+import {
+  archiveStalledSinceMs,
+  keptWriteCount,
+} from "#root/services/discord/ArchiveWrites.ts";
 import DiscordState from "#root/services/discord/DiscordState.ts";
+import { AGENT_STREAM_TIMEOUT_MS } from "#root/services/PrismService.ts";
 import DiscordWrapper from "#root/wrappers/DiscordWrapper.ts";
 
 const HEARTBEAT_INTERVAL_MILLISECONDS = 60_000;
 const PING_TIMEOUT_MILLISECONDS = 10_000;
 
-// A single reply can legitimately hold the queue for the full Prism call
-// timeout (~120s) — only well past that is the queue considered wedged.
-export const QUEUE_WEDGE_THRESHOLD_MILLISECONDS = 5 * 60_000;
+// A single reply can legitimately hold the queue for a whole agent turn,
+// plus its preparation and posting: only past that is the queue wedged.
+export const QUEUE_WEDGE_THRESHOLD_MILLISECONDS =
+  AGENT_STREAM_TIMEOUT_MS + 2 * 60_000;
 
 // The gateway resumes within seconds and a boot reaches READY in about a
-// minute; one still down after this is not coming back on its own (a 4014
-// is never retried, and login gives up after five attempts).
+// minute; one still down after this needs somebody to look (a refused
+// token or intent is never retried, an outage has become a long one).
 export const GATEWAY_DOWN_THRESHOLD_MILLISECONDS = 5 * 60_000;
+
+// The stalls the database gets over by itself last a few minutes at most.
+export const DATABASE_DOWN_THRESHOLD_MILLISECONDS = 5 * 60_000;
 
 export interface LivenessSnapshot {
   isProcessingQueue: boolean;
@@ -42,6 +57,8 @@ export interface LivenessSnapshot {
   queueDepth: number;
   /** When the Discord gateway connection was lost; null while connected. */
   gatewayDownSinceMs?: number | null;
+  /** When Mongo stopped answering; null while it answers. */
+  databaseDownSinceMs?: number | null;
 }
 
 export interface LivenessVerdict {
@@ -50,8 +67,9 @@ export interface LivenessVerdict {
 }
 
 /**
- * Pure wedge check: the reply queue is wedged when it claims to be
- * processing but hasn't made progress (drain start or item completion)
+ * Pure liveness check: a gateway or a database away for longer than its
+ * threshold, or a wedged reply queue. The queue is wedged when it claims to
+ * be processing but hasn't made progress (drain start or item completion)
  * within the threshold. An idle queue is always alive — the activity
  * stamp is refreshed when a drain starts, so a long quiet stretch
  * before a burst doesn't false-positive.
@@ -71,6 +89,13 @@ export function evaluateLiveness(
       };
     }
   }
+  const databaseDownMs = nowMs - (snapshot.databaseDownSinceMs ?? nowMs);
+  if (databaseDownMs > DATABASE_DOWN_THRESHOLD_MILLISECONDS) {
+    return {
+      alive: false,
+      reason: `database not answering for ${Math.round(databaseDownMs / 1000)}s`,
+    };
+  }
   const stalledMs = nowMs - snapshot.lastQueueActivityAtMs;
   if (snapshot.isProcessingQueue && stalledMs > wedgeThresholdMs) {
     return {
@@ -81,12 +106,68 @@ export function evaluateLiveness(
   return { alive: true, reason: "ok" };
 }
 
+let heartbeatsFailingSinceMs: number | null = null;
+
+/**
+ * Follow the driver's own heartbeats to Mongo (one every ten seconds):
+ * down from the first of a run of failures until the next success. Reading
+ * them costs the database nothing.
+ */
+export function watchDatabase(client: MongoClient): void {
+  client.on("serverHeartbeatFailed", () => {
+    heartbeatsFailingSinceMs ??= Date.now();
+  });
+  client.on("serverHeartbeatSucceeded", () => {
+    heartbeatsFailingSinceMs = null;
+  });
+}
+
+/**
+ * When Mongo stopped serving the bot. A stalled server can still answer
+ * heartbeats while it takes no writes, so waiting archive writes count too.
+ */
+function databaseDownSinceMs(): number | null {
+  const since = [heartbeatsFailingSinceMs, archiveStalledSinceMs()].filter(
+    (sinceMs) => sinceMs !== null,
+  );
+  return since.length > 0 ? Math.min(...since) : null;
+}
+
 export function getLivenessSnapshot(): LivenessSnapshot {
   return {
     isProcessingQueue: DiscordState.isProcessingQueue,
     lastQueueActivityAtMs: DiscordState.lastQueueActivityAtMs,
     queueDepth: DiscordState.queuedData.length,
     gatewayDownSinceMs: DiscordWrapper.getGatewayDownSinceMs("lupos"),
+    databaseDownSinceMs: databaseDownSinceMs(),
+  };
+}
+
+const isoOrNull = (ms: number | null | undefined) =>
+  ms ? new Date(ms).toISOString() : null;
+
+/**
+ * What GET /health answers. The queue gauges surface the wedge a plain 200
+ * can't: one hung reply freezes the global serial drain while HTTP keeps
+ * answering.
+ */
+export function buildHealthReport(
+  snapshot: LivenessSnapshot = getLivenessSnapshot(),
+  nowMs: number = Date.now(),
+): { httpStatus: number; body: Record<string, unknown> } {
+  const verdict = evaluateLiveness(snapshot, nowMs);
+  return {
+    httpStatus: verdict.alive ? 200 : 503,
+    body: {
+      status: verdict.alive ? "ok" : "wedged",
+      reason: verdict.reason,
+      queueDepth: snapshot.queueDepth,
+      isProcessingQueue: snapshot.isProcessingQueue,
+      lastQueueActivityAt: isoOrNull(snapshot.lastQueueActivityAtMs),
+      gatewayDownSince: isoOrNull(snapshot.gatewayDownSinceMs),
+      databaseDownSince: isoOrNull(snapshot.databaseDownSinceMs),
+      archiveWritesWaiting: keptWriteCount(),
+    },
   };
 }
 
@@ -172,8 +253,10 @@ const HeartbeatService = {
     }
   },
 
+  watchDatabase,
   evaluateLiveness,
   getLivenessSnapshot,
+  buildHealthReport,
   buildPingRequest,
 };
 

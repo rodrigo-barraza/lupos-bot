@@ -46,11 +46,14 @@ RUN --mount=type=ssh \
 # ── Stage 4: Runtime ──────────────────────────────────────────
 FROM node:26-slim
 
-# Chromium (Playwright), FFmpeg (voice/audio), wget (healthcheck)
+# Chromium (Playwright), FFmpeg (voice/audio), wget (healthcheck). The Noto
+# fonts draw what members write in other scripts in the word cloud.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     chromium \
     ffmpeg \
     fonts-liberation \
+    fonts-noto-core \
+    fonts-noto-cjk \
     ca-certificates \
     wget \
     && rm -rf /var/lib/apt/lists/*
@@ -61,23 +64,25 @@ ENV TZ=America/Los_Angeles
 
 WORKDIR /app
 
-# Copy production-only node_modules (no devDeps)
-COPY --from=prod-deps /app/node_modules ./node_modules
-
-# Copy TypeScript source (run directly via Node 26 type stripping)
-COPY --from=build /app/src ./src
-
-# Copy package.json (needed for "imports" and "type": "module")
-COPY package.json ./
-
-# Copy static assets needed at runtime
-COPY images ./images
-COPY voices ./voices
-
-# Non-root user for security
+# Non-root user for security. Every COPY below hands its files over as it
+# writes them: a chown -R afterwards would store all of /app a second time.
 RUN groupadd --system --gid 1001 lupos && \
     useradd --system --uid 1001 --gid lupos lupos && \
-    chown -R lupos:lupos /app
+    chown lupos:lupos /app
+
+# Copy production-only node_modules (no devDeps)
+COPY --chown=lupos:lupos --from=prod-deps /app/node_modules ./node_modules
+
+# Copy TypeScript source (run directly via Node 26 type stripping)
+COPY --chown=lupos:lupos --from=build /app/src ./src
+
+# Copy package.json (needed for "imports" and "type": "module")
+COPY --chown=lupos:lupos package.json ./
+
+# Copy static assets needed at runtime
+COPY --chown=lupos:lupos images ./images
+COPY --chown=lupos:lupos voices ./voices
+
 USER lupos
 
 EXPOSE 1337

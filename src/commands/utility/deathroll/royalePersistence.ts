@@ -3,236 +3,234 @@
  * games, the finished-game history collection, and boot reconciliation.
  *
  * Royale games are not resumed after a restart (too much live collector
- * state) — reconciliation marks the game message as interrupted and
- * refunds every player's wager so no gold is ever eaten by a redeploy.
+ * state) — recovery marks the game message as interrupted and refunds
+ * every player's wager so no gold is ever eaten by a redeploy. A royale
+ * that was already won is paid out instead.
  */
 
-import type { Client, GuildTextBasedChannel } from "discord.js";
-import utilities from "#root/utilities.ts";
+import type { Client } from "discord.js";
 import config from "#root/config.ts";
-import { getDeathrollDb } from "./repository.ts";
-import { adjustGold } from "../gold/goldRepository.ts";
+import { getMongoDb } from "../commandUtils.ts";
+import {
+  payPot,
+  returnHold,
+  returnStake,
+  takeStake,
+} from "../gold/goldEscrow.ts";
+import {
+  closeInterruptedMessage,
+  createSnapshotStore,
+} from "../gold/gameSnapshots.ts";
 import { computeRoyalePot } from "../gold/goldMath.ts";
-import type { RoyaleState } from "./royale.ts";
-
-const ACTIVE_ROYALES_COLLECTION = "DeathrollRoyaleActiveGames";
-const ROYALE_HISTORY_COLLECTION = "DeathRollRoyaleHistory";
-
-let royaleIndexesEnsured = false;
-
-function getActiveRoyalesCollection() {
-  const collection = getDeathrollDb().collection(ACTIVE_ROYALES_COLLECTION);
-  if (!royaleIndexesEnsured) {
-    royaleIndexesEnsured = true;
-    Promise.all([
-      collection.createIndex({ gameId: 1 }, { unique: true }),
-      getDeathrollDb()
-        .collection(ROYALE_HISTORY_COLLECTION)
-        .createIndex({ gameId: 1 }, { unique: true }),
-    ]).catch((err: unknown) =>
-      console.error(
-        "Failed to ensure royale indexes:",
-        utilities.errorMessage(err),
-      ),
-    );
-  }
-  return collection;
-}
+import { settleGold } from "../gold/settlement.ts";
+import type { RoyalePlayer, RoyaleState } from "./royale.ts";
+import { ROYALE_HISTORY_COLLECTION } from "./types.ts";
 
 // ─── Snapshots ────────────────────────────────────────────────────────
 
-/**
- * Upserts the compact snapshot needed to reconcile after a restart:
- * who's in, what they wagered, and where the live message is.
- * Fire-and-forget: never throws and never blocks game flow.
- */
+/** What a restart needs: who's in, what they wagered, where the message is. */
+interface RoyaleSnapshot {
+  gameId: string;
+  guildId: string;
+  channelId: string;
+  currentMessageId: string | null;
+  hostId: string;
+  wager: number;
+  phase: string;
+  players: RoyalePlayer[];
+  /** Set once the royale is won: saved and paid, also after a restart. */
+  result?: RoyaleRecord;
+  updatedAt: number;
+}
+
+const snapshots = createSnapshotStore<RoyaleSnapshot>(
+  "royale",
+  "gameId",
+  "DeathrollRoyaleActiveGames",
+);
+
+function buildRoyaleSnapshot(
+  gameId: string,
+  state: RoyaleState,
+): RoyaleSnapshot {
+  return {
+    gameId,
+    guildId: state.guildId,
+    channelId: state.channelId,
+    currentMessageId: state.currentMessageId,
+    hostId: state.hostId,
+    wager: state.wager,
+    phase: state.phase,
+    players: [...state.players],
+    updatedAt: Date.now(),
+  };
+}
+
+/** Upserts the snapshot of a royale. Never rejects; need not be awaited. */
 export function persistRoyaleSnapshot(gameId: string, state: RoyaleState) {
-  try {
-    getActiveRoyalesCollection()
-      .updateOne(
-        { gameId },
-        {
-          $set: {
-            gameId,
-            guildId: state.guildId,
-            channelId: state.channelId,
-            currentMessageId: state.currentMessageId,
-            hostId: state.hostId,
-            wager: state.wager,
-            phase: state.phase,
-            players: state.players,
-            updatedAt: Date.now(),
-          },
-        },
-        { upsert: true },
-      )
-      .catch((err: unknown) =>
-        console.error(
-          `[royale] Failed to persist snapshot for ${gameId}:`,
-          utilities.errorMessage(err),
-        ),
-      );
-  } catch (err: unknown) {
-    console.error(
-      `[royale] Failed to persist snapshot for ${gameId}:`,
-      utilities.errorMessage(err),
-    );
-  }
+  return snapshots.save(gameId, buildRoyaleSnapshot(gameId, state));
 }
 
-/** Deletes the snapshot for a resolved royale. Fire-and-forget. */
-export function deleteRoyaleSnapshot(gameId: string) {
-  try {
-    getActiveRoyalesCollection()
-      .deleteOne({ gameId })
-      .catch((err: unknown) =>
-        console.error(
-          `[royale] Failed to delete snapshot for ${gameId}:`,
-          utilities.errorMessage(err),
-        ),
-      );
-  } catch (err: unknown) {
-    console.error(
-      `[royale] Failed to delete snapshot for ${gameId}:`,
-      utilities.errorMessage(err),
-    );
-  }
+// ─── Entry Fees ───────────────────────────────────────────────────────
+
+/** Takes one entry fee; a no-op in a free royale. */
+export async function takeEntry(
+  state: RoyaleState,
+  player: RoyalePlayer & { stakeKey: string },
+  gameId: string,
+) {
+  const { userId, stakeKey, username, displayName } = player;
+  if (state.wager <= 0) return { ok: true } as const;
+  return takeStake(
+    state.guildId,
+    { userId, stakeKey, amount: state.wager },
+    "royale_wager",
+    "royale_refund",
+    { userInfo: { username, displayName }, meta: { gameId } },
+  );
 }
 
-// ─── History ──────────────────────────────────────────────────────────
+/** Gives one player's entry back. Resolves with whether it went through. */
+export async function returnEntry(
+  state: RoyaleState,
+  player: RoyalePlayer,
+  gameId: string,
+  cause: string,
+) {
+  if (state.wager <= 0) return true;
+  const { userId, stakeKey } = player;
+  const entry = { userId, stakeKey, amount: state.wager };
+  return settleGold(`royale entry ${stakeKey}`, () =>
+    returnHold(state.guildId, entry, "royale_refund", { gameId, cause }),
+  );
+}
 
-/**
- * Records a finished royale. The unique gameId index makes a double
- * save a no-op, mirroring the 1v1 history collection.
- */
-export async function saveRoyaleResult(
+// ─── Settlement ───────────────────────────────────────────────────────
+
+function buildRoyaleRecord(
   gameId: string,
   state: RoyaleState,
   winnerId: string,
 ) {
   const now = Date.now();
-  const placements = [
+  return {
+    gameId,
+    guildId: state.guildId,
+    channelId: state.channelId,
+    hostId: state.hostId,
+    startingNumber: state.startingNumber,
+    wager: state.wager,
+    pot: computeRoyalePot(state.wager, state.players.length),
+    players: state.players.map(({ userId, username, displayName }) => ({
+      userId,
+      username,
+      displayName,
+    })),
+    placements: [winnerId, ...state.eliminated.map((e) => e.userId).reverse()],
     winnerId,
-    ...state.eliminated.map((e) => e.userId).reverse(),
-  ];
-  try {
-    await getDeathrollDb()
+    rolls: state.rolls,
+    totalRolls: state.rolls.length,
+    rounds: state.round,
+    startedAt: state.startedAt,
+    endedAt: now,
+    duration: state.startedAt ? now - state.startedAt : null,
+    season: config.DEATHROLL_SEASON,
+  };
+}
+
+type RoyaleRecord = ReturnType<typeof buildRoyaleRecord>;
+
+/** Pays a won royale and records it, once. */
+function payRoyale(stakes: RoyalePlayer[], record: RoyaleRecord) {
+  const { gameId, guildId, winnerId, pot, wager, players } = record;
+  const winner = {
+    userId: winnerId,
+    userInfo: players.find(({ userId }) => userId === winnerId),
+  };
+  return snapshots.settle(gameId, async (session) => {
+    const meta = { gameId, wager };
+    await payPot(session, guildId, stakes, winner, pot, "royale_pot", meta);
+    await getMongoDb()
       .collection(ROYALE_HISTORY_COLLECTION)
-      .insertOne({
-        gameId,
-        guildId: state.guildId,
-        channelId: state.channelId,
-        hostId: state.hostId,
-        startingNumber: state.startingNumber,
-        wager: state.wager,
-        pot: computeRoyalePot(state.wager, state.players.length),
-        players: state.players,
-        placements,
-        winnerId,
-        rolls: state.rolls,
-        totalRolls: state.rolls.length,
-        rounds: state.round,
-        startedAt: state.startedAt,
-        endedAt: now,
-        duration: state.startedAt ? now - state.startedAt : null,
-        season: config.DEATHROLL_SEASON,
-      });
-  } catch (error: unknown) {
-    if ((error as { code?: number }).code === 11000) {
-      console.warn(`[royale] Game ${gameId} already saved — skipping`);
-      return;
+      .insertOne({ ...record }, { session });
+  });
+}
+
+/** Returns every wager of a royale nobody won, once. */
+function returnEntries(
+  gameId: string,
+  {
+    guildId,
+    wager,
+    players,
+  }: Pick<RoyaleState, "guildId" | "wager" | "players">,
+  cause: string,
+) {
+  return snapshots.settle(gameId, async (session) => {
+    const meta = { gameId, cause };
+    for (const player of players) {
+      await returnStake(session, guildId, player, wager, "royale_refund", meta);
     }
-    throw error;
-  }
+  });
+}
+
+/**
+ * Settles a won royale. Resolves with whether the pot is paid; when not,
+ * it is retried, and the result written down first lets a restart in
+ * between finish the payment instead of refunding everyone.
+ */
+export function settleRoyale(
+  gameId: string,
+  state: RoyaleState,
+  winnerId: string,
+): Promise<boolean> {
+  const result = buildRoyaleRecord(gameId, state, winnerId);
+  return settleGold(`royale ${gameId}`, async () => {
+    await snapshots.save(gameId, {
+      ...buildRoyaleSnapshot(gameId, state),
+      // The game is over: there is nothing left on its message to interrupt.
+      currentMessageId: null,
+      result,
+    });
+    await payRoyale(state.players, result);
+  });
+}
+
+/**
+ * Returns every wager of a royale nobody won. Resolves with whether the
+ * refund went through; when not, it is retried.
+ */
+export function refundRoyale(
+  gameId: string,
+  state: RoyaleState,
+  cause: string,
+): Promise<boolean> {
+  return settleGold(`voided royale ${gameId}`, () =>
+    returnEntries(gameId, state, cause),
+  );
 }
 
 // ─── Boot Reconciliation ──────────────────────────────────────────────
 
-interface RoyaleSnapshotDoc {
-  gameId: string;
-  guildId: string;
-  channelId: string;
-  currentMessageId: string | null;
-  wager: number;
-  phase: string;
-  players: { userId: string; username: string }[];
+async function settleInterrupted(client: Client, doc: RoyaleSnapshot) {
+  const { gameId, wager, result } = doc;
+  if (result) return payRoyale(doc.players, result);
+  await returnEntries(gameId, doc, "restart");
+  await closeInterruptedMessage(
+    client,
+    doc,
+    `⚠️ This royale was interrupted by a bot restart.${wager > 0 ? " All wagers have been refunded." : ""}`,
+  );
 }
 
-/**
- * On boot: sweep royales interrupted by a restart. Marks the live game
- * message, refunds every player's wager, and deletes the snapshot.
- * One bad doc never aborts the loop.
- */
-export async function reconcileInterruptedRoyales(client: Client) {
-  let docs: RoyaleSnapshotDoc[];
-  try {
-    docs = (await getActiveRoyalesCollection()
-      .find({})
-      .toArray()) as unknown as RoyaleSnapshotDoc[];
-  } catch (err: unknown) {
-    console.error(
-      "[royale] Failed to fetch interrupted royales:",
-      utilities.errorMessage(err),
-    );
-    return;
-  }
-
-  if (docs.length === 0) return;
-  console.log(
-    `⚔️ [royale] Reconciling ${docs.length} interrupted royale${docs.length !== 1 ? "s" : ""} after restart`,
-  );
-
-  for (const doc of docs) {
-    try {
-      const guild = await client.guilds.fetch(doc.guildId).catch(() => null);
-
-      if (guild && doc.channelId && doc.currentMessageId) {
-        const channel = (await guild.channels
-          .fetch(doc.channelId)
-          .catch(() => null)) as GuildTextBasedChannel | null;
-        if (channel && channel.isTextBased()) {
-          const message = await channel.messages
-            .fetch(doc.currentMessageId)
-            .catch(() => null);
-          if (message) {
-            await message
-              .edit({
-                content:
-                  message.content +
-                  "\n\n⚠️ This royale was interrupted by a bot restart." +
-                  (doc.wager > 0 ? " All wagers have been refunded." : ""),
-                components: [],
-              })
-              .catch(() => {});
-          }
-        }
-      }
-
-      if (doc.wager > 0) {
-        for (const player of doc.players || []) {
-          await adjustGold(
-            doc.guildId,
-            player.userId,
-            doc.wager,
-            "royale_refund",
-            { meta: { gameId: doc.gameId, restart: true } },
-          );
-        }
-      }
-    } catch (err: unknown) {
-      console.error(
-        `[royale] Error reconciling ${doc.gameId}:`,
-        utilities.errorMessage(err),
-      );
-    } finally {
-      await getActiveRoyalesCollection()
-        .deleteOne({ gameId: doc.gameId })
-        .catch((err: unknown) =>
-          console.error(
-            `[royale] Failed to delete reconciled royale ${doc.gameId}:`,
-            utilities.errorMessage(err),
-          ),
-        );
-    }
-  }
+/** Settles the royales an earlier process left. Rejects while one is left. */
+export function recoverRoyales(client: Client) {
+  return snapshots.recover({
+    settleOne: (doc) => settleInterrupted(client, doc),
+    recordOf: ({ gameId }) =>
+      getMongoDb().collection(ROYALE_HISTORY_COLLECTION).findOne({ gameId }),
+    stakesOf: ({ players }) => players,
+    reason: "royale_wager",
+    refundReason: "royale_refund",
+  });
 }

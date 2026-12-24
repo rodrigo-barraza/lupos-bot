@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractDisplayMediaUrl } from "../PromptBuilder.ts";
+import { extractDisplayMediaUrl } from "../TurnMedia.ts";
 
 const CLIP_URL = "https://minio.example.com/trims/abc123.mp4";
 const IMAGE_URL = "https://minio.example.com/generations/qr-xyz.png";
@@ -43,11 +43,11 @@ describe("extractDisplayMediaUrl", () => {
     );
   });
 
-  it("returns the first match when multiple tool results carry one", () => {
-    const second = trimResult({
+  it("returns the last match: a second clip is the first one corrected", () => {
+    const first = trimResult({
       display: { kind: "video", url: "https://example.com/other.mp4" },
     });
-    expect(extractDisplayMediaUrl([trimResult(), second], "video")).toBe(
+    expect(extractDisplayMediaUrl([first, trimResult()], "video")).toBe(
       CLIP_URL,
     );
   });

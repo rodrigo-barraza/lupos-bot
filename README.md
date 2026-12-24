@@ -16,8 +16,6 @@ AI-powered Discord bot for a gaming community server. Generates context-aware re
 - **Scheduled Jobs** — Birthday announcements, activity-based role assignment, server icon rotation, random member tagging, permanent timeout enforcement, agent reminder delivery
 - **Agent Discord Actions** — Through tools-service, the agent can post native polls, start threads, schedule reminders (for the person it is answering, or pinging one other member they name) and change its own nickname — always in the conversation's channel, for the person it is answering, behind their permissions, per-channel/guild caps and the slur filter (`/guild/poll`, `/guild/thread`, `/guild/reminders`, `/guild/nickname`)
 - **Web Scraping** — URL content extraction via Puppeteer for AI context enrichment
-- **Transcription API** — Express HTTP endpoint for speech-to-text via Prism
-- **Smart Lighting** — Controls Philips Hue lights via the Lights Service API
 
 ## Architecture
 
@@ -36,7 +34,7 @@ lupos-bot/
 │   ├── event-driven/       # Reaction-triggered event handlers
 │   └── scheduled/          # Cron jobs (birthdays, roles, server icon, random tags, timeouts)
 ├── routes/                 # Express REST routes (guild API)
-├── scripts/                # Migration and backfill scripts (media archive)
+├── scripts/                # Migration, backfill and clean-up scripts
 ├── services/               # Core business logic (23 services)
 │   └── WebHookService/     # Webhook event handlers
 ├── tests/                  # Vitest test suites
@@ -68,7 +66,6 @@ lupos-bot/
 | `AlcoholService` | Simulated alcohol trait |
 | `BathroomService` | Simulated bathroom need trait |
 | `CurrentService` | Current state/context tracking |
-| `LightsService` | HTTP client for the Lights API |
 | `ScraperService` | Puppeteer-based web scraping |
 | `StatService` | User/server statistics |
 | `YapperService` | Top chatter ranking and role assignment |
@@ -83,16 +80,16 @@ lupos-bot/
 | `/shock` | Shock another user |
 | `/roll` | Simple dice roll |
 | `/guesswho` | Guess who game with leaderboard |
-| `/wordcloud` | Generate word cloud from channel history |
-| `/heatmap` | Generate activity heatmap visualization |
-| `/leaderboard` | Message leaderboard for the server |
-| `/mentions` | See who mentions you the most |
+| `/wordcloud` | Word cloud of what a member writes in the public channels |
+| `/heatmap` | When a member writes in the public channels, by half hour and by month |
+| `/leaderboard` | Who writes most in the public channels |
+| `/mentions` | Who mentions a member the most in the public channels |
 
 ## Prerequisites
 
 - **Node.js** v20+ (ES Modules)
 - **Discord Bot Token** — with Message Content and Server Members privileged intents
-- **MongoDB** — for tracking users, messages, and personality state
+- **MongoDB** — for tracking users, messages, and personality state. It must be a replica set (one member is enough) or a sharded cluster: gold, games and guesses are saved in transactions, which a standalone server does not have
 - **MinIO** — for media archival (optional — graceful degradation)
 - **Prism Service** — accessible on the local network for AI capabilities
 - **Tools Service** — accessible on the local network for context pulling
@@ -109,7 +106,7 @@ lupos-bot/
 | sharp / jimp | Image processing and manipulation |
 | luxon | Date/time handling |
 | play-dl / @distube/ytdl-core | YouTube audio streaming |
-| express | Internal HTTP API for transcription and webhooks |
+| express | Internal HTTP API for server data, settings and webhooks |
 | @rodrigo-barraza/utilities-library | Shared ecosystem utility library |
 
 ## Setup
@@ -139,14 +136,16 @@ npm run dev        # Normal mode (messages)
 ```bash
 npm run dev                    # Default — message processing mode
 npm run clone:messages         # Clone/backfill message history
-npm run rescrape:channels      # Re-scrape channel data
+npm run rescrape:channels      # Re-scrape channel data (exits 1 when incomplete)
 ```
 
 Additional modes available via `node src/boot.ts mode=<mode>`:
-- `delete:duplicates` — Remove duplicate messages
+- `delete:duplicates` — Merge the copies of messages stored more than once, then build the unique index on their id
 - `delete:newAccounts` — Remove flagged new accounts
 - `purge:youngAccounts` — Purge accounts under age threshold
 - `reports` — Generate server reports
+
+A one-off mode that cannot reach the database and Discord within two minutes exits 1.
 
 ## Scripts
 
@@ -161,7 +160,7 @@ npm run test:watch         # Run tests in watch mode
 npm run deploy             # Deploy to production
 npm run deploy:dry         # Validate deployment without deploying
 npm run clone:messages     # Clone/backfill message history
-npm run rescrape:channels  # Re-scrape channel data
+npm run rescrape:channels  # Re-scrape channel data (exits 1 when incomplete)
 ```
 
 ## Ecosystem Dependencies
@@ -170,7 +169,7 @@ npm run rescrape:channels  # Re-scrape channel data
 lupos-bot
 ├── prism-service (required) — AI gateway for chat, image gen, vision, TTS, STT
 │                              (every call sends PRISM_SERVICE_API_SECRET as x-api-secret)
-├── mongodb (required)       — Message storage, user tracking, personality state
+├── mongodb (required)       — Message storage, user tracking, personality state, gold (a replica set)
 ├── minio (optional)         — Media archival (avatars, attachments, banners)
 ├── tools-service (optional) — Context pulling, data enrichment
 └── vault-service (optional) — Centralized secret management

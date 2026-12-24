@@ -27,7 +27,14 @@ for (const [key, value] of Object.entries(secrets)) {
 }
 
 // Now import config (relies on process.env being populated)
+import {
+  BodyTooLargeError,
+  guardedFetch,
+  readCapped,
+} from "#root/utilities/GuardedFetch.ts";
+import { inferExtension } from "#root/utilities/MediaExtensions.ts";
 import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
+import { ensureMediaHashIndex } from "#root/services/discord/DatabaseIndexes.ts";
 const { default: MinioWrapper } = await import("../wrappers/MinioWrapper.ts");
 
 // ─── CLI args ───────────────────────────────────────────────────
@@ -51,24 +58,6 @@ const CONCURRENCY = 3;
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25MB
 const FETCH_TIMEOUT_MS = 30_000;
 
-const MIME_TO_EXT = {
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/gif": "gif",
-  "image/webp": "webp",
-  "image/svg+xml": "svg",
-  "image/apng": "apng",
-  "image/avif": "avif",
-  "video/mp4": "mp4",
-  "video/webm": "webm",
-  "video/quicktime": "mov",
-  "audio/mpeg": "mp3",
-  "audio/ogg": "ogg",
-  "audio/wav": "wav",
-  "audio/webm": "webm",
-  "application/pdf": "pdf",
-};
-
 interface ArchiveRef {
   hash: string;
   minioKey: string;
@@ -80,19 +69,6 @@ interface ArchiveRef {
 interface ExpiredResult {
   status: "expired";
   statusCode: number;
-}
-
-function inferExtension(contentType: string | null, url: string) {
-  if (contentType) {
-    const mimeBase = contentType.split(";")[0].trim().toLowerCase();
-    if (MIME_TO_EXT[mimeBase as keyof typeof MIME_TO_EXT]) return MIME_TO_EXT[mimeBase as keyof typeof MIME_TO_EXT];
-  }
-  try {
-    const pathname = new URL(url).pathname;
-    const ext = pathname.split(".").pop()?.toLowerCase();
-    if (ext && ext.length <= 5 && /^[a-z0-9]+$/.test(ext)) return ext;
-  } catch { /* ignore */ }
-  return "bin";
 }
 
 // ─── Stats ──────────────────────────────────────────────────────
@@ -111,21 +87,19 @@ const stats = {
 const hashCache = new Map<string, ArchiveRef>();
 
 // ─── Archive a single URL ───────────────────────────────────────
-async function archiveUrl(url: string, mediaHashesCol: MongoCollection): Promise<ArchiveRef | ExpiredResult | null> {
+async function archiveUrl(
+  url: string,
+  mediaHashesCol: MongoCollection,
+): Promise<ArchiveRef | ExpiredResult | null> {
   stats.urlsProcessed++;
 
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-
-    let response: Response;
-    try {
-      response = await fetch(url, { signal: controller.signal });
-    } finally {
-      clearTimeout(timer);
-    }
+    const response = await guardedFetch(url, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
 
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       if (response.status === 403 || response.status === 404) {
         stats.urlsExpired++;
         return { status: "expired", statusCode: response.status };
@@ -134,15 +108,10 @@ async function archiveUrl(url: string, mediaHashesCol: MongoCollection): Promise
       return null;
     }
 
-    const contentType = response.headers.get("content-type") || "application/octet-stream";
-    const bytes = await response.bytes();
-    const buffer = Buffer.from(bytes);
-
+    const contentType =
+      response.headers.get("content-type") || "application/octet-stream";
+    const buffer = await readCapped(response, MAX_FILE_SIZE_BYTES);
     if (buffer.length === 0) return null;
-    if (buffer.length > MAX_FILE_SIZE_BYTES) {
-      console.log(`  ⏭️  Skipped (${(buffer.length / 1024 / 1024).toFixed(1)}MB): ${url.substring(0, 80)}`);
-      return null;
-    }
 
     const hash = crypto.createHash("sha256").update(buffer).digest("hex");
     const ext = inferExtension(contentType, url);
@@ -183,7 +152,13 @@ async function archiveUrl(url: string, mediaHashesCol: MongoCollection): Promise
 
     // New file — upload to MinIO
     const publicUrl = MinioWrapper.getPublicUrl(minioKey) || "";
-    const archiveRef: ArchiveRef = { hash, minioKey, publicUrl, contentType, size: buffer.length };
+    const archiveRef: ArchiveRef = {
+      hash,
+      minioKey,
+      publicUrl,
+      contentType,
+      size: buffer.length,
+    };
 
     if (!DRY_RUN) {
       await MinioWrapper.upload(minioKey, buffer, contentType);
@@ -191,7 +166,10 @@ async function archiveUrl(url: string, mediaHashesCol: MongoCollection): Promise
         { hash },
         {
           $setOnInsert: {
-            hash, minioKey, publicUrl, contentType,
+            hash,
+            minioKey,
+            publicUrl,
+            contentType,
             size: buffer.length,
             archivedAt: new Date(),
           },
@@ -206,6 +184,10 @@ async function archiveUrl(url: string, mediaHashesCol: MongoCollection): Promise
     stats.bytesStored += buffer.length;
     return archiveRef;
   } catch (error: unknown) {
+    if (error instanceof BodyTooLargeError) {
+      console.log(`  ⏭️  Skipped, ${error.message}: ${url.substring(0, 80)}`);
+      return null;
+    }
     stats.urlsFailed++;
     console.warn(`  ❌ ${(error as Error).message}: ${url.substring(0, 80)}`);
     return null;
@@ -271,13 +253,15 @@ async function main() {
   const mediaHashesCol = db.collection("MediaHashes");
 
   // Ensure index
-  await mediaHashesCol.createIndex({ hash: 1 }, { unique: true, background: true });
+  await ensureMediaHashIndex(mediaHashesCol);
 
   // ── Init MinIO ──────────────────────────────────────────────
   const minioEndpoint = process.env.MINIO_ENDPOINT;
   const minioAccessKey = process.env.MINIO_ACCESS_KEY;
   const minioSecretKey = process.env.MINIO_SECRET_KEY;
-  const minioBucket = process.env.LUPOS_BOT_MINIO_BUCKET_NAME || process.env.LUPOS_MINIO_BUCKET_NAME;
+  const minioBucket =
+    process.env.LUPOS_BOT_MINIO_BUCKET_NAME ||
+    process.env.LUPOS_MINIO_BUCKET_NAME;
 
   if (!minioEndpoint || !minioAccessKey || !minioSecretKey || !minioBucket) {
     console.error("❌ MinIO credentials not configured");
@@ -285,7 +269,12 @@ async function main() {
   }
 
   if (!DRY_RUN) {
-    await MinioWrapper.init(minioEndpoint, minioAccessKey, minioSecretKey, minioBucket);
+    await MinioWrapper.init(
+      minioEndpoint,
+      minioAccessKey,
+      minioSecretKey,
+      minioBucket,
+    );
     if (!MinioWrapper.isAvailable()) {
       console.error("❌ MinIO connection failed");
       process.exit(1);
@@ -339,16 +328,26 @@ async function main() {
 
   // ── Summary ─────────────────────────────────────────────────
   console.log(`\n═══════════════════════════════════════════════════════════`);
-  console.log(`  📦 Backfill Complete${DRY_RUN ? " (DRY RUN — no changes)" : ""}`);
+  console.log(
+    `  📦 Backfill Complete${DRY_RUN ? " (DRY RUN — no changes)" : ""}`,
+  );
   console.log(`═══════════════════════════════════════════════════════════`);
-  console.log(`  Messages processed:  ${stats.messagesProcessed.toLocaleString()}`);
-  console.log(`  Messages skipped:    ${stats.messagesSkipped.toLocaleString()}`);
+  console.log(
+    `  Messages processed:  ${stats.messagesProcessed.toLocaleString()}`,
+  );
+  console.log(
+    `  Messages skipped:    ${stats.messagesSkipped.toLocaleString()}`,
+  );
   console.log(`  URLs processed:      ${stats.urlsProcessed.toLocaleString()}`);
   console.log(`  URLs archived (new): ${stats.urlsArchived.toLocaleString()}`);
-  console.log(`  URLs deduplicated:   ${stats.urlsDeduplicated.toLocaleString()}`);
+  console.log(
+    `  URLs deduplicated:   ${stats.urlsDeduplicated.toLocaleString()}`,
+  );
   console.log(`  URLs expired:        ${stats.urlsExpired.toLocaleString()}`);
   console.log(`  URLs failed:         ${stats.urlsFailed.toLocaleString()}`);
-  console.log(`  Bytes stored:        ${(stats.bytesStored / 1024 / 1024).toFixed(1)} MB`);
+  console.log(
+    `  Bytes stored:        ${(stats.bytesStored / 1024 / 1024).toFixed(1)} MB`,
+  );
   console.log(`  Unique hashes:       ${hashCache.size.toLocaleString()}`);
   console.log();
 
@@ -356,9 +355,16 @@ async function main() {
   process.exit(0);
 }
 
-async function processBatch(batch: WithId<Document>[], batchNumber: number, messagesCol: MongoCollection, mediaHashesCol: MongoCollection) {
+async function processBatch(
+  batch: WithId<Document>[],
+  batchNumber: number,
+  messagesCol: MongoCollection,
+  mediaHashesCol: MongoCollection,
+) {
   const batchStart = Date.now();
-  console.log(`  [Batch ${batchNumber}] Processing ${batch.length} messages...`);
+  console.log(
+    `  [Batch ${batchNumber}] Processing ${batch.length} messages...`,
+  );
 
   for (const document of batch) {
     const urls = collectUrlsFromDoc(document);
@@ -367,8 +373,10 @@ async function processBatch(batch: WithId<Document>[], batchNumber: number, mess
       continue;
     }
 
-    const mediaArchive: Record<string, ArchiveRef | { status: string; statusCode: number }> = {};
-
+    const mediaArchive: Record<
+      string,
+      ArchiveRef | { status: string; statusCode: number }
+    > = {};
 
     // Process URLs with concurrency limit
     for (let i = 0; i < urls.length; i += CONCURRENCY) {
@@ -379,11 +387,13 @@ async function processBatch(batch: WithId<Document>[], batchNumber: number, mess
           if (result) {
             if ("status" in result && result.status === "expired") {
               if (!SKIP_EXPIRED) {
-                mediaArchive[url] = { status: "expired", statusCode: result.statusCode };
+                mediaArchive[url] = {
+                  status: "expired",
+                  statusCode: result.statusCode,
+                };
               }
             } else {
               mediaArchive[url] = result as ArchiveRef;
-
             }
           }
         }),
@@ -411,8 +421,8 @@ async function processBatch(batch: WithId<Document>[], batchNumber: number, mess
       const elapsed = ((Date.now() - batchStart) / 1000).toFixed(1);
       console.log(
         `    ${stats.messagesProcessed} msgs | ` +
-        `${stats.urlsArchived} new | ${stats.urlsDeduplicated} dedup | ` +
-        `${stats.urlsExpired} expired | ${elapsed}s`,
+          `${stats.urlsArchived} new | ${stats.urlsDeduplicated} dedup | ` +
+          `${stats.urlsExpired} expired | ${elapsed}s`,
       );
     }
   }

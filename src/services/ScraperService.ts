@@ -37,7 +37,10 @@ interface ScrapedMetadata {
  */
 async function fetchMetadata(url: string): Promise<ScrapedMetadata> {
   const endpoint = `${TOOLS_SERVICE_URL}/utility/scrape/metadata?url=${encodeURIComponent(url)}`;
-  const result = await fetchWithTimeout<ScrapedMetadata>(endpoint, SCRAPE_TIMEOUT_MS);
+  const result = await fetchWithTimeout<ScrapedMetadata>(
+    endpoint,
+    SCRAPE_TIMEOUT_MS,
+  );
   return result ?? {};
 }
 

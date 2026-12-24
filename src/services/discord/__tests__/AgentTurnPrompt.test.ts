@@ -38,7 +38,11 @@ const PrismService = (await import("#root/services/PrismService.ts")).default;
 const ChannelSessionCache = (
   await import("#root/services/discord/ChannelSessionCache.ts")
 ).default;
-const { buildAndGenerateReply } = await import("../PromptBuilder.ts");
+const DiscordState = (await import("../DiscordState.ts")).default;
+const { buildAndGenerateReply, pictureOf } =
+  await import("../PromptBuilder.ts");
+const { aggregateAgentEvents } =
+  await import("#root/services/AgentTurnEvents.ts");
 const { openSteerableTurn, resetTurnSteering } =
   await import("../TurnSteering.ts");
 
@@ -133,6 +137,73 @@ describe("buildAndGenerateReply — agent request", () => {
   });
 });
 
+describe("buildAndGenerateReply — what an answer took", () => {
+  it("hands back the model, tokens and cost Prism reported", async () => {
+    vi.mocked(PrismService.generateAgentResponse).mockResolvedValue({
+      text: "main street",
+      images: [],
+      toolCalls: [],
+      toolResults: [],
+      audioRef: null,
+      model: "some-model",
+      provider: "some-provider",
+      usage: { inputTokens: 1200, outputTokens: 30 },
+      estimatedCost: 0.004,
+    } as never);
+    const { spent } = await buildAndGenerateReply(turnInput("mention"));
+    expect(spent).toEqual({
+      model: "some-model",
+      provider: "some-provider",
+      usage: { inputTokens: 1200, outputTokens: 30 },
+      estimatedCost: 0.004,
+    });
+  });
+});
+
+describe("buildAndGenerateReply — when people last spoke", () => {
+  const BOB_ID = "800000000000000002";
+  const HOUR = 60 * 60 * 1000;
+
+  it("reads each person's newest message, not counting the one being answered", async () => {
+    agentReply("hi");
+    const input = turnInput() as unknown as {
+      queuedDatum: { message: { author: object }; recentMessages: unknown };
+      memberMentionsCollection: InstanceType<typeof Collection>;
+      participantsCollection: InstanceType<typeof Collection>;
+    };
+    const { message } = input.queuedDatum;
+    const alice = { ...message.author, createdTimestamp: 1_600_000_000_000 };
+    const bob = { id: BOB_ID, username: "bob" };
+    Object.assign(message, { author: alice, createdTimestamp: Date.now() });
+    const said = (id: string, author: object, hoursAgo: number) =>
+      [
+        id,
+        {
+          id,
+          author,
+          cleanContent: "",
+          createdTimestamp: Date.now() - hoursAgo * HOUR,
+        },
+      ] as const;
+    // Oldest to newest, the trigger last.
+    input.queuedDatum.recentMessages = new Collection([
+      said("1", alice, 9),
+      said("2", bob, 8),
+      said("3", alice, 3),
+      said("4", bob, 2),
+      ["700000000000000042", message],
+    ] as never);
+    input.memberMentionsCollection.set(BOB_ID, { id: BOB_ID, user: bob });
+    input.participantsCollection.set(AUTHOR_ID, { user: alice });
+
+    await buildAndGenerateReply(input as never);
+
+    const prompt = JSON.stringify(sentRequest());
+    expect(prompt).toMatch(/Last message sent on: [^\\]*\(3 hours ago\)/);
+    expect(prompt).toContain("2 of the last 5 messages, last one 2 hours ago");
+  });
+});
+
 describe("buildAndGenerateReply — ambient turns", () => {
   it("tells him he wasn't addressed and may pass", async () => {
     agentReply("try the place on main");
@@ -159,7 +230,7 @@ describe("buildAndGenerateReply — ambient turns", () => {
     expect(ChannelSessionCache.get("500000000000000001")).toBeUndefined();
   });
 
-  it('an ambient turn that fails is silence, not the "..." fallback', async () => {
+  it("a turn that fails comes back empty, whoever it was for", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.mocked(PrismService.generateAgentResponse).mockRejectedValue(
       new Error("Prism API error: 500"),
@@ -169,7 +240,7 @@ describe("buildAndGenerateReply — ambient turns", () => {
     ).toBeNull();
     expect(
       (await buildAndGenerateReply(turnInput("mention"))).generatedText,
-    ).toBe("...");
+    ).toBeNull();
   });
 
   it("a real ambient reply is posted and committed like any other", async () => {
@@ -179,6 +250,118 @@ describe("buildAndGenerateReply — ambient turns", () => {
     expect(reply.passed).toBeUndefined();
     expect(reply.generatedText).toBe("ramen? the one on main, obviously");
     expect(commit).toHaveBeenCalledOnce();
+  });
+});
+
+describe("buildAndGenerateReply — a turn that broke off", () => {
+  const brokenOff = () =>
+    vi.mocked(PrismService.generateAgentResponse).mockResolvedValue({
+      text: "",
+      images: [{ data: "aW1n", mimeType: "image/png" }],
+      toolCalls: [],
+      toolResults: [],
+      audioRef: null,
+      interrupted: true,
+    } as never);
+
+  it("posts what it had finished and keeps it out of the frozen session", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const commit = vi.spyOn(ChannelSessionCache, "commit");
+    const invalidate = vi.spyOn(ChannelSessionCache, "invalidate");
+    brokenOff();
+    const reply = await buildAndGenerateReply(turnInput("mention"));
+    expect(reply.image).toEqual(Buffer.from("img"));
+    expect(commit).not.toHaveBeenCalled();
+    expect(invalidate).toHaveBeenCalledWith("500000000000000001");
+  });
+
+  it("posts a finished banner although no word of the reply was written", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(PrismService.generateAgentResponse).mockImplementation(
+      async () =>
+        aggregateAgentEvents([
+          {
+            type: "tool_execution",
+            status: "done",
+            tool: {
+              name: "generate_ascii_banner",
+              result: {
+                banner: "#   #\n #####",
+                display: { kind: "code", sourceField: "banner" },
+              },
+            },
+          },
+          { type: "error", message: "provider exploded" },
+        ]) as never,
+    );
+    const reply = await buildAndGenerateReply(turnInput("mention"));
+    expect(reply.generatedText).toContain("#   #\n #####");
+  });
+
+  it("is silence when nobody had asked", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    brokenOff();
+    const reply = await buildAndGenerateReply(turnInput("ambient"));
+    expect(reply).toMatchObject({ generatedText: null, image: null });
+  });
+});
+
+describe("pictureOf", () => {
+  const drawing = (prompt: string, status = "done") => ({
+    name: "generate_image",
+    args: { prompt },
+    result: {},
+    status,
+  });
+
+  it("takes the last picture with the prompt of the drawing it came from", () => {
+    const first = drawing("a wolf");
+    const second = drawing("a wolf with a hat");
+    const failed = drawing("a wolf with two hats", "error");
+    expect(
+      pictureOf({
+        images: [
+          { data: "Zmlyc3Q=", madeBy: first },
+          { data: "c2Vjb25k", madeBy: second },
+        ],
+        toolCalls: [first, second, failed],
+        toolResults: [first, second, failed],
+      } as never),
+    ).toMatchObject({
+      image: Buffer.from("second"),
+      imageUrl: null,
+      imagePrompt: "a wolf with a hat",
+    });
+  });
+
+  it("passes over a failed drawing when the picture does not say who made it", () => {
+    expect(
+      pictureOf({
+        images: [{ minioRef: "minio://images/a.png" }],
+        toolCalls: [],
+        toolResults: [drawing("a wolf"), drawing("a cat", "error")],
+      } as never),
+    ).toMatchObject({
+      image: null,
+      imageUrl: "minio://images/a.png",
+      imagePrompt: "a wolf",
+    });
+  });
+
+  it("posts a tool's own picture when the turn carried none", () => {
+    const url = "https://files.example.com/qr.png";
+    expect(
+      pictureOf({
+        images: [],
+        toolCalls: [],
+        toolResults: [
+          {
+            name: "generate_qr_code",
+            result: { display: { kind: "image", url } },
+          },
+        ],
+      } as never),
+    ).toMatchObject({ image: null, imageUrl: url, imagePrompt: null });
   });
 });
 
@@ -235,7 +418,7 @@ describe("buildAndGenerateReply — folded follow-ups", () => {
     expect(sentRequest().signal).toBeInstanceOf(AbortSignal);
     expect(steering.conversationId).toBe("conv-1");
     expect(steering.closed).toBe(true);
-    expect(steering.modelReplied).toBe(true);
+    expect(steering.answeredFoldTurns()).toHaveLength(1);
   });
 
   it("freezes an answered follow-up after the conversation and before the reply", async () => {
@@ -303,8 +486,34 @@ describe("buildAndGenerateReply — folded follow-ups", () => {
       ...(input as object),
       steering,
     } as never);
-    expect(reply.generatedText).toBe("...");
+    expect(reply.generatedText).toBeNull();
     expect(steering.closed).toBe(true);
-    expect(steering.modelReplied).toBe(false);
+    expect(steering.answeredFoldTurns()).toEqual([]);
+  });
+
+  it("keeps quiet when all he came to was for a deleted follow-up", async () => {
+    const input = turnInput("mention");
+    const steering = steeringFor(input);
+    vi.mocked(PrismService.generateAgentResponse).mockImplementation(
+      async ({ onEvent }) => {
+        const tool = { name: "react_to_discord_message" };
+        onEvent?.({ type: "tool_execution", status: "calling", tool });
+        onEvent?.({
+          type: "turn_input",
+          id: "input-1",
+          boundary: "before_end",
+        });
+        DiscordState.cancelledMessageIds.add(FOLLOW_UP_ID);
+        onEvent?.({ type: "chunk", content: "And takeout, yes." });
+        return { text: "And takeout, yes." } as never;
+      },
+    );
+    const reply = await buildAndGenerateReply({
+      ...(input as object),
+      steering,
+    } as never);
+    DiscordState.cancelledMessageIds.clear();
+    expect(reply).toMatchObject({ generatedText: null, passed: true });
+    expect(ChannelSessionCache.get("500000000000000001")).toBeUndefined();
   });
 });

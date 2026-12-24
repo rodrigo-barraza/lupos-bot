@@ -8,7 +8,13 @@
 // ── Mocks ────────────────────────────────────────────────────────────────────
 vi.mock("discord.js", () => {
   class MockCollection extends Map {
-    filter(predicate: (value: unknown, key: string, map: Map<string, unknown>) => boolean) {
+    filter(
+      predicate: (
+        value: unknown,
+        key: string,
+        map: Map<string, unknown>,
+      ) => boolean,
+    ) {
       const result = new MockCollection();
       for (const [key, value] of this) {
         if (predicate(value, key, this)) {
@@ -84,7 +90,6 @@ vi.mock("../../src/wrappers/DiscordWrapper", () => ({
   },
 }));
 vi.mock("../../src/services/YouTubeService", () => ({ default: {} }));
-vi.mock("../../src/services/LightsService", () => ({ default: {} }));
 vi.mock("../../src/services/MongoService", () => ({
   default: { getClient: vi.fn().mockReturnValue(null) },
 }));
@@ -99,8 +104,9 @@ vi.mock("../../src/services/PrismService", () => ({
 }));
 vi.mock("../../src/services/DiscordUtilityService", () => ({
   default: {
-    getUsernameNoSpaces: vi.fn((message: { author?: { username?: string } }) =>
-      message?.author?.username?.replace(/\s/g, "") || "UnknownUser",
+    getUsernameNoSpaces: vi.fn(
+      (message: { author?: { username?: string } }) =>
+        message?.author?.username?.replace(/\s/g, "") || "UnknownUser",
     ),
     getDisplayName: vi.fn().mockResolvedValue("TestUser"),
     extractAudioUrlsFromMessage: vi.fn().mockResolvedValue([]),
@@ -113,8 +119,12 @@ vi.mock("../../src/services/DiscordUtilityService", () => ({
 vi.mock("../../src/services/AIService", () => ({
   default: {
     generateTextDetermineHowManyMessagesToFetch: vi.fn().mockResolvedValue(20),
-    captionImages: vi.fn().mockResolvedValue({ images: [], imagesMap: new Map() }),
-    transcribeAudioUrls: vi.fn().mockResolvedValue({ transcriptionsMap: new Map() }),
+    captionImages: vi
+      .fn()
+      .mockResolvedValue({ images: [], imagesMap: new Map() }),
+    transcribeAudioUrls: vi
+      .fn()
+      .mockResolvedValue({ transcriptionsMap: new Map() }),
     generateText: vi.fn().mockResolvedValue(""),
   },
 }));
@@ -127,8 +137,6 @@ vi.mock("../../src/services/CurrentService", () => ({
     setEndTime: vi.fn(),
     getTraceId: vi.fn().mockReturnValue(null),
     setTraceId: vi.fn(),
-    addModel: vi.fn(),
-    addModelType: vi.fn(),
   },
 }));
 vi.mock("../../src/services/CensorService", () => ({ default: {} }));
@@ -138,8 +146,12 @@ vi.mock("../../src/services/AccountGuardService", () => ({
   purgeByAccountAge: vi.fn(),
 }));
 vi.mock("../../src/jobs/scheduled/BirthdayJob", () => ({ default: {} }));
-vi.mock("../../src/jobs/scheduled/ActivityRoleAssignmentJob", () => ({ default: {} }));
-vi.mock("../../src/jobs/scheduled/PermanentTimeOutJob", () => ({ default: {} }));
+vi.mock("../../src/jobs/scheduled/ActivityRoleAssignmentJob", () => ({
+  default: {},
+}));
+vi.mock("../../src/jobs/scheduled/PermanentTimeOutJob", () => ({
+  default: {},
+}));
 vi.mock("../../src/jobs/scheduled/RandomTagJob", () => ({ default: {} }));
 vi.mock("../../src/jobs/scheduled/ServerIconJob", () => ({ default: {} }));
 vi.mock("../../src/jobs/event-driven/ReactJob", () => ({ default: {} }));
@@ -162,8 +174,11 @@ function createMockDiscordMessage(overrides: {
   mentionsBotUser?: boolean;
 }) {
   const messageId = `msg-${++messageCounter}`;
-  const timestamp = overrides.timestamp || Date.now() - (1000 - messageCounter) * 1000;
-  const mentionedUserIds = new Set(overrides.mentionsBotUser ? [BOT_USER_ID] : []);
+  const timestamp =
+    overrides.timestamp || Date.now() - (1000 - messageCounter) * 1000;
+  const mentionedUserIds = new Set(
+    overrides.mentionsBotUser ? [BOT_USER_ID] : [],
+  );
 
   return {
     id: messageId,
@@ -232,7 +247,10 @@ function createMockDiscordMessage(overrides: {
 function buildRecentMessagesCollection(
   messages: ReturnType<typeof createMockDiscordMessage>[],
 ) {
-  const collection = new Collection<string, ReturnType<typeof createMockDiscordMessage>>();
+  const collection = new Collection<
+    string,
+    ReturnType<typeof createMockDiscordMessage>
+  >();
   for (const message of messages) {
     collection.set(message.id, message);
   }
@@ -294,13 +312,12 @@ describe("Message Context Retention", () => {
       const recentXMessages = filteredRecentMessages.last(20);
 
       expect(recentXMessages).toHaveLength(5);
-      expect(recentXMessages.map((message: { author: { username: string } }) => message.author.username)).toEqual([
-        "Alice",
-        "Lupos",
-        "Bob",
-        "Charlie",
-        "Alice",
-      ]);
+      expect(
+        recentXMessages.map(
+          (message: { author: { username: string } }) =>
+            message.author.username,
+        ),
+      ).toEqual(["Alice", "Lupos", "Bob", "Charlie", "Alice"]);
     });
 
     it("should retain messages that reply to the bot (implicit discord.js mentions)", () => {
@@ -504,13 +521,17 @@ describe("Message Context Retention", () => {
 
       // Verify all 4 unique users + bot are represented
       const uniqueAuthors = new Set(
-        recentXMessages.map((message: { author: { id: string } }) => message.author.id),
+        recentXMessages.map(
+          (message: { author: { id: string } }) => message.author.id,
+        ),
       );
       expect(uniqueAuthors.size).toBe(5); // Alice, Bob, Charlie, Diana, Lupos
 
       // Verify message ordering is preserved (chronological)
       expect(recentXMessages[0].author.username).toBe("Alice");
-      expect(recentXMessages[recentXMessages.length - 1].author.username).toBe("Charlie");
+      expect(recentXMessages[recentXMessages.length - 1].author.username).toBe(
+        "Charlie",
+      );
     });
 
     it("should preserve interleaved bot and multi-user messages in an active conversation", () => {

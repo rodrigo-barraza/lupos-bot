@@ -207,6 +207,72 @@ describe("tryFoldIntoRunningTurn — who may fold", () => {
   });
 });
 
+describe("tryFoldIntoRunningTurn — a follow-up deleted on the way", () => {
+  afterEach(() => DiscordState.cancelledMessageIds.clear());
+
+  it("never reaches the turn when it was gone before it was posted", async () => {
+    streamingTurn();
+    const followUp = fakeMessage();
+    DiscordState.cancelledMessageIds.add(followUp.id);
+    expect(await tryFoldIntoRunningTurn(followUp, "name")).toBe(true);
+    expect(PrismService.postAgentInput).not.toHaveBeenCalled();
+  });
+
+  it("never reaches the turn when it went while what it quotes was fetched", async () => {
+    const { turn } = streamingTurn();
+    const quoted = fakeMessage({ authorId: BOB });
+    const followUp = Object.assign(fakeMessage({ referenceId: quoted.id }), {
+      channel: { messages: { cache: new Collection() } },
+      fetchReference: async () => {
+        DiscordState.cancelledMessageIds.add(followUp.id);
+        return quoted;
+      },
+    });
+    expect(await tryFoldIntoRunningTurn(followUp as never, "reply")).toBe(true);
+    expect(PrismService.postAgentInput).not.toHaveBeenCalled();
+    expect(turn.folds).toEqual([]);
+  });
+
+  it.each([
+    ["is queued while that run has no conversation yet", undefined],
+    ["joins that run once it has its conversation", "conv-2"],
+  ])(
+    "quotes something fetched while the turn began again: %s",
+    async (_what, conversationId) => {
+      const { turn } = streamingTurn();
+      const quoted = fakeMessage({ authorId: BOB });
+      const followUp = Object.assign(fakeMessage({ referenceId: quoted.id }), {
+        channel: { messages: { cache: new Collection() } },
+        fetchReference: async () => {
+          turn.startOver();
+          if (conversationId) {
+            turn.observe({ type: "user_message", conversationId });
+          }
+          return quoted;
+        },
+      });
+      expect(await tryFoldIntoRunningTurn(followUp as never, "reply")).toBe(
+        !!conversationId,
+      );
+      expect(
+        vi.mocked(PrismService.postAgentInput).mock.calls.map(([id]) => id),
+      ).toEqual(conversationId ? [conversationId] : []);
+    },
+  );
+
+  it("drops the run when it went while the turn was taking it", async () => {
+    const { turn } = streamingTurn();
+    const followUp = fakeMessage();
+    vi.mocked(PrismService.postAgentInput).mockImplementation(async () => {
+      DiscordState.cancelledMessageIds.add(followUp.id);
+      return "input-1";
+    });
+    expect(await tryFoldIntoRunningTurn(followUp, "name")).toBe(true);
+    expect(turn.dropped.aborted).toBe(true);
+    expect(followUp.react).not.toHaveBeenCalled();
+  });
+});
+
 describe("SteerableTurn.settle — folds the turn did not answer are handed back", () => {
   async function foldOne(boundary?: string) {
     const { turn } = streamingTurn();
@@ -224,10 +290,10 @@ describe("SteerableTurn.settle — folds the turn did not answer are handed back
       "native_steer",
     ]) {
       const { turn, followUp } = await foldOne(boundary);
+      turn.conclude(false);
       expect(turn.answeredFoldTurns().map((fold) => fold.id)).toEqual([
         followUp.id,
       ]);
-      turn.modelReplied = true;
       turn.delivered = true;
       await expect(turn.settle()).resolves.toEqual([]);
     }
@@ -236,8 +302,8 @@ describe("SteerableTurn.settle — folds the turn did not answer are handed back
   it("hands back a fold that only joined as the turn ended, or was never acknowledged", async () => {
     for (const boundary of ["turn_end", undefined]) {
       const { turn, followUp } = await foldOne(boundary);
+      turn.conclude(false);
       expect(turn.answeredFoldTurns()).toEqual([]);
-      turn.modelReplied = true;
       turn.delivered = true;
       const unanswered = await turn.settle();
       expect(unanswered.map((fold) => fold.message.id)).toEqual([followUp.id]);
@@ -247,12 +313,30 @@ describe("SteerableTurn.settle — folds the turn did not answer are handed back
 
   it("hands back every fold when the turn failed or its reply never posted", async () => {
     const failed = await foldOne("before_end");
-    failed.turn.delivered = true; // "..." fallback posted, but the model never replied
+    failed.turn.delivered = true; // the failure line went out, but the model never replied
     expect(await failed.turn.settle()).toHaveLength(1);
 
     const undelivered = await foldOne("before_end");
-    undelivered.turn.modelReplied = true; // e.g. trigger deleted before posting
+    undelivered.turn.conclude(false); // e.g. trigger deleted before posting
     expect(await undelivered.turn.settle()).toHaveLength(1);
+  });
+
+  it("hands back only what a turn that broke off had not answered yet", async () => {
+    vi.mocked(PrismService.postAgentInput)
+      .mockResolvedValueOnce("input-1")
+      .mockResolvedValueOnce("input-2");
+    const { turn } = streamingTurn();
+    const [answered, waiting] = [fakeMessage(), fakeMessage()];
+    for (const [index, message] of [answered, waiting].entries()) {
+      await tryFoldIntoRunningTurn(message, "name");
+      turn.observe({ type: "chunk", content: "Answers what was there." });
+      const id = `input-${index + 1}`;
+      turn.observe({ type: "turn_input", id, boundary: "before_end" });
+    }
+    turn.conclude(true);
+    turn.delivered = true;
+    const unanswered = await turn.settle();
+    expect(unanswered.map((fold) => fold.message.id)).toEqual([waiting.id]);
   });
 
   it("never hands back a follow-up Prism refused (it was queued on the spot)", async () => {
@@ -271,7 +355,7 @@ describe("SteerableTurn.settle — folds the turn did not answer are handed back
     );
     const { turn } = streamingTurn();
     const folding = tryFoldIntoRunningTurn(fakeMessage(), "name");
-    turn.modelReplied = true;
+    turn.conclude(false);
     turn.delivered = true;
     const settled = turn.settle();
     answer("input-9"); // taken just as the turn sealed — never acknowledged

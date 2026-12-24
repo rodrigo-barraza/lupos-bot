@@ -3,6 +3,7 @@ import { MessageType } from "discord.js";
 import type { Message, User } from "discord.js";
 import {
   isAddressedByName,
+  mentionsBot,
   repliesToUser,
   resolveAddressing,
   LUPOS_NAME_ALIASES,
@@ -134,6 +135,55 @@ function replyMessage({
     fetchReference,
   };
 }
+
+describe("mentionsBot", () => {
+  /** discord.js's own MessageMentions over raw gateway fields. */
+  async function mentions({
+    everyone = false,
+    users = [] as string[],
+    role,
+  }: {
+    everyone?: boolean;
+    users?: string[];
+    role?: { id: string; tags: { botId?: string } | null };
+  }) {
+    const { Collection, MessageMentions } = await import("discord.js");
+    const roles = new Collection(role ? [[role.id, role]] : []);
+    const guild = {
+      roles: { cache: roles, resolve: () => null },
+      members: { resolve: () => ({ roles: { cache: roles } }) },
+    };
+    const client = {
+      users: { resolve: (user: User) => user },
+      channels: { resolve: () => null },
+    };
+    const message = { client, guild, content: "", author: { id: HUMAN_ID } };
+    const Mentions = MessageMentions as unknown as new (
+      ...args: unknown[]
+    ) => Message["mentions"];
+    const parsed = new Mentions(
+      message,
+      new Collection(users.map((id) => [id, { id }])),
+      roles,
+      everyone,
+    );
+    return { mentions: parsed };
+  }
+  const bot = { id: BOT_ID } as User;
+
+  it("counts his own name and the role Discord made for him alone", async () => {
+    expect(mentionsBot(await mentions({ users: [BOT_ID] }), bot)).toBe(true);
+    const own = { id: "r1", tags: { botId: BOT_ID } };
+    expect(mentionsBot(await mentions({ role: own }), bot)).toBe(true);
+  });
+
+  it("does not count @everyone, @here or a role he shares", async () => {
+    expect(mentionsBot(await mentions({ everyone: true }), bot)).toBe(false);
+    const shared = { id: "r2", tags: null };
+    expect(mentionsBot(await mentions({ role: shared }), bot)).toBe(false);
+    expect(mentionsBot(await mentions({ users: [HUMAN_ID] }), bot)).toBe(false);
+  });
+});
 
 describe("repliesToUser", () => {
   it("counts a reply with the ping OFF (repliedUser set, not in mentions)", async () => {

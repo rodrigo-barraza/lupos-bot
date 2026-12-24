@@ -15,9 +15,9 @@
 // ============================================================
 
 import type { Collection, Document, ObjectId } from "mongodb";
+import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
 
 const MAX_ATTEMPTS = 3;
-const DUPLICATE_KEY_ERROR = 11000;
 
 /** Fold every duplicated `name` into its first document, summing `count`. Returns documents removed. */
 export async function mergeDuplicateGameActivity(
@@ -48,7 +48,10 @@ export async function mergeDuplicateGameActivity(
         0,
       );
     if (extraCount > 0) {
-      await collection.updateOne({ _id: keptId }, { $inc: { count: extraCount } });
+      await collection.updateOne(
+        { _id: keptId },
+        { $inc: { count: extraCount } },
+      );
     }
     const result = await collection.deleteMany({ _id: { $in: extraIds } });
     removed += result.deletedCount;
@@ -56,14 +59,10 @@ export async function mergeDuplicateGameActivity(
   return removed;
 }
 
-function isDuplicateKeyError(error: unknown): boolean {
-  return (error as { code?: number } | null)?.code === DUPLICATE_KEY_ERROR;
-}
-
-/** Unique `name` + descending `count`, merging duplicates first. Throws only after MAX_ATTEMPTS. */
-export async function ensureGameActivityIndexes(
+/** Unique `name`, merging duplicates first. Throws only after MAX_ATTEMPTS. */
+async function ensureUniqueNames(
   collection: Collection<Document>,
-): Promise<{ mergedDocuments: number }> {
+): Promise<number> {
   const existingIndexes = await collection.indexes();
   const staleNameIndex = existingIndexes.find(
     (existingIndex) => existingIndex.name === "name_1" && !existingIndex.unique,
@@ -74,12 +73,24 @@ export async function ensureGameActivityIndexes(
   for (let attempt = 1; ; attempt++) {
     mergedDocuments += await mergeDuplicateGameActivity(collection);
     try {
-      await collection.createIndex({ name: 1 }, { unique: true, background: true });
-      break;
+      await collection.createIndex(
+        { name: 1 },
+        { unique: true, background: true },
+      );
+      return mergedDocuments;
     } catch (error: unknown) {
       if (!isDuplicateKeyError(error) || attempt >= MAX_ATTEMPTS) throw error;
     }
   }
-  await collection.createIndex({ count: -1 }, { background: true });
+}
+
+/** Unique `name` and descending `count`: both are tried, whichever fails. */
+export async function ensureGameActivityIndexes(
+  collection: Collection<Document>,
+): Promise<{ mergedDocuments: number }> {
+  const [mergedDocuments] = await Promise.all([
+    ensureUniqueNames(collection),
+    collection.createIndex({ count: -1 }, { background: true }),
+  ]);
   return { mergedDocuments };
 }

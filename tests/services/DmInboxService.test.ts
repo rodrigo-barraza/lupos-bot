@@ -34,9 +34,9 @@ describe("buildInboxEmbed", () => {
   });
 
   it("uses a placeholder for empty content and truncates long content", () => {
-    expect(buildInboxEmbed(makeData({ content: "" })).toJSON().description).toBe(
-      "*(no text content)*",
-    );
+    expect(
+      buildInboxEmbed(makeData({ content: "" })).toJSON().description,
+    ).toBe("*(no text content)*");
     const long = "x".repeat(5000);
     const description = buildInboxEmbed(makeData({ content: long })).toJSON()
       .description as string;

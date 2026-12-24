@@ -107,10 +107,7 @@ interface DmTargetDocument {
 // ─── Pure helpers (exported for unit tests) ────────────────────
 
 /** Deterministic variant pick — same user always gets the same copy. */
-export function pickMessageVariant(
-  userId: string,
-  variants: string[],
-): string {
+export function pickMessageVariant(userId: string, variants: string[]): string {
   if (variants.length === 0) return "";
   let hash = 0;
   for (const char of userId) {
@@ -315,9 +312,7 @@ async function seedCampaign(options: SeedOptions = {}) {
   const sourceMembers = await fetchMembersWithRetry(sourceGuild);
   const excludeMembers = await fetchMembersWithRetry(excludeGuild);
 
-  const ignoreIds = new Set<string>(
-    BotSettingsService.get("USER_IDS_IGNORE"),
-  );
+  const ignoreIds = new Set<string>(BotSettingsService.get("USER_IDS_IGNORE"));
 
   const now = new Date();
   const operations = [];
@@ -416,6 +411,26 @@ async function markTarget(
   );
 }
 
+/** Claims the next pending target; without one the campaign is done. */
+async function claimTarget() {
+  // "sending" is the crash marker.
+  const target = await targetsCollection().findOneAndUpdate(
+    { campaignId: CAMPAIGN_ID, status: "pending" },
+    { $set: { status: "sending" as DmTargetStatus, updatedAt: new Date() } },
+    { returnDocument: "after" },
+  );
+  if (!target) {
+    await campaignsCollection().updateOne(
+      { _id: CAMPAIGN_ID },
+      { $set: { status: "done" as DmCampaignStatus } },
+    );
+    console.log(
+      "🐺✉️ [DmCampaignService] All targets processed — campaign done.",
+    );
+  }
+  return target;
+}
+
 /** One send attempt. Returns the delay until the next tick, or null to stop. */
 async function tickOnce(): Promise<number | null> {
   let client: Client;
@@ -437,20 +452,8 @@ async function tickOnce(): Promise<number | null> {
   }
   if (!budget.allowed) return CAP_RECHECK_DELAY_MS;
 
-  // Claim the next pending target — "sending" is the crash marker.
-  const target = await targetsCollection().findOneAndUpdate(
-    { campaignId: CAMPAIGN_ID, status: "pending" },
-    { $set: { status: "sending" as DmTargetStatus, updatedAt: new Date() } },
-    { returnDocument: "after" },
-  );
-  if (!target) {
-    await campaignsCollection().updateOne(
-      { _id: CAMPAIGN_ID },
-      { $set: { status: "done" as DmCampaignStatus } },
-    );
-    console.log("🐺✉️ [DmCampaignService] All targets processed — campaign done.");
-    return null;
-  }
+  const target = await claimTarget();
+  if (!target) return null;
 
   // Safety net for rows seeded before the age filter existed.
   if (isAccountTooYoung(target.userId, Date.now())) {

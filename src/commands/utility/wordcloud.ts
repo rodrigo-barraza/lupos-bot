@@ -1,121 +1,52 @@
-import { SlashCommandBuilder, AttachmentBuilder } from "discord.js";
+import {
+  SlashCommandBuilder,
+  AttachmentBuilder,
+  EmbedBuilder,
+} from "discord.js";
 import type {
   ChatInputCommandInteraction,
   SlashCommandUserOption,
 } from "discord.js";
-import type { WithId, Document } from "mongodb";
 import {
   getMongoDb,
   addTimePeriodOptions,
   resolvePeriod,
-  renderHtmlToPng,
+  tryRenderHtmlToPng,
 } from "./commandUtils.ts";
-import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
+import { WOLF_PURPLE } from "#root/constants.ts";
+import { SURFACE } from "./statsPicture.ts";
+import { COUNTED_MESSAGES } from "#root/constants/QueryFilters.ts";
+import { fetchMember } from "#root/services/discord/AgentActionGuards.ts";
+import { scopeStatsToEveryone } from "#root/services/discord/ChannelVisibility.ts";
+import {
+  countMessages,
+  formatSince,
+} from "#root/services/discord/MessageStats.ts";
+import { WordCounter } from "#root/utilities/WordCounter.ts";
+import type { WordFrequency } from "#root/utilities/WordCounter.ts";
 
-interface WordFrequency {
-  text: string;
-  value: number;
-}
+const WIDTH = 1200;
+const HEIGHT = 780;
+// Discord shows it a third as wide: 42 is 14 px there.
+const SMALLEST_WORD = 42;
+const LARGEST_WORD = 180;
+/** At least this large, or words used more would not stand out. */
+const LEAST_LARGEST_WORD = 66;
+/** In multiples of its font size: as wide as fits the picture that large. */
+const WIDEST_WORD = (WIDTH * 0.85) / LEAST_LARGEST_WORD;
+/** Few enough to be read at a glance, and to be drawn large. */
+const DRAWN_WORDS = 40;
+/** How much of the picture the words may cover, or some would not fit. */
+const COVERED = 0.62;
 
-// Common stop words to filter out
-const STOP_WORDS = new Set([
-  "the",
-  "be",
-  "to",
-  "of",
-  "and",
-  "a",
-  "in",
-  "that",
-  "have",
-  "i",
-  "it",
-  "for",
-  "not",
-  "on",
-  "with",
-  "he",
-  "as",
-  "you",
-  "do",
-  "at",
-  "this",
-  "but",
-  "his",
-  "by",
-  "from",
-  "they",
-  "we",
-  "say",
-  "her",
-  "she",
-  "or",
-  "an",
-  "will",
-  "my",
-  "one",
-  "all",
-  "would",
-  "there",
-  "their",
-  "what",
-  "so",
-  "up",
-  "out",
-  "if",
-  "about",
-  "who",
-  "get",
-  "which",
-  "go",
-  "me",
-  "when",
-  "make",
-  "can",
-  "like",
-  "time",
-  "no",
-  "just",
-  "him",
-  "know",
-  "take",
-  "into",
-  "year",
-  "your",
-  "some",
-  "could",
-  "them",
-  "than",
-  "then",
-  "now",
-  "only",
-  "its",
-  "also",
-  "back",
-  "after",
-  "use",
-  "how",
-  "our",
-  "even",
-  "want",
-  "any",
-  "these",
-  "give",
-  "most",
-  "us",
-  "is",
-  "was",
-  "are",
-  "been",
-  "has",
-  "had",
-  "were",
-  "did",
-  "am",
-  "im",
-  "youre",
-  "dont",
-]);
+/** Fewer different words than this are named in text, not drawn. */
+const MIN_PICTURE_WORDS = 10;
+
+// The fonts the container has (Dockerfile: fonts-liberation, and fonts-noto
+// for the scripts it lacks), then the ones of the same widths elsewhere.
+// Words are measured and drawn with them, or they would overlap.
+const FONT =
+  "'Liberation Sans', 'Noto Sans', 'Noto Sans CJK JP', Arial, sans-serif";
 
 export default {
   data: addTimePeriodOptions(
@@ -137,155 +68,144 @@ export default {
     await interaction.deferReply();
 
     const user = interaction.options.getUser("user");
-    const limit = 150;
+    const { startDate, unixStartDate } = resolvePeriod(interaction);
 
-    const { startDate, unixStartDate, label } = resolvePeriod(interaction);
-    const endDate = new Date();
+    const scope = await scopeStatsToEveryone(interaction);
+    if (!scope.allowed) {
+      await interaction.editReply({ content: scope.error });
+      return;
+    }
 
-    const formattedStartDate = startDate.toLocaleDateString("en-US", {
-      month: "long",
-      day: "numeric",
-      year: "numeric",
-    });
-    const formattedEndDate = endDate.toLocaleDateString("en-US", {
-      month: "long",
-      day: "numeric",
-      year: "numeric",
-    });
-
-    // Fetch all messages from the user in this guild
-    const messages = await messagesCollection
-      .find({
-        ...EXCLUDE_SOFT_DELETED,
+    // Streamed, text only: a member's whole history in memory at once can
+    // be more than the bot has.
+    const messages = messagesCollection.find(
+      {
+        ...COUNTED_MESSAGES,
         guildId: interaction.guildId,
         "author.id": user!.id,
         createdTimestamp: { $gte: unixStartDate },
-      })
-      .toArray();
-
-    if (messages.length === 0) {
-      await interaction.editReply({
-        content: `No messages found for ${user!.username} in the specified time period.`,
-      });
-      return;
-    }
-
-    // Process words
-    const wordFrequency = processWords(
-      messages,
-      limit,
-      interaction.client.user.id,
+        ...scope.filter,
+      },
+      { projection: { _id: 0, content: 1 } },
     );
+    const counter = new WordCounter(interaction.client.user.id);
+    for await (const message of messages) counter.add(message.content);
 
-    if (wordFrequency.length === 0) {
+    const words = counter.top(DRAWN_WORDS);
+    if (words.length === 0) {
       await interaction.editReply({
-        content: `No valid words found for <@${user!.id}>.`,
+        content: `No words found for ${user!.username} in the specified time period.`,
       });
       return;
     }
 
-    // Generate word cloud image
-    const imageBuffer = await generateWordCloudImage(wordFrequency);
+    const picture =
+      words.length < MIN_PICTURE_WORDS
+        ? null
+        : await tryRenderHtmlToPng(generateWordCloudHTML(sizeWords(words)), {
+            width: WIDTH,
+            height: HEIGHT,
+            drawnSelector: "#wordcloud text",
+          });
 
-    // Create attachment
-    const attachment = new AttachmentBuilder(imageBuffer, {
-      name: `wordcloud-${user!.username}.png`,
-    });
-
+    const member = await fetchMember(interaction.guild!, user!.id);
+    const name = member?.displayName ?? user!.displayName;
+    const imageName = "wordcloud.png";
+    const embed = new EmbedBuilder()
+      .setColor(WOLF_PURPLE)
+      .setTitle(`What ${name} talks about`)
+      .setDescription(picture ? topWords(words) : listWords(words))
+      .setImage(picture && `attachment://${imageName}`)
+      .setFooter({
+        text: `${countMessages(counter.messages)} · all public channels · ${formatSince(startDate)}`,
+      });
     await interaction.editReply({
-      content: `**Word Cloud for <@${user!.id}>**\nBased on ${messages.length} messages from the ${label} (From ${formattedStartDate} to ${formattedEndDate})`,
-      files: [attachment],
+      embeds: [embed],
+      files: picture
+        ? [new AttachmentBuilder(picture, { name: imageName })]
+        : [],
     });
   },
 };
 
-// Process messages to extract word frequencies
-function processWords(
-  messages: WithId<Document>[],
-  resultLimit: number,
-  botUserIdentifier?: string,
-): WordFrequency[] {
-  const wordFrequencyMap: Record<string, number> = {};
-
-  for (const message of messages) {
-    if (!message.content) continue;
-
-    const trimmedMessageContent = message.content.trim();
-    if (!trimmedMessageContent) continue;
-
-    // Skip commands starting with typical prefix characters
-    if (/^[!/.?$#\-+=~]/.test(trimmedMessageContent)) continue;
-
-    // Skip messages mentioning the bot directly
-    if (
-      botUserIdentifier &&
-      (trimmedMessageContent.includes(`<@${botUserIdentifier}>`) ||
-        trimmedMessageContent.includes(`<@!${botUserIdentifier}>`))
-    ) {
-      continue;
-    }
-
-    // Skip messages starting with command verbs
-    if (
-      /^(draw|redraw|paint|generate|image|play)\b/i.test(trimmedMessageContent)
+/** The five most used words with their counts, above the picture. */
+function topWords(words: WordFrequency[]): string {
+  return words
+    .slice(0, 5)
+    .map(
+      ({ text, value }) =>
+        `**${text.slice(0, 40)}** ${value.toLocaleString("en-US")}`,
     )
-      continue;
-
-    // Skip messages containing common command keywords or style prompt patterns
-    if (
-      /\b(draw|redraw|photorealistic|hyper-realistic|hyperrealistic|aspect ratio|aspect-ratio)\b/i.test(
-        trimmedMessageContent,
-      )
-    ) {
-      continue;
-    }
-
-    // Remove URLs, mentions, emojis, and special characters
-    const cleanedMessageContent = message.content
-      .replace(/https?:\/\/\S+/g, "") // Remove URLs
-      .replace(/<@!?\d+>/g, "") // Remove user mentions
-      .replace(/<#\d+>/g, "") // Remove channel mentions
-      .replace(/<@&\d+>/g, "") // Remove role mentions
-      .replace(/<a?:\w+:\d+>/g, "") // Remove custom emojis
-      .replace(/[^\w\s'-]/g, " ") // Remove punctuation except hyphens and apostrophes
-      .toLowerCase();
-
-    const extractedWords = cleanedMessageContent
-      .split(/\s+/)
-      .filter((wordText: string) => {
-        const trimmedWord = wordText.trim();
-        return (
-          trimmedWord.length > 2 && // At least 3 characters
-          !STOP_WORDS.has(trimmedWord) &&
-          !/^\d+$/.test(trimmedWord) && // Not just numbers
-          /[a-z]/.test(trimmedWord)
-        ); // Contains at least one letter
-      });
-
-    for (const wordText of extractedWords) {
-      const trimmedWord = wordText.trim();
-      wordFrequencyMap[trimmedWord] = (wordFrequencyMap[trimmedWord] || 0) + 1;
-    }
-  }
-
-  // Convert to array and sort
-  return Object.entries(wordFrequencyMap)
-    .map(([text, value]: [string, number]) => ({ text, value }))
-    .sort(
-      (firstItem: WordFrequency, secondItem: WordFrequency) =>
-        secondItem.value - firstItem.value,
-    )
-    .slice(0, resultLimit);
+    .join(" · ");
 }
 
-// Generate word cloud image using the shared Playwright pipeline
-async function generateWordCloudImage(words: WordFrequency[]) {
-  const html = generateWordCloudHTML(words);
-  return renderHtmlToPng(html, { width: 1200, height: 800 });
+/** The most used words as a line of text, for when there is no picture. */
+function listWords(words: WordFrequency[]): string {
+  return words
+    .filter((word) => word.text.length <= 40)
+    .slice(0, 20)
+    .map((word) => `${word.text} ×${word.value}`)
+    .join(", ");
+}
+
+/** About how wide a word is drawn, in multiples of its font size. */
+function widthOf(text: string): number {
+  return [...text].reduce(
+    // The letters of Chinese, Japanese and Korean fill a square.
+    (sum, letter) => sum + (letter > "\u1100" ? 1 : 0.6),
+    0,
+  );
+}
+
+/** A word cut short where it could not be drawn both whole and large. */
+function shortened(text: string): string {
+  if (widthOf(text) <= WIDEST_WORD) return text;
+  const letters = [...text];
+  while (widthOf(letters.join("")) > WIDEST_WORD - 1) letters.pop();
+  return `${letters.join("")}…`;
+}
+
+/** Every word at its size, when the largest is drawn as large as this. */
+function sizeUpTo(largest: number, words: WordFrequency[]) {
+  const roots = words.map(({ value }) => Math.sqrt(value));
+  const least = Math.min(...roots);
+  const range = Math.max(...roots) - least;
+  return words.map((word, index) => {
+    const share = range === 0 ? 0.5 : (roots[index] - least) / range;
+    // A long word has less room to grow in, and still grows with its count.
+    const top = Math.min(largest, (WIDTH * 0.85) / widthOf(word.text));
+    const size = SMALLEST_WORD + (top - SMALLEST_WORD) * share;
+    return { ...word, size };
+  });
+}
+
+/**
+ * A font size per word, by the square root of its count: the area of a word
+ * says how often it was used. Words used equally often share one middle
+ * size. d3-cloud leaves out what does not fit, so where the words would fill
+ * the picture the large ones give way first, then the least used go.
+ */
+function fitted(words: WordFrequency[]): (WordFrequency & { size: number })[] {
+  const isEven = new Set(words.map(({ value }) => value)).size === 1;
+  const floor = isEven ? SMALLEST_WORD : LEAST_LARGEST_WORD;
+  for (let largest = LARGEST_WORD; largest >= floor; largest -= 2) {
+    const sized = sizeUpTo(largest, words);
+    const area = sized.reduce(
+      (sum, { text, size }) => sum + widthOf(text) * size * size,
+      0,
+    );
+    if (area <= WIDTH * HEIGHT * COVERED) return sized;
+  }
+  return fitted(words.slice(0, -1));
+}
+
+/** The words as they are drawn: shortened, sized, and only those that fit. */
+export function sizeWords(words: WordFrequency[]) {
+  return fitted(words.map((word) => ({ ...word, text: shortened(word.text) })));
 }
 
 // Generate HTML with word cloud using d3-cloud
-function generateWordCloudHTML(words: WordFrequency[]) {
+export function generateWordCloudHTML(words: ReturnType<typeof sizeWords>) {
   const wordsJson = JSON.stringify(words);
 
   return `
@@ -297,12 +217,12 @@ function generateWordCloudHTML(words: WordFrequency[]) {
         body {
             margin: 0;
             padding: 0;
-            background: #191919ff;
+            background: ${SURFACE};
             font-family: Arial, sans-serif;
         }
         #wordcloud {
-            width: 1200px;
-            height: 800px;
+            width: ${WIDTH}px;
+            height: ${HEIGHT}px;
         }
     </style>
 </head>
@@ -312,33 +232,20 @@ function generateWordCloudHTML(words: WordFrequency[]) {
     <script src="https://cdn.jsdelivr.net/npm/d3-cloud@1.2.5/build/d3.layout.cloud.min.js"></script>
     <script>
         const words = ${wordsJson};
-        const width = 1200;
-        const height = 800;
-        const colors = ['#5865F2', '#57F287', '#FEE75C', '#EB459E', '#ED4245', '#3BA55C', '#FFA500', '#1ABC9C', '#9B59B6', '#3498DB'];
-
-        // Calculate font scale
-        const minFreq = Math.min(...words.map(w => w.value));
-        const maxFreq = Math.max(...words.map(w => w.value));
-        
-        const fontScale = (value) => {
-            const minSize = 16;
-            const maxSize = 100;
-            const logMin = Math.log(minFreq);
-            const logMax = Math.log(maxFreq);
-            const scale = (Math.log(value) - logMin) / (logMax - logMin);
-            return minSize + (maxSize - minSize) * scale;
-        };
+        const width = ${WIDTH};
+        const height = ${HEIGHT};
+        const font = ${JSON.stringify(FONT)};
+        // The five most used words brightest, then the next fifteen.
+        const colorOf = (rank) => rank < 5 ? '#cce3fd' : rank < 20 ? '#8cc0f7' : '#5aa2ee';
+        const ranked = words.map((word, rank) => ({ ...word, rank }));
 
         const layout = d3.layout.cloud()
             .size([width, height])
-            .words(words.map(d => ({ 
-                text: d.text, 
-                size: fontScale(d.value),
-                value: d.value 
-            })))
-            .padding(6)
-            .rotate(() => (Math.random() * 20) - 10)
-            .font('Impact')
+            .words(ranked)
+            .padding(7)
+            .rotate(0)
+            .font(font)
+            .fontWeight('bold')
             .fontSize(d => d.size)
             .random(() => 0.5)
             .on('end', draw);
@@ -355,9 +262,9 @@ function generateWordCloudHTML(words: WordFrequency[]) {
                 .data(words)
                 .enter().append('text')
                 .style('font-size', d => d.size + 'px')
-                .style('font-family', 'Impact, Arial Black, sans-serif')
+                .style('font-family', font)
                 .style('font-weight', 'bold')
-                .style('fill', (d, i) => colors[i % colors.length])
+                .style('fill', d => colorOf(d.rank))
                 .attr('text-anchor', 'middle')
                 .attr('transform', d => 'translate(' + [d.x, d.y] + ')rotate(' + d.rotate + ')')
                 .text(d => d.text);

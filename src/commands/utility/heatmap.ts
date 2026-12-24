@@ -8,26 +8,23 @@ import {
   getMongoDb,
   addTimePeriodOptions,
   resolvePeriod,
-  renderHtmlToPng,
+  tryRenderHtmlToPng,
 } from "./commandUtils.ts";
-import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
+import { WOLF_PURPLE } from "#root/constants.ts";
+import { SURFACE } from "./statsPicture.ts";
+import { COUNTED_MESSAGES } from "#root/constants/QueryFilters.ts";
+import { fetchMember } from "#root/services/discord/AgentActionGuards.ts";
+import { scopeStatsToEveryone } from "#root/services/discord/ChannelVisibility.ts";
+import {
+  DAYS,
+  countMessages,
+  formatSince,
+  gridPeak,
+  readActivity,
+  summariseActivity,
+} from "#root/services/discord/MessageStats.ts";
 
-interface HourlyMessageEntry {
-  day: number;
-  block: number;
-  count: number;
-}
-
-interface MonthlyMessageEntry {
-  year: number;
-  month: number;
-  count: number;
-}
-
-interface MonthlyYearData {
-  year: number;
-  data: number[];
-}
+type ActivitySummary = ReturnType<typeof summariseActivity>;
 
 export default {
   data: addTimePeriodOptions(
@@ -43,7 +40,7 @@ export default {
       .addChannelOption((option) =>
         option
           .setName("channel")
-          .setDescription("Channel to check (default: all channels)")
+          .setDescription("Channel to check (default: all public channels)")
           .setRequired(false),
       ),
   ),
@@ -58,693 +55,308 @@ export default {
     const user = interaction.options.getUser("user") || interaction.user;
     const channel = interaction.options.getChannel("channel");
 
-    const now = new Date();
-    const { startDate, unixStartDate, label } = resolvePeriod(interaction);
+    const period = resolvePeriod(interaction);
 
-    // Calculate actual days in the period
-    const actualDays = Math.ceil(
-      (now.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24),
-    );
-
-    const match: Record<string, unknown> = {
-      ...EXCLUDE_SOFT_DELETED,
-      createdTimestamp: { $gte: unixStartDate },
-      guildId: interaction.guildId,
-      "author.id": user.id,
-      "author.bot": { $ne: true },
-    };
-
-    if (channel) {
-      match.channelId = channel.id;
+    const scope = await scopeStatsToEveryone(interaction, channel?.id);
+    if (!scope.allowed) {
+      await interaction.editReply({ content: scope.error });
+      return;
     }
 
-    // Aggregate messages by day of week and 30-minute intervals (in PST)
-    const [hourlyResult] = await messagesCollection
-      .aggregate([
-        {
-          $match: match,
-        },
-        {
-          $project: {
-            date: { $toDate: "$createdTimestamp" },
-            author: 1,
-          },
-        },
-        {
-          $group: {
-            _id: {
-              // $dayOfWeek is 1 (Sunday) … 7 (Saturday); remap to
-              // 0 (Monday) … 6 (Sunday) to match the DAYS label array.
-              dayOfWeek: {
-                $mod: [
-                  {
-                    $add: [
-                      {
-                        $dayOfWeek: {
-                          date: "$date",
-                          timezone: "America/Los_Angeles",
-                        },
-                      },
-                      5,
-                    ],
-                  },
-                  7,
-                ],
-              },
-              hour: {
-                $hour: { date: "$date", timezone: "America/Los_Angeles" },
-              },
-              minute: {
-                $minute: { date: "$date", timezone: "America/Los_Angeles" },
-              },
-            },
-            count: { $sum: 1 },
-          },
-        },
-        {
-          $project: {
-            dayOfWeek: "$_id.dayOfWeek",
-            block: {
-              $add: [
-                { $multiply: ["$_id.hour", 2] },
-                { $cond: [{ $gte: ["$_id.minute", 30] }, 1, 0] },
-              ],
-            },
-            count: 1,
-          },
-        },
-        {
-          $group: {
-            _id: {
-              dayOfWeek: "$dayOfWeek",
-              block: "$block",
-            },
-            count: { $sum: "$count" },
-          },
-        },
-        {
-          $group: {
-            _id: null,
-            messages: {
-              $push: {
-                day: "$_id.dayOfWeek",
-                block: "$_id.block",
-                count: "$count",
-              },
-            },
-            totalMessages: { $sum: "$count" },
-          },
-        },
-      ])
-      .toArray();
-
-    // Aggregate messages by year and month
-    const [monthlyResult] = await messagesCollection
-      .aggregate([
-        {
-          $match: match,
-        },
-        {
-          $project: {
-            date: { $toDate: "$createdTimestamp" },
-          },
-        },
-        {
-          $group: {
-            _id: {
-              year: {
-                $year: { date: "$date", timezone: "America/Los_Angeles" },
-              },
-              month: {
-                $month: { date: "$date", timezone: "America/Los_Angeles" },
-              },
-            },
-            count: { $sum: 1 },
-          },
-        },
-        {
-          $group: {
-            _id: null,
-            messages: {
-              $push: {
-                year: "$_id.year",
-                month: "$_id.month",
-                count: "$count",
-              },
-            },
-          },
-        },
-      ])
-      .toArray();
-
-    if (!hourlyResult || hourlyResult.totalMessages === 0) {
+    const cells = await readActivity(messagesCollection, {
+      ...COUNTED_MESSAGES,
+      createdTimestamp: { $gte: period.unixStartDate },
+      guildId: interaction.guildId,
+      "author.id": user.id,
+      ...scope.filter,
+    });
+    if (cells.length === 0) {
       await interaction.editReply({
         content: `No messages found for ${user.username} in the specified period.`,
       });
       return;
     }
 
-    const hourlyMessages = hourlyResult.messages as HourlyMessageEntry[];
-    const totalMessages = hourlyResult.totalMessages as number;
-    const monthlyMessages = (monthlyResult?.messages ||
-      []) as MonthlyMessageEntry[];
+    const activity = summariseActivity(cells);
+    const member = await fetchMember(interaction.guild!, user.id);
+    const name = member?.displayName ?? user.displayName;
+    const week = hoursOf(activity);
+    const peak = gridPeak(week);
 
-    // Create 7x48 grid (days x 30-minute blocks)
-    const heatmapData = Array(7)
-      .fill(null)
-      .map(() => Array<number>(48).fill(0));
-
-    // Fill in the hourly data
-    hourlyMessages.forEach((message) => {
-      heatmapData[message.day][message.block] = message.count;
+    const { html, ...size } = drawHeatmap(week, activity.monthlyMessages);
+    const image = await tryRenderHtmlToPng(html, {
+      ...size,
+      drawnSelector: "svg",
     });
+    const imageName = "heatmap.png";
 
-    // Find max count for color scaling
-    let maxCount = 0;
-    let peakDay = 0;
-    let peakBlock = 0;
-
-    heatmapData.forEach((dayData, day) => {
-      dayData.forEach((count, block) => {
-        if (count > maxCount) {
-          maxCount = count;
-          peakDay = day;
-          peakBlock = block;
-        }
-      });
-    });
-
-    // Process monthly data
-    const yearSet = new Set<number>();
-    monthlyMessages.forEach((message) => yearSet.add(message.year));
-    const uniqueYears = Array.from(yearSet).sort();
-
-    // Create year x month grid (dynamic years x 12 months)
-    const monthlyHeatmapData: MonthlyYearData[] = [];
-    uniqueYears.forEach((year) => {
-      const yearData = Array<number>(12).fill(0);
-      monthlyMessages.forEach((message) => {
-        if (message.year === year) {
-          yearData[message.month - 1] = message.count;
-        }
-      });
-      monthlyHeatmapData.push({ year, data: yearData });
-    });
-
-    // Find max for monthly heatmap
-    let maxMonthlyCount = 0;
-    monthlyHeatmapData.forEach((yearData) => {
-      yearData.data.forEach((count) => {
-        if (count > maxMonthlyCount) {
-          maxMonthlyCount = count;
-        }
-      });
-    });
-
-    // Generate heatmap image
-    const imageBuffer = await generateHeatmapImage(
-      heatmapData,
-      maxCount,
-      monthlyHeatmapData,
-      maxMonthlyCount,
-    );
-
-    // Create attachment
-    const attachment = new AttachmentBuilder(imageBuffer, {
-      name: `heatmap-${user.username}.png`,
-    });
-
-    // Calculate statistics
-    const avgPerHour =
-      actualDays > 0 ? (totalMessages / (actualDays * 24)).toFixed(2) : "0.00";
-    const mostActiveDay = getMostActiveDay(heatmapData);
-    const mostActiveBlocks = getMostActiveBlocks(heatmapData);
-
-    // Create embed
+    const lines = [
+      `**${countMessages(activity.totalMessages)}**, most on ${DAYS[peak.row]}s around ${formatHour(peak.column)}`,
+    ];
+    if (!image) {
+      lines.push(
+        "The picture could not be drawn this time. Try again in a minute.",
+      );
+    }
+    const where = channel ? `#${channel.name}` : "all public channels";
     const embed = new EmbedBuilder()
-      .setColor("#5865F2")
-      .setTitle(`📊 Activity Heatmap - ${user.username}`)
-      .setDescription(
-        `*All times shown in Pacific Time (PST/PDT)*\n*Includes hourly activity pattern and monthly activity over time*`,
-      )
-      .addFields(
-        { name: "📅 Period", value: label, inline: true },
-        {
-          name: "📝 Channel",
-          value: channel ? channel.toString() : "All Channels",
-          inline: true,
-        },
-        {
-          name: "💬 Total Messages",
-          value: totalMessages.toString(),
-          inline: true,
-        },
-        {
-          name: "🔥 Peak Activity",
-          value: `${getDayName(peakDay)} at ${formatTimeBlock(peakBlock)} (${maxCount} messages)`,
-          inline: false,
-        },
-        { name: "📊 Average Messages/Hour", value: avgPerHour, inline: true },
-        { name: "🌟 Most Active Day", value: mostActiveDay, inline: true },
-        {
-          name: "⏰ Most Active Times",
-          value: mostActiveBlocks,
-          inline: true,
-        },
-      )
-      .setImage(`attachment://heatmap-${user.username}.png`)
+      .setColor(WOLF_PURPLE)
+      .setTitle(`When ${name} chats`)
+      .setDescription(lines.join("\n"))
+      .setImage(image && `attachment://${imageName}`)
       .setFooter({
-        text: `From ${startDate.toLocaleDateString()} to ${now.toLocaleDateString()}`,
-      })
-      .setTimestamp();
+        text: `Pacific Time · ${where} · ${formatSince(period.startDate)}`,
+      });
 
     await interaction.editReply({
       embeds: [embed],
-      files: [attachment],
+      files: image ? [new AttachmentBuilder(image, { name: imageName })] : [],
     });
   },
 };
 
-// Generate heatmap image using the shared Playwright pipeline
-async function generateHeatmapImage(
-  hourlyData: number[][],
-  maxHourlyCount: number,
-  monthlyData: MonthlyYearData[],
-  maxMonthlyCount: number,
-): Promise<Buffer> {
-  const estimatedHeight = 800 + monthlyData.length * 40;
+// ─── The numbers ────────────────────────────────────────────────
 
-  // Create HTML content with both heatmaps
-  const html = generateHeatmapHTML(
-    hourlyData,
-    maxHourlyCount,
-    monthlyData,
-    maxMonthlyCount,
+/** 7 days × 24 hours. */
+function hoursOf({ heatmapData }: ActivitySummary): number[][] {
+  return heatmapData.map((blocks) =>
+    Array.from(
+      { length: 24 },
+      (_, hour) => blocks[hour * 2] + blocks[hour * 2 + 1],
+    ),
   );
-
-  return renderHtmlToPng(html, {
-    width: 1600,
-    height: Math.max(1100, estimatedHeight),
-    omitBackground: true,
-  });
 }
 
-// Generate HTML with D3 heatmaps
-function generateHeatmapHTML(
-  hourlyData: number[][],
-  maxHourlyCount: number,
-  monthlyData: MonthlyYearData[],
-  maxMonthlyCount: number,
+/** "9 pm" */
+function formatHour(hour: number): string {
+  return `${hour % 12 || 12} ${hour >= 12 ? "pm" : "am"}`;
+}
+
+/** Two digits that count, 1,234 as 1,200; never more than there were. */
+function rounded(count: number): number {
+  const step = 10 ** Math.max(0, Math.floor(Math.log10(count)) - 1);
+  return Math.max(1, Math.floor(count / step) * step);
+}
+
+/**
+ * Where each color begins, one message first. The steps follow how the hours
+ * are spread, so that one busy night does not make all the others look alike.
+ */
+export function stepsOf(week: number[][]): number[] {
+  const counts = week
+    .flat()
+    .filter((count) => count > 0)
+    .sort((first, second) => first - second);
+  const starts = [0.25, 0.5, 0.8, 0.95].map((share) =>
+    rounded(counts[Math.floor(share * (counts.length - 1))]),
+  );
+  return [...new Set([1, ...starts])];
+}
+
+// ─── The picture ────────────────────────────────────────────────
+// Laid out at the width Discord shows it on a phone and drawn three times as
+// large, on a surface of its own: the page may be light or dark.
+
+const SCALE = 3;
+const WIDTH = 400;
+/** Space for the names of the days, and at the right edge. */
+const LEFT = 36;
+const RIGHT = 10;
+const INNER = WIDTH - LEFT - RIGHT;
+const GRID_TOP = 26;
+const CELL_WIDTH = INNER / 24;
+const CELL_HEIGHT = 20;
+const BAR_HEIGHT = 46;
+/** One month alone is a bar, not a wall. */
+const WIDEST_BAR = 24;
+
+const TITLE_COLOR = "#F2F3F5";
+const LABEL_COLOR = "#B5BAC1";
+const EMPTY_COLOR = "#303238";
+const RAMP = ["#0F4A96", "#1B64BE", "#338CED", "#84B9F3", "#CCE3FD"];
+
+const MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+
+type MonthlyCount = ActivitySummary["monthlyMessages"][number];
+
+function drawText(
+  text: string,
+  x: number,
+  y: number,
+  { size = 12, color = LABEL_COLOR, anchor = "start", weight = "normal" } = {},
 ): string {
-  const hourlyDataJson = JSON.stringify(hourlyData);
-  const monthlyDataJson = JSON.stringify(monthlyData);
-
-  return `
-<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="UTF-8">
-    <style>
-        body {
-            margin: 0;
-            padding: 20px;
-            background: transparent;
-            font-family: 'Segoe UI', Arial, sans-serif;
-            color: #FFFFFF;
-        }
-        #heatmap-container {
-            width: 1600px;
-            height: 1100px;
-        }
-        .cell {
-            stroke: #23272A;
-            stroke-width: 1px;
-        }
-        .cell:hover {
-            stroke: #FFFFFF;
-            stroke-width: 2px;
-        }
-        .day-label, .hour-label, .month-label, .year-label {
-            font-size: 12px;
-            fill: #B9BBBE;
-            font-weight: 500;
-        }
-        .title {
-            font-size: 24px;
-            fill: #FFFFFF;
-            font-weight: bold;
-        }
-        .subtitle {
-            font-size: 14px;
-            fill: #B9BBBE;
-            font-weight: normal;
-        }
-        .section-title {
-            font-size: 18px;
-            fill: #FFFFFF;
-            font-weight: bold;
-        }
-        .legend-text {
-            font-size: 12px;
-            fill: #B9BBBE;
-        }
-        .legend-title {
-            font-size: 14px;
-            fill: #FFFFFF;
-            font-weight: bold;
-        }
-    </style>
-</head>
-<body>
-    <div id="heatmap-container"></div>
-    <script src="https://d3js.org/d3.v7.min.js"></script>
-    <script>
-        const hourlyData = ${hourlyDataJson};
-        const maxHourlyCount = ${maxHourlyCount};
-        const monthlyData = ${monthlyDataJson};
-        const maxMonthlyCount = ${maxMonthlyCount};
-        const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-        const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-        
-        // Convert block index to time string
-        function blockToTime(block) {
-            const hour = Math.floor(block / 2);
-            const minute = (block % 2) * 30;
-            const period = hour >= 12 ? 'PM' : 'AM';
-            const displayHour = hour === 0 ? 12 : hour > 12 ? hour - 12 : hour;
-            return displayHour + ':' + (minute === 0 ? '00' : minute) + ' ' + period;
-        }
-        
-        // Calculate dimensions
-        const svgWidth = 1600;
-        const hourlyMargin = {top: 80, right: 40, bottom: 80, left: 100};
-        const hourlyWidth = svgWidth - hourlyMargin.left - hourlyMargin.right;
-        const hourlyHeight = 400 - hourlyMargin.top - hourlyMargin.bottom;
-        
-        const monthlyMargin = {top: 80, right: 40, bottom: 60, left: 100};
-        const monthlyWidth = svgWidth - monthlyMargin.left - monthlyMargin.right;
-        const monthlyYears = monthlyData.length;
-        const monthlyCellHeight = 40;
-        const monthlyHeight = monthlyYears * monthlyCellHeight;
-        
-        // Calculate total SVG height
-        const hourlyTotalHeight = hourlyHeight + hourlyMargin.top + hourlyMargin.bottom;
-        const monthlyTotalHeight = monthlyHeight + monthlyMargin.top + monthlyMargin.bottom;
-        const totalHeight = hourlyTotalHeight + monthlyTotalHeight + 40; // 40px gap between heatmaps
-        
-        // Create main SVG
-        const svg = d3.select('#heatmap-container')
-            .append('svg')
-            .attr('width', svgWidth)
-            .attr('height', totalHeight);
-        
-        // ========== HOURLY HEATMAP ==========
-        const hourlyCellWidth = hourlyWidth / 48;
-        const hourlyCellHeight = hourlyHeight / 7;
-        
-        // Color scale for hourly
-        const hourlyColorScale = d3.scaleSequential()
-            .domain([0, maxHourlyCount])
-            .interpolator(d3.interpolateRgb("#1e3a8a", "#ef4444"));
-        
-        const hourlyGroup = svg.append('g')
-            .attr('transform', 'translate(' + hourlyMargin.left + ',' + hourlyMargin.top + ')');
-        
-        // Hourly title
-        hourlyGroup.append('text')
-            .attr('class', 'section-title')
-            .attr('x', hourlyWidth / 2)
-            .attr('y', -50)
-            .attr('text-anchor', 'middle')
-            .text('Hourly Activity Pattern (Day of Week × Time)');
-        
-        // Hourly subtitle
-        hourlyGroup.append('text')
-            .attr('class', 'subtitle')
-            .attr('x', hourlyWidth / 2)
-            .attr('y', -30)
-            .attr('text-anchor', 'middle')
-            .text('(Pacific Time - 30 minute intervals)');
-        
-        // Create hourly cells
-        days.forEach((day, dayIndex) => {
-            for (let block = 0; block < 48; block++) {
-                const count = hourlyData[dayIndex][block];
-                const color = count === 0 ? '#23272A' : hourlyColorScale(count);
-                
-                hourlyGroup.append('rect')
-                     .attr('class', 'cell')
-                     .attr('x', block * hourlyCellWidth)
-                     .attr('y', dayIndex * hourlyCellHeight)
-                     .attr('width', hourlyCellWidth)
-                     .attr('height', hourlyCellHeight)
-                     .attr('fill', color)
-                     .append('title')
-                     .text(day + ' ' + blockToTime(block) + ' - ' + count + ' messages');
-            }
-        });
-        
-        // Hourly day labels
-        hourlyGroup.selectAll('.day-label')
-            .data(days)
-            .enter()
-            .append('text')
-            .attr('class', 'day-label')
-            .attr('x', -10)
-            .attr('y', (d, i) => i * hourlyCellHeight + hourlyCellHeight / 2)
-            .attr('dy', '.35em')
-            .attr('text-anchor', 'end')
-            .text(d => d);
-        
-        // Hourly hour labels (every 2 hours = every 4 blocks)
-        const timeLabels = [];
-        for (let block = 0; block < 48; block += 4) {
-            timeLabels.push({ block: block, time: blockToTime(block) });
-        }
-        
-        hourlyGroup.selectAll('.hour-label')
-            .data(timeLabels)
-            .enter()
-            .append('text')
-            .attr('class', 'hour-label')
-            .attr('x', d => d.block * hourlyCellWidth + hourlyCellWidth * 2)
-            .attr('y', -10)
-            .attr('text-anchor', 'middle')
-            .text(d => d.time);
-        
-        // Hourly legend
-        const hourlyLegendWidth = 300;
-        const hourlyLegendHeight = 20;
-        const hourlyLegendX = hourlyWidth - hourlyLegendWidth - 20;
-        const hourlyLegendY = hourlyHeight + 20;
-        
-        hourlyGroup.append('text')
-            .attr('class', 'legend-title')
-            .attr('x', hourlyLegendX)
-            .attr('y', hourlyLegendY - 10)
-            .text('Message Count');
-        
-        const hourlyDefs = svg.append('defs');
-        const hourlyGradient = hourlyDefs.append('linearGradient')
-            .attr('id', 'hourly-legend-gradient')
-            .attr('x1', '0%')
-            .attr('x2', '100%');
-        
-        hourlyGradient.append('stop')
-            .attr('offset', '0%')
-            .attr('stop-color', '#1e3a8a');
-        
-        hourlyGradient.append('stop')
-            .attr('offset', '100%')
-            .attr('stop-color', '#ef4444');
-        
-        hourlyGroup.append('rect')
-            .attr('x', hourlyLegendX)
-            .attr('y', hourlyLegendY)
-            .attr('width', hourlyLegendWidth)
-            .attr('height', hourlyLegendHeight)
-            .style('fill', 'url(#hourly-legend-gradient)')
-            .style('stroke', '#23272A')
-            .style('stroke-width', 2);
-        
-        hourlyGroup.append('text')
-            .attr('class', 'legend-text')
-            .attr('x', hourlyLegendX)
-            .attr('y', hourlyLegendY + hourlyLegendHeight + 15)
-            .attr('text-anchor', 'start')
-            .text('0');
-        
-        hourlyGroup.append('text')
-            .attr('class', 'legend-text')
-            .attr('x', hourlyLegendX + hourlyLegendWidth)
-            .attr('y', hourlyLegendY + hourlyLegendHeight + 15)
-            .attr('text-anchor', 'end')
-            .text(maxHourlyCount);
-        
-        // ========== MONTHLY HEATMAP ==========
-        if (monthlyData.length > 0) {
-            const monthlyYOffset = hourlyTotalHeight + 40;
-            
-            const monthlyCellWidth = monthlyWidth / 12;
-            
-            // Color scale for monthly
-            const monthlyColorScale = d3.scaleSequential()
-                .domain([0, maxMonthlyCount])
-                .interpolator(d3.interpolateRgb("#1e3a8a", "#ef4444"));
-            
-            const monthlyGroup = svg.append('g')
-                .attr('transform', 'translate(' + monthlyMargin.left + ',' + (monthlyYOffset + monthlyMargin.top) + ')');
-            
-            // Monthly title
-            monthlyGroup.append('text')
-                 .attr('class', 'section-title')
-                 .attr('x', monthlyWidth / 2)
-                 .attr('y', -50)
-                 .attr('text-anchor', 'middle')
-                 .text('Monthly Activity Over Time (Year × Month)');
-            
-            // Create monthly cells
-            monthlyData.forEach((yearData, yearIndex) => {
-                for (let month = 0; month < 12; month++) {
-                    const count = yearData.data[month];
-                    const color = count === 0 ? '#23272A' : monthlyColorScale(count);
-                    
-                    monthlyGroup.append('rect')
-                        .attr('class', 'cell')
-                        .attr('x', month * monthlyCellWidth)
-                        .attr('y', yearIndex * monthlyCellHeight)
-                        .attr('width', monthlyCellWidth)
-                        .attr('height', monthlyCellHeight)
-                        .attr('fill', color)
-                        .append('title')
-                        .text(months[month] + ' ' + yearData.year + ' - ' + count + ' messages');
-                }
-            });
-            
-            // Year labels
-            monthlyGroup.selectAll('.year-label')
-                .data(monthlyData)
-                .enter()
-                .append('text')
-                .attr('class', 'year-label')
-                .attr('x', -10)
-                .attr('y', (d, i) => i * monthlyCellHeight + monthlyCellHeight / 2)
-                .attr('dy', '.35em')
-                .attr('text-anchor', 'end')
-                .text(d => d.year);
-            
-            // Month labels
-            monthlyGroup.selectAll('.month-label')
-                .data(months)
-                .enter()
-                .append('text')
-                .attr('class', 'month-label')
-                .attr('x', (d, i) => i * monthlyCellWidth + monthlyCellWidth / 2)
-                .attr('y', -10)
-                .attr('text-anchor', 'middle')
-                .text(d => d);
-            
-            // Monthly legend
-            const monthlyLegendWidth = 300;
-            const monthlyLegendHeight = 20;
-            const monthlyLegendX = monthlyWidth - monthlyLegendWidth - 20;
-            const monthlyLegendY = monthlyHeight + 20;
-            
-            monthlyGroup.append('text')
-                .attr('class', 'legend-title')
-                .attr('x', monthlyLegendX)
-                .attr('y', monthlyLegendY - 10)
-                .text('Message Count');
-            
-            const monthlyDefs = svg.append('defs');
-            const monthlyGradient = hourlyDefs.append('linearGradient')
-                .attr('id', 'monthly-legend-gradient')
-                .attr('x1', '0%')
-                .attr('x2', '100%');
-            
-            monthlyGradient.append('stop')
-                .attr('offset', '0%')
-                .attr('stop-color', '#1e3a8a');
-            
-            monthlyGradient.append('stop')
-                .attr('offset', '100%')
-                .attr('stop-color', '#ef4444');
-            
-            monthlyGroup.append('rect')
-                .attr('x', monthlyLegendX)
-                .attr('y', monthlyLegendY)
-                .attr('width', monthlyLegendWidth)
-                .attr('height', monthlyLegendHeight)
-                .style('fill', 'url(#monthly-legend-gradient)')
-                .style('stroke', '#23272A')
-                .style('stroke-width', 2);
-            
-            monthlyGroup.append('text')
-                .attr('class', 'legend-text')
-                .attr('x', monthlyLegendX)
-                .attr('y', monthlyLegendY + monthlyLegendHeight + 15)
-                .attr('text-anchor', 'start')
-                .text('0');
-            
-            monthlyGroup.append('text')
-                .attr('class', 'legend-text')
-                .attr('x', monthlyLegendX + monthlyLegendWidth)
-                .attr('y', monthlyLegendY + monthlyLegendHeight + 15)
-                .attr('text-anchor', 'end')
-                .text(maxMonthlyCount);
-        }
-    </script>
-</body>
-</html>
-    `;
+  return `<text x="${x.toFixed(1)}" y="${y.toFixed(1)}" font-size="${size}" fill="${color}" text-anchor="${anchor}" font-weight="${weight}">${text}</text>`;
 }
 
-// Helper functions
-const DAYS = [
-  "Monday",
-  "Tuesday",
-  "Wednesday",
-  "Thursday",
-  "Friday",
-  "Saturday",
-  "Sunday",
-];
-
-function getDayName(dayIndex: number): string {
-  return DAYS[dayIndex];
+function drawBox(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  look: string,
+): string {
+  return `<rect x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${width.toFixed(2)}" height="${height.toFixed(2)}" ${look}/>`;
 }
 
-function formatTimeBlock(block: number): string {
-  const hour = Math.floor(block / 2);
-  const minute = (block % 2) * 30;
-  const period = hour >= 12 ? "PM" : "AM";
-  const displayHour = hour === 0 ? 12 : hour > 12 ? hour - 12 : hour;
-  return `${displayHour}:${minute === 0 ? "00" : minute} ${period}`;
-}
-
-function getMostActiveDay(data: number[][]): string {
-  const dayCounts = data.map((dayData) =>
-    dayData.reduce((sum, count) => sum + count, 0),
+/** The colors the steps take: with fewer steps, the ones furthest apart. */
+function colorsOf(steps: number[]): string[] {
+  if (steps.length === 1) return [RAMP[2]];
+  return steps.map(
+    (_, index) =>
+      RAMP[Math.round((index * (RAMP.length - 1)) / (steps.length - 1))],
   );
-  const maxIndex = dayCounts.indexOf(Math.max(...dayCounts));
-  return `${DAYS[maxIndex]} (${dayCounts[maxIndex]} messages)`;
 }
 
-function getMostActiveBlocks(data: number[][]): string {
-  const blockCounts = Array<number>(48).fill(0);
+function drawWeek(week: number[][], steps: number[]): string {
+  const colors = colorsOf(steps);
+  const left = (hour: number) => LEFT + hour * CELL_WIDTH;
+  const top = (day: number) => GRID_TOP + day * CELL_HEIGHT;
+  const colorOf = (count: number) =>
+    count === 0
+      ? EMPTY_COLOR
+      : colors[steps.findLastIndex((start) => count >= start)];
+  const peak = gridPeak(week);
+  return [
+    ...[0, 6, 12, 18].map((hour) =>
+      drawText(
+        hour === 12 ? "noon" : formatHour(hour),
+        left(hour) + 1,
+        GRID_TOP - 9,
+      ),
+    ),
+    ...DAYS.map((day, row) =>
+      drawText(day.slice(0, 3), LEFT - 6, top(row) + 14, { anchor: "end" }),
+    ),
+    ...week.flatMap((hours, day) =>
+      hours.map((count, hour) =>
+        drawBox(
+          left(hour) + 1,
+          top(day) + 1,
+          CELL_WIDTH - 2,
+          CELL_HEIGHT - 2,
+          `rx="3" fill="${colorOf(count)}"`,
+        ),
+      ),
+    ),
+    drawBox(
+      left(peak.column) - 0.5,
+      top(peak.row) - 0.5,
+      CELL_WIDTH + 1,
+      CELL_HEIGHT + 1,
+      'rx="4" fill="none" stroke="#FFFFFF" stroke-width="1.6"',
+    ),
+  ].join("");
+}
 
-  data.forEach((dayData) => {
-    dayData.forEach((count, block) => {
-      blockCounts[block] += count;
-    });
-  });
+/** "Messages  [gray] 0  [blue] 1+  [lighter] 15+", left to right. */
+function drawLegend(steps: number[], top: number): string {
+  const short = new Intl.NumberFormat("en-US", { notation: "compact" });
+  const colors = colorsOf(steps);
+  const entries = [
+    [EMPTY_COLOR, "0"],
+    ...steps.map((start, index) => [colors[index], `${short.format(start)}+`]),
+  ];
+  let x = LEFT + 60;
+  const parts = [drawText("Messages", LEFT, top + 10)];
+  for (const [color, label] of entries) {
+    parts.push(
+      drawBox(x, top, 12, 12, `rx="3" fill="${color}"`),
+      drawText(label, x + 16, top + 10, { color: TITLE_COLOR }),
+    );
+    x += 23 + label.length * 6.4;
+  }
+  return parts.join("");
+}
 
-  // Get top 3 time blocks
-  const blockIndices = blockCounts
-    .map((count, block) => ({ block, count }))
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 3)
-    .map((b) => formatTimeBlock(b.block));
+/** How wide a year is written. */
+const YEAR_WIDTH = 28;
 
-  return blockIndices.join(", ");
+/** Where the years go: below their January, the newest first to get a place. */
+function placeYears(januaries: number[], left: (index: number) => number) {
+  const placed: { index: number; x: number }[] = [];
+  let limit = WIDTH - RIGHT;
+  for (const index of januaries.toReversed()) {
+    const fits = left(index) + YEAR_WIDTH <= limit;
+    // Only the newest may stand left of its month, at the edge.
+    if (!fits && placed.length > 0) continue;
+    const x = Math.min(left(index), limit - YEAR_WIDTH);
+    placed.push({ index, x });
+    limit = x - 4;
+  }
+  return placed;
+}
+
+/** A bar per month from the first one on, the busiest named in the title. */
+function drawMonths(months: MonthlyCount[], top: number): string {
+  const indexOf = ({ year, month }: { year: number; month: number }) =>
+    year * 12 + month - 1;
+  const first = Math.min(...months.map(indexOf));
+  const last = Math.max(...months.map(indexOf));
+  const step = INNER / (last - first + 1);
+  const left = (index: number) => LEFT + (index - first) * step;
+  const nameOf = (index: number) =>
+    `${MONTHS[index % 12]} ${Math.floor(index / 12)}`;
+
+  const counts = months.map(({ count }) => count);
+  const most = Math.max(...counts);
+  const peak = months.find(({ count }) => count === most)!;
+  // One month far above the rest is cut off, or the rest would be flat.
+  const second = Math.max(0, ...counts.filter((count) => count !== most));
+  const isCut = second > 0 && most > 2.5 * second;
+  const highest = isCut ? second * 1.5 : most;
+
+  const width = Math.min(WIDEST_BAR, Math.max(1.6, step - (step > 8 ? 2 : 1)));
+  const base = top + 22 + BAR_HEIGHT;
+  const isNewYear = (index: number) => index % 12 === 0;
+  const all = Array.from({ length: last - first + 1 }, (_, i) => first + i);
+  const years = placeYears(all.filter(isNewYear), left);
+  const cutAt = left(indexOf(peak));
+  return [
+    drawText("By month", LEFT, top + 10, {
+      size: 13,
+      color: TITLE_COLOR,
+      weight: "bold",
+    }),
+    drawText(
+      `most in ${nameOf(indexOf(peak))}: ${most.toLocaleString("en-US")}`,
+      WIDTH - RIGHT,
+      top + 10,
+      { anchor: "end" },
+    ),
+    ...months.map((month) => {
+      const share = Math.min(1, month.count / highest);
+      const height = Math.max(1.5, share * BAR_HEIGHT);
+      const color = month === peak ? RAMP[4] : RAMP[2];
+      return drawBox(
+        left(indexOf(month)),
+        base - height,
+        width,
+        height,
+        `rx="${Math.min(1.4, height / 2)}" fill="${color}"`,
+      );
+    }),
+    isCut
+      ? `<path d="M${(cutAt - 2.5).toFixed(1)} ${base - BAR_HEIGHT + 13} l${(width + 5).toFixed(1)} -4 v3.4 l-${(width + 5).toFixed(1)} 4z" fill="${SURFACE}"/>`
+      : "",
+    drawBox(LEFT, base, INNER, 1, 'fill="#4E5058"'),
+    ...(years.length > 0
+      ? years.map(({ index, x }) => drawText(String(index / 12), x, base + 15))
+      : [drawText(nameOf(first), LEFT, base + 15)]),
+  ].join("");
+}
+
+export function drawHeatmap(week: number[][], months: MonthlyCount[]) {
+  const steps = stepsOf(week);
+  const legendTop = GRID_TOP + 7 * CELL_HEIGHT + 12;
+  const monthsTop = legendTop + 28;
+  const height = monthsTop + 22 + BAR_HEIGHT + 24;
+  const html = `<!DOCTYPE html>
+<meta charset="UTF-8">
+<body style="margin: 0; background: ${SURFACE}">
+<svg width="${WIDTH * SCALE}" height="${height * SCALE}" viewBox="0 0 ${WIDTH} ${height}" font-family="'Liberation Sans', Arial, sans-serif" style="display: block">
+${drawWeek(week, steps)}
+${drawLegend(steps, legendTop)}
+${drawMonths(months, monthsTop)}
+</svg>`;
+  return { html, width: WIDTH * SCALE, height: height * SCALE };
 }

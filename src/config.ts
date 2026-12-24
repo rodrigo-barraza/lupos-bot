@@ -56,7 +56,6 @@ const config = {
   DATABASE_URL: process.env.MONGO_URI,
 
   // ─── Service URLs ──────────────────────────────────────────────
-  LIGHTS_SERVICE_URL: process.env.LIGHTS_SERVICE_URL,
   TOOLS_SERVICE_URL: process.env.TOOLS_SERVICE_URL,
 
   // ─── Monitoring (Optional — dead-man's-switch heartbeat) ────────
@@ -190,7 +189,7 @@ export function validateConfig(cfg: typeof config = config): void {
   // Labels name the env var (annotated with the config key it feeds).
   assertRequiredEnvironment(
     {
-      "LUPOS_TOKEN": cfg.LUPOS_TOKEN,
+      LUPOS_TOKEN: cfg.LUPOS_TOKEN,
       "MONGO_URI (config.DATABASE_URL)": cfg.DATABASE_URL,
       "LUPOS_BOT_PORT (config.SERVER_PORT)": cfg.SERVER_PORT,
     },

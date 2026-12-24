@@ -8,6 +8,8 @@ module.exports = {
       cwd: __dirname,
       script: "src/boot.ts",
       interpreter: process.execPath,
+      // PM2 kills after 1.6 s by default; GracefulShutdown takes up to 9 s.
+      kill_timeout: 12_000,
       env: {
         NODE_ENV: "production",
       },

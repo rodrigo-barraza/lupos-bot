@@ -78,6 +78,7 @@ describe("buildGameSnapshot", () => {
       {
         pendingTimeout: { loserId: "user-b", timeoutDuration: 600000 },
         pendingResult: {
+          endedAt: 1,
           winnerId: "user-a",
           loserId: "user-b",
           winnerInfo: { username: "alice", displayName: "Alice" },

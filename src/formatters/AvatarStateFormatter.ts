@@ -92,16 +92,36 @@ interface StateRule {
 const STATE_RULES: StateRule[] = [
   // ── Severe: mirrors prism-service's top label thresholds ──
   { key: "state-wasted", label: "Wasted", matches: (s) => s.alcohol >= 7 },
-  { key: "state-tripping", label: "Tripping", matches: (s) => s.substance >= 7 },
-  { key: "state-severely-ill", label: "Severely Ill", matches: (s) => s.sickness >= 70 },
+  {
+    key: "state-tripping",
+    label: "Tripping",
+    matches: (s) => s.substance >= 7,
+  },
+  {
+    key: "state-severely-ill",
+    label: "Severely Ill",
+    matches: (s) => s.sickness >= 70,
+  },
   { key: "state-starving", label: "Starving", matches: (s) => s.hunger >= 80 },
   { key: "state-parched", label: "Parched", matches: (s) => s.thirst >= 80 },
-  { key: "state-gotta-go", label: "Gotta Go", matches: (s) => s.bathroom >= 80 },
-  { key: "state-exhausted", label: "Exhausted", matches: (s) => s.energy <= 10 },
+  {
+    key: "state-gotta-go",
+    label: "Gotta Go",
+    matches: (s) => s.bathroom >= 80,
+  },
+  {
+    key: "state-exhausted",
+    label: "Exhausted",
+    matches: (s) => s.energy <= 10,
+  },
   // ── Moderate: stricter than prism's mid labels (see header) ──
   { key: "state-drunk", label: "Drunk", matches: (s) => s.alcohol >= 4 },
   { key: "state-high", label: "High", matches: (s) => s.substance >= 4 },
-  { key: "state-nauseous", label: "Nauseous", matches: (s) => s.sickness >= 40 },
+  {
+    key: "state-nauseous",
+    label: "Nauseous",
+    matches: (s) => s.sickness >= 40,
+  },
   { key: "state-hungry", label: "Hungry", matches: (s) => s.hunger >= 65 },
   { key: "state-tired", label: "Tired", matches: (s) => s.energy <= 25 },
   { key: "state-tipsy", label: "Tipsy", matches: (s) => s.alcohol >= 2 },

@@ -8,7 +8,8 @@
 //   - buildAndGenerateReply takes the replied-to message from the fetched
 //     history, starts the trigger's emoji captions up front, keeps the
 //     reference-image order, and logs one ⏱️ [prep] line before /agent;
-//   - the prefetchers start exactly the SMALL captions it will ask for.
+//   - no caption is asked for twice, and none is waited for when the
+//     picture itself is sent.
 
 vi.mock("#root/services/AIService.ts", () => ({
   default: {
@@ -49,11 +50,9 @@ const ChannelSessionCache = (await import("../ChannelSessionCache.ts")).default;
 const PrepTimings = (await import("../PrepTimings.ts")).default;
 const { extractContentFromMessages } =
   await import("../ConversationExtractor.ts");
-const {
-  buildAndGenerateReply,
-  prefetchRepliedImageCaption,
-  prefetchTriggerReferenceCaptions,
-} = await import("../PromptBuilder.ts");
+const { messagesSeen } = await import("../MessagePictures.ts");
+const { buildAndGenerateReply, prefetchRepliedImageCaption } =
+  await import("../PromptBuilder.ts");
 
 const BOT_ID = "900000000000000001";
 const CHANNEL_ID = "500000000000000001";
@@ -195,6 +194,7 @@ describe("extractContentFromMessages — concurrency", () => {
       ["https://x.example.com/3"],
       {},
       "IMAGE",
+      { askedBy: messages[4], shown: true },
     );
     expect(
       vi
@@ -368,58 +368,81 @@ describe("buildAndGenerateReply — prep work", () => {
     ).toHaveBeenCalledOnce();
   });
 
-  it("starts the emoji captions up front, and keeps reference images before emojis", async () => {
+  it("asks for the emoji captions up front, describes no picture twice, and lists pictures before emojis", async () => {
     const imageUrl = "https://cdn.discordapp.com/attachments/1/2/a.png";
+    const emojiUrl = "https://cdn.discordapp.com/emojis/111111111111111111.png";
     const trigger = fakeMessage({
       content: "lupos what is this <:pog:111111111111111111>",
       attachments: [{ url: imageUrl, contentType: "image/png" }],
     });
-    const referenceCaption = deferred<unknown>();
-    const smallCalls: string[][] = [];
     vi.mocked(AIService.captionImages).mockImplementation(
-      async (urls, _mongo, type) => {
-        smallCalls.push(urls as string[]);
-        if (type !== "SMALL") return noCaptions as never;
-        if ((urls as string[])[0] === imageUrl)
-          return referenceCaption.promise as never;
-        return {
+      async (urls) =>
+        ({
           images: ["pog face"],
-          imagesMap: new Map([
-            ["h", { url: (urls as string[])[0], caption: "pog face" }],
-          ]),
-        } as never;
-      },
+          imagesMap: new Map([["h", { url: urls[0], caption: "pog face" }]]),
+        }) as never,
     );
-    const imagesCollection = new Collection([
-      [
-        trigger.id,
-        new Collection([["h1", { url: imageUrl, caption: "long" }]]),
-      ],
-    ]);
-    const reply = buildAndGenerateReply(
-      input(trigger, [trigger], { messagesImagesCollection: imagesCollection }),
+    await buildAndGenerateReply(
+      input(trigger, [trigger], {
+        messagesImagesCollection: new Collection([
+          [
+            trigger.id,
+            new Collection([[imageUrl, { url: imageUrl, caption: "a cat" }]]),
+          ],
+        ]),
+      }),
     );
-    // Both caption requests are out while the reference caption is pending.
-    await vi.waitFor(() => expect(smallCalls).toHaveLength(2));
-    expect(smallCalls[0]).toEqual([
-      "https://cdn.discordapp.com/emojis/111111111111111111.png",
+    expect(vi.mocked(AIService.captionImages).mock.calls).toEqual([
+      [[emojiUrl], {}, "EMOJI", { askedBy: trigger, shown: true }],
     ]);
-    referenceCaption.resolve({
-      images: ["a cat"],
-      imagesMap: new Map([["h2", { url: imageUrl, caption: "a cat" }]]),
-    });
-    await reply;
     const sent = vi.mocked(PrismService.generateAgentResponse).mock.calls[0][0];
     const lastUser = sent.messages
       .filter((m: { role: string }) => m.role === "user")
       .at(-1);
-    expect(lastUser.images).toEqual([
-      imageUrl,
-      "https://cdn.discordapp.com/emojis/111111111111111111.png",
-    ]);
-    expect(lastUser.content.indexOf("Attached image")).toBeLessThan(
-      lastUser.content.indexOf("Emoji: pog"),
+    expect(lastUser.images).toEqual([imageUrl, emojiUrl]);
+    expect(lastUser.content).toContain("1. Attached image from message: a cat");
+    expect(lastUser.content).toContain("2. Emoji: pog: pog face");
+  });
+
+  it("does not wait for the words of a picture nobody has described yet", async () => {
+    const imageUrl = "https://cdn.discordapp.com/attachments/1/2/new.png";
+    const trigger = fakeMessage({
+      content: "lupos what is this",
+      attachments: [{ url: imageUrl, contentType: "image/png" }],
+    });
+    await buildAndGenerateReply(input(trigger, [trigger]));
+    expect(AIService.captionImages).toHaveBeenCalledExactlyOnceWith(
+      [imageUrl],
+      {},
+      "IMAGE",
+      { askedBy: trigger, shown: true },
     );
+  });
+
+  it("draws everyone tagged by the picture this server knows them by", async () => {
+    const trigger = fakeMessage({ content: "lupos draw these three" });
+    const guild = { id: trigger.guildId };
+    const [here, account, faceless] = [
+      { id: "800000000000000011", avatar: null },
+      { id: "800000000000000012", avatar: "a_account" },
+      { id: "800000000000000013", avatar: null },
+    ];
+    for (const user of [here, account, faceless]) {
+      trigger.mentions.users.set(user.id, user as never);
+    }
+    const member = (user: { id: string }, avatar: string | null) =>
+      ({ id: user.id, user, guild, avatar }) as never;
+    trigger.mentions.members.set(here.id, member(here, "a_server"));
+    trigger.mentions.members.set(faceless.id, member(faceless, null));
+    await buildAndGenerateReply(input(trigger, [trigger]));
+    const sent = vi.mocked(PrismService.generateAgentResponse).mock.calls[0][0];
+    const asked = sent.messages.findLast(
+      ({ role }: { role: string }) => role === "user",
+    );
+    expect(asked.images).toEqual([
+      `https://cdn.discordapp.com/guilds/${guild.id}/users/${here.id}/avatars/a_server.png?size=512`,
+      `https://cdn.discordapp.com/avatars/${account.id}/a_account.png?size=512`,
+    ]);
   });
 
   it("logs one ⏱️ [prep] line with its stages right before calling /agent", async () => {
@@ -454,53 +477,47 @@ describe("buildAndGenerateReply — prep work", () => {
   });
 });
 
-describe("prefetchTriggerReferenceCaptions / prefetchRepliedImageCaption", () => {
+describe("messagesSeen", () => {
+  const picture = (name: string) => ({
+    url: `https://cdn.discordapp.com/attachments/1/2/${name}.png`,
+    contentType: "image/png",
+  });
+
+  it("is the newest of the members' messages, up to ten pictures", () => {
+    const old = fakeMessage({ attachments: [picture("old")] });
+    const links = fakeMessage({
+      content: "https://a.example/1.png https://a.example/2.png",
+    });
+    const album = fakeMessage({
+      attachments: Array.from({ length: 8 }, (_, n) => picture(`album-${n}`)),
+    });
+    const own = fakeMessage({
+      authorId: BOT_ID,
+      attachments: [picture("drawing")],
+    });
+    expect(messagesSeen([old, links, own, album] as never, BOT_ID)).toEqual(
+      new Set([links.id, album.id]),
+    );
+  });
+
+  it("holds what the answer is about, whoever posted it and however old", () => {
+    const drawing = fakeMessage({
+      authorId: BOT_ID,
+      attachments: [picture("drawing")],
+    });
+    const album = fakeMessage({
+      attachments: Array.from({ length: 10 }, (_, n) => picture(`${n}`)),
+    });
+    expect(
+      messagesSeen([drawing, album] as never, BOT_ID, [drawing.id]),
+    ).toEqual(new Set([drawing.id, album.id]));
+  });
+});
+
+describe("prefetchRepliedImageCaption", () => {
   const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-  it("starts the SMALL captions of the trigger's image and video attachments, and its emojis", async () => {
-    vi.mocked(
-      DiscordUtilityService.extractImageUrlsFromMessage,
-    ).mockResolvedValue(["https://cdn.discordapp.com/attachments/1/2/a.png"]);
-    const trigger = fakeMessage({
-      content: "lupos <:pog:111111111111111111>",
-      attachments: [
-        {
-          url: "https://cdn.discordapp.com/attachments/1/2/a.png",
-          contentType: "image/png",
-        },
-        {
-          url: "https://cdn.discordapp.com/attachments/1/3/v.mp4",
-          contentType: "video/mp4",
-        },
-      ],
-    });
-    prefetchTriggerReferenceCaptions(trigger as never, {} as never);
-    await settle();
-    expect(AIService.captionImages).toHaveBeenCalledWith(
-      [
-        "https://cdn.discordapp.com/attachments/1/2/a.png",
-        "https://cdn.discordapp.com/attachments/1/3/v.mp4",
-      ],
-      {},
-      "SMALL",
-    );
-    expect(AIService.captionImages).toHaveBeenCalledWith(
-      ["https://cdn.discordapp.com/emojis/111111111111111111.png"],
-      {},
-      "SMALL",
-    );
-  });
-
-  it("starts nothing for a trigger without attachments or emojis (no wasted vision calls)", async () => {
-    prefetchTriggerReferenceCaptions(
-      fakeMessage({ content: "lupos, hi" }) as never,
-      {} as never,
-    );
-    await settle();
-    expect(AIService.captionImages).not.toHaveBeenCalled();
-  });
-
-  it("the replied-to image: as captioned in the extracted slice, else its first image attachment", async () => {
+  it("starts the caption of a replied-to picture outside the extracted slice only", async () => {
     const referenced = fakeMessage({
       attachments: [
         {
@@ -510,43 +527,30 @@ describe("prefetchTriggerReferenceCaptions / prefetchRepliedImageCaption", () =>
         },
       ],
     });
-    vi.mocked(
-      DiscordUtilityService.extractImageUrlsFromMessage,
-    ).mockResolvedValue(["https://cdn.discordapp.com/attachments/1/9/r.png"]);
     const trigger = fakeMessage({ referenceId: referenced.id });
-    const recent = history([referenced, trigger]);
+    const start = (extractedMessageIds: Set<string>) =>
+      prefetchRepliedImageCaption({
+        message: trigger as never,
+        recentMessages: history([referenced, trigger]),
+        extractedMessageIds,
+        localMongo: {} as never,
+      });
 
-    prefetchRepliedImageCaption({
-      message: trigger as never,
-      recentMessages: recent,
-      extractedMessageIds: new Set([referenced.id]),
-      localMongo: {} as never,
-    });
+    start(new Set([referenced.id]));
     await settle();
-    expect(AIService.captionImages).toHaveBeenLastCalledWith(
+    expect(AIService.captionImages).not.toHaveBeenCalled();
+
+    start(new Set());
+    await settle();
+    expect(AIService.captionImages).toHaveBeenCalledExactlyOnceWith(
       ["https://cdn.discordapp.com/attachments/1/9/r.png"],
       {},
-      "SMALL",
-    );
-
-    prefetchRepliedImageCaption({
-      message: trigger as never,
-      recentMessages: recent,
-      extractedMessageIds: new Set(),
-      localMongo: {} as never,
-    });
-    await settle();
-    expect(AIService.captionImages).toHaveBeenLastCalledWith(
-      ["https://media.discordapp.net/attachments/1/9/r.png"],
-      {},
-      "SMALL",
+      "IMAGE",
+      { askedBy: trigger },
     );
   });
 
   it("never throws, even on a message it can't read", () => {
-    expect(() =>
-      prefetchTriggerReferenceCaptions({} as never, {} as never),
-    ).not.toThrow();
     expect(() =>
       prefetchRepliedImageCaption({
         message: {} as never,

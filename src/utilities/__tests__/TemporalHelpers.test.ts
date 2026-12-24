@@ -128,10 +128,19 @@ describe("TemporalHelpers", () => {
         zdt,
         "cccc, LLLL dd, yyyy 'at' h:mm a",
       );
-      expect(result).toContain("Thursday");
-      expect(result).toContain("July");
-      expect(result).toContain("2024");
-      expect(result).toMatch(/at/);
+      expect(result).toBe("Thursday, July 4, 2024 at 1:30 PM");
+    });
+
+    it("formats 'LLLL dd, yyyy at hh:mm:ss a' (dossier dates)", () => {
+      expect(TemporalHelpers.format(zdt, "LLLL dd, yyyy 'at' hh:mm:ss a")).toBe(
+        "July 04, 2024 at 1:30:45 PM",
+      );
+    });
+
+    it("formats 'yyyy-MM-dd HH:mm:ss a' without a stray comma", () => {
+      expect(TemporalHelpers.format(zdt, "yyyy-MM-dd HH:mm:ss a")).toBe(
+        "2024-07-04 1:30:45 PM",
+      );
     });
   });
 
@@ -171,6 +180,24 @@ describe("TemporalHelpers", () => {
       const result = TemporalHelpers.toRelative(threeDaysAgo);
       expect(result).toContain("day");
       expect(result).toContain("ago");
+    });
+
+    it("says a rounded-up count in the larger unit", () => {
+      const ago = (seconds: number) =>
+        TemporalHelpers.toRelative(
+          TemporalHelpers.fromMillis(Date.now() - seconds * 1000),
+        );
+      const MINUTE = 60;
+      const HOUR = 60 * MINUTE;
+      const DAY = 24 * HOUR;
+      expect(ago(59.7)).toBe("1 minute ago");
+      expect(ago(59.2 * MINUTE)).toBe("59 minutes ago");
+      expect(ago(59.7 * MINUTE)).toBe("1 hour ago");
+      expect(ago(23.2 * HOUR)).toBe("23 hours ago");
+      expect(ago(23.7 * HOUR)).toBe("yesterday");
+      expect(ago(29 * DAY)).toBe("4 weeks ago");
+      expect(ago(31 * DAY)).toBe("last month");
+      expect(ago(-59.7 * MINUTE)).toBe("in 1 hour");
     });
 
     it("handles months in the past", () => {

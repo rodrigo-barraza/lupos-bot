@@ -174,7 +174,13 @@ export function computeChatEarn(
       ? CHAT_LINK_BONUS_GOLD
       : 0;
   const firstHowl = counters.firstHowlPaid ? 0 : FIRST_HOWL_GOLD;
-  return { base, attach, link, firstHowl, total: base + attach + link + firstHowl };
+  return {
+    base,
+    attach,
+    link,
+    firstHowl,
+    total: base + attach + link + firstHowl,
+  };
 }
 
 /**
@@ -210,6 +216,19 @@ export interface DailyClaimComputation {
   amount: number;
 }
 
+/** Whether a claim at `now` still continues the streak of the last one. */
+export function isWithinStreakGrace(
+  lastDailyAt: number | undefined,
+  now: number,
+) {
+  return !!lastDailyAt && now - lastDailyAt <= DAILY_STREAK_GRACE_MS;
+}
+
+/** The bonus gold a claim pays on day `streak` of a streak. */
+export function computeStreakBonus(streak: number) {
+  return Math.min((streak - 1) * DAILY_STREAK_BONUS, DAILY_STREAK_BONUS_CAP);
+}
+
 /**
  * Computes the outcome of a daily claim attempt: whether it's allowed,
  * the resulting streak, and the payout including the streak bonus.
@@ -233,17 +252,13 @@ export function computeDailyClaim(
 
   const keepsStreak =
     lastDailyAt !== undefined &&
-    (now - lastDailyAt <= DAILY_STREAK_GRACE_MS || keptAliveByChat);
+    (isWithinStreakGrace(lastDailyAt, now) || keptAliveByChat);
   const streak = keepsStreak ? currentStreak + 1 : 1;
-  const bonus = Math.min(
-    (streak - 1) * DAILY_STREAK_BONUS,
-    DAILY_STREAK_BONUS_CAP,
-  );
   return {
     eligible: true,
     nextClaimAt: now + DAILY_COOLDOWN_MS,
     streak,
-    amount: DAILY_BASE_GOLD + bonus,
+    amount: DAILY_BASE_GOLD + computeStreakBonus(streak),
   };
 }
 

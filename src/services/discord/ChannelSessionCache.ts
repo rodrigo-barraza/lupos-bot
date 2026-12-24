@@ -146,8 +146,8 @@ const ChannelSessionCache = {
   /**
    * Decide whether the next request for this channel can ride the
    * previous request's prompt-cache prefix, or must rebuild from
-   * scratch. `recentMessages` is the freshly fetched channel window
-   * (oldest → newest, trigger included); `windowSize` is the keyword
+   * scratch. `recentMessageIds` is the freshly fetched channel window
+   * (oldest → newest, the trigger last); `windowSize` is the keyword
    * heuristic's requested context size for this trigger.
    */
   planFor({
@@ -177,6 +177,14 @@ const ChannelSessionCache = {
     if (session.approxChars > maxChars()) {
       sessions.delete(channelId);
       return { mode: "rebaseline", reason: "session over size budget" };
+    }
+
+    // The session answered this message, or a newer one, already: what it
+    // froze holds the trigger as history, and nothing new would follow it.
+    // It stays for the messages that do come after it.
+    const triggerId = recentMessageIds.at(-1);
+    if (triggerId && !isSnowflakeAfter(triggerId, session.watermarkId)) {
+      return { mode: "rebaseline", reason: "trigger behind the session" };
     }
 
     // The fetched window must reach back to the watermark — if more

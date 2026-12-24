@@ -1,9 +1,8 @@
-import {
-  mentionOptions,
-  type ReplyDelivery,
-} from "#root/services/discord/ReplyDelivery.ts";
-import { forgetDeletedMessage } from "#root/services/discord/DeletedMessageLogger.ts";
+import DeletedMessageLogger from "#root/services/discord/DeletedMessageLogger.ts";
+import type { ReplyDelivery } from "#root/services/discord/ReplyDelivery.ts";
+import { sendReply } from "#root/services/discord/ReplySender.ts";
 import utilities from "#root/utilities.ts";
+import { WEB_ADDRESS } from "#root/utilities/strings.ts";
 const { consoleLog } = utilities;
 import config from "#root/config.ts";
 import { Collection, Events, ActivityType } from "discord.js";
@@ -43,7 +42,7 @@ interface MongoConnections {
  * in one handler can never become an unhandled promise rejection that kills
  * the process. Used by all onEvent* registration wrappers below.
  */
-async function runEventHandler(
+export async function runEventHandler(
   eventName: string,
   handler: (...args: unknown[]) => void | Promise<void>,
   ...args: unknown[]
@@ -58,66 +57,6 @@ async function runEventHandler(
   }
 }
 
-/**
- * A reply cut into Discord-sized messages, never inside a ||spoiler||: a
- * cut never splits the two bars of a delimiter, a cut that would leave a
- * spoiler open moves back to just before it, and a spoiler longer than a
- * whole message is closed at the cut and reopened in the next, so every
- * piece of the punchline stays hidden.
- */
-export function replyChunks(text: string, limit: number): string[] {
-  const chunks: string[] = [];
-  // Code is found once, across the whole reply, so a fence that spans a
-  // cut stays code on both sides.
-  const prose = maskCode(text);
-  let start = 0;
-  let reopened = false;
-  const piece = (from: number, to: number) =>
-    (reopened ? "||" : "") + text.slice(from, to);
-  while (text.length - start + (reopened ? 2 : 0) > limit) {
-    const room = limit - (reopened ? 2 : 0);
-    const cut = start + safeCut(text.slice(start), room);
-    const before = prose.slice(0, cut);
-    const open = (before.split("||").length - 1) % 2 === 1;
-    if (!open) {
-      chunks.push(piece(start, cut));
-      start = cut;
-      reopened = false;
-      continue;
-    }
-    const opening = before.lastIndexOf("||");
-    if (opening > start) {
-      chunks.push(piece(start, opening));
-      start = opening;
-      reopened = false;
-      continue;
-    }
-    // The spoiler outruns a message: close it here and reopen it.
-    const inner = start + safeCut(text.slice(start), room - 2);
-    chunks.push(`${piece(start, inner)}||`);
-    start = inner;
-    reopened = true;
-  }
-  chunks.push(piece(start, text.length));
-  return chunks;
-}
-
-/** A cut at or below `at` that splits neither a "||" nor a surrogate pair. */
-function safeCut(text: string, at: number): number {
-  let cut = at;
-  if (text[cut - 1] === "|" && text[cut] === "|") cut -= 1;
-  const code = text.charCodeAt(cut - 1);
-  if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
-  return cut;
-}
-
-/** Code blocks and spans blanked out, same length, so "||" in code is not a spoiler. */
-function maskCode(text: string): string {
-  return text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, (code) =>
-    " ".repeat(code.length),
-  );
-}
-
 const DiscordUtilityService = {
   // Bulk scraping/archival + Mongo persistence — implementation moved to
   // discord/MessageArchive.ts (R1 split); delegated here so existing
@@ -125,7 +64,6 @@ const DiscordUtilityService = {
   fetchAndSaveAllServerMessages: MessageArchive.fetchAndSaveAllServerMessages,
   purgeDeletedMessagesForUsers: MessageArchive.purgeDeletedMessagesForUsers,
   backfillMediaArchive: MessageArchive.backfillMediaArchive,
-  deleteDuplicateMessagesByID: MessageArchive.deleteDuplicateMessagesByID,
   /**
    * Shared username sanitization: replaces spaces with underscores,
    * removes non-word characters.
@@ -177,11 +115,11 @@ const DiscordUtilityService = {
       // Process URLs in message content — every link at once (each is a
       // network round trip; in order they added up per message), results
       // kept in the order the links appear.
-      const urls = message.content.match(/(https?:\/\/[^\s]+)/g);
+      const urls = message.content.match(new RegExp(WEB_ADDRESS, "g"));
       if (urls?.length) {
         const linkImageUrls = await Promise.all(
           urls.map(async (url: string) => {
-            if (!url.includes("https://tenor.com/view/")) {
+            if (!url.startsWith("https://tenor.com/view/")) {
               return (await utilities.isImageUrl(url)) ? url : null;
             }
             const tenorImage = await ScraperService.scrapeTenor(url);
@@ -402,11 +340,17 @@ const DiscordUtilityService = {
       },
     );
   },
+  /**
+   * Hear deletions for the archive: `customFunction` takes one message, a
+   * purge always goes to DeletedMessageLogger. Together, so that no mode
+   * that archives the one can miss the other.
+   */
   onEventMessageDelete(
     client: Client,
     mongo: import("mongodb").MongoClient,
     customFunction: (...args: unknown[]) => void,
   ) {
+    DeletedMessageLogger.archivePurges(client, mongo);
     return client.on(Events.MessageDelete, (message) => {
       void runEventHandler(
         "messageDelete",
@@ -422,46 +366,17 @@ const DiscordUtilityService = {
    * forgetDeletedMessage): one message, or every message of a purge.
    */
   onEventMessageDeleteForget(client: Client) {
-    client.on(Events.MessageDelete, (message) =>
-      forgetDeletedMessage(message.channelId, message.id),
-    );
-    return client.on(Events.MessageBulkDelete, (messages, channel) => {
-      for (const message of messages.values()) {
-        forgetDeletedMessage(channel.id, message.id);
-      }
-    });
+    return DeletedMessageLogger.forgetOnDelete(client);
   },
-  onEventMessageReactionAdd(
+  /** A module that registers its own listeners, beside the ones here. */
+  onEventsOf(
     client: Client,
     mongo: import("mongodb").MongoClient,
-    customFunction: (...args: unknown[]) => void,
+    module: {
+      listen: (client: Client, mongo: import("mongodb").MongoClient) => void;
+    },
   ) {
-    return client.on(Events.MessageReactionAdd, (reaction, user) => {
-      void runEventHandler(
-        "messageReactionAdd",
-        customFunction,
-        client,
-        mongo,
-        reaction,
-        user,
-      );
-    });
-  },
-  onEventMessageReactionRemove(
-    client: Client,
-    mongo: import("mongodb").MongoClient,
-    customFunction: (...args: unknown[]) => void,
-  ) {
-    return client.on(Events.MessageReactionRemove, (reaction, user) => {
-      void runEventHandler(
-        "messageReactionRemove",
-        customFunction,
-        client,
-        mongo,
-        reaction,
-        user,
-      );
-    });
+    module.listen(client, mongo);
   },
   onEventGuildMemberAdd(
     client: Client,
@@ -854,67 +769,6 @@ const DiscordUtilityService = {
     const limitMegabytes = premiumTier >= 3 ? 100 : premiumTier >= 2 ? 50 : 10;
     return limitMegabytes * 1024 * 1024;
   },
-  /**
-   * Resolve a tool-result media reference to a fetchable URL. Display
-   * envelopes usually carry public MinIO URLs, but raw-payload promotions
-   * stamp `minio://` refs — those are served by Prism's file endpoint.
-   */
-  resolveMediaUrl(reference: string): string {
-    if (reference.startsWith("minio://")) {
-      return `${config.PRISM_API_URL}/files/${reference.replace("minio://", "")}`;
-    }
-    return reference;
-  },
-  /**
-   * Download tool-result media for attaching to a Discord message.
-   * Returns the bytes + content type when the file fits under
-   * `uploadLimitBytes`; returns `fallbackUrl` (the original reference)
-   * when it is too large or the fetch fails, so the caller can post the
-   * link instead.
-   */
-  async fetchAttachableMedia(
-    mediaUrl: string,
-    uploadLimitBytes: number,
-  ): Promise<
-    | { buffer: Buffer; contentType: string; fallbackUrl: null }
-    | { buffer: null; contentType: null; fallbackUrl: string }
-  > {
-    const fallback = {
-      buffer: null,
-      contentType: null,
-      fallbackUrl: mediaUrl,
-    } as const;
-    try {
-      const response = await fetch(
-        DiscordUtilityService.resolveMediaUrl(mediaUrl),
-        { signal: AbortSignal.timeout(30000) },
-      );
-      if (!response.ok) {
-        console.error(
-          `[fetchAttachableMedia] Failed to fetch ${mediaUrl}: ${response.status}`,
-        );
-        return fallback;
-      }
-      const contentLengthBytes = parseInt(
-        response.headers.get("content-length") || "0",
-        10,
-      );
-      if (contentLengthBytes > uploadLimitBytes) return fallback;
-      const buffer = Buffer.from(await response.arrayBuffer());
-      if (buffer.length > uploadLimitBytes) return fallback;
-      return {
-        buffer,
-        contentType: response.headers.get("content-type") || "",
-        fallbackUrl: null,
-      };
-    } catch (fetchError) {
-      console.error(
-        `[fetchAttachableMedia] Error fetching ${mediaUrl}:`,
-        fetchError,
-      );
-      return fallback;
-    }
-  },
   async sendMessageInChunks(
     sendOrReply: "send" | "reply",
     message: Message,
@@ -926,240 +780,23 @@ const DiscordUtilityService = {
     imageUrl?: string | null,
     delivery?: ReplyDelivery,
   ) {
-    const messageChunkSizeLimit = 2000;
-    // Who gets pinged (ReplyDelivery); without one, Discord's defaults.
-    const deliveryOptions = (_content?: string | null) =>
-      delivery ? mentionOptions(delivery) : {};
-    let fileName = "lupos.png";
-    let imageDescription = "";
-    let returnedFirstMessage: Message | null = null;
-    // Every message this reply posts, in order — the piggyback session
-    // records their ids so context rebuilds skip re-processing them.
-    const sentMessages: Message[] = [];
-
-    if (imagePrompt) {
-      fileName = `${imagePrompt.substring(0, 240)}.png`;
-      imageDescription = imagePrompt.substring(0, 1000);
-    }
-
-    const uploadLimitBytes = DiscordUtilityService.getUploadLimitBytes(message);
-
-    // Fetch generated audio. audioRef was historically a minio:// ref
-    // served by Prism's /files endpoint, but tool results now carry the
-    // public storage gateway URL — resolveMediaUrl (via
-    // fetchAttachableMedia) handles both shapes.
-    let audioBuffer: Buffer | null = null;
-    let audioExtension = "wav";
-    let audioFallbackUrl: string | null = null;
-    if (audioRef) {
-      const media = await DiscordUtilityService.fetchAttachableMedia(
+    const sentMessages = await sendReply(
+      message,
+      {
+        text: generatedTextResponse,
+        image: encodedImageDataBase64,
+        imagePrompt,
         audioRef,
-        uploadLimitBytes,
-      );
-      audioBuffer = media.buffer;
-      audioFallbackUrl = media.fallbackUrl;
-      const contentType = media.contentType || "";
-      if (contentType.includes("mpeg") || contentType.includes("mp3")) {
-        audioExtension = "mp3";
-      } else if (contentType.includes("ogg")) {
-        audioExtension = "ogg";
-      } else if (contentType.includes("webm")) {
-        audioExtension = "webm";
-      } else if (contentType.includes("wav") || contentType.includes("wave")) {
-        audioExtension = "wav";
-      } else {
-        // MinIO often serves application/octet-stream — trust the URL's
-        // own extension before falling back to the wav default.
-        const urlExtension = audioRef
-          .split("?")[0]
-          .split(".")
-          .pop()
-          ?.toLowerCase();
-        if (
-          urlExtension &&
-          ["mp3", "ogg", "webm", "wav", "m4a", "flac"].includes(urlExtension)
-        ) {
-          audioExtension = urlExtension;
-        }
-      }
-    }
-
-    // Fetch tool-result media from their display-envelope URLs
-    // (display.kind === "video" from trim_video, kind === "image" from
-    // emoji kitchen / QR / charts / GIF conversions, …). When a file
-    // exceeds the guild's upload cap — or the fetch fails — fall back to
-    // posting the URL itself as a follow-up message.
-    let videoBuffer: Buffer | null = null;
-    let videoExtension = "mp4";
-    let videoFallbackUrl: string | null = null;
-    if (videoUrl) {
-      const media = await DiscordUtilityService.fetchAttachableMedia(
         videoUrl,
-        uploadLimitBytes,
-      );
-      videoBuffer = media.buffer;
-      videoFallbackUrl = media.fallbackUrl;
-      if (media.contentType?.includes("webm")) videoExtension = "webm";
-      else if (media.contentType?.includes("quicktime")) videoExtension = "mov";
-    }
-    let toolImageBuffer: Buffer | null = null;
-    let toolImageExtension = "png";
-    let toolImageFallbackUrl: string | null = null;
-    if (imageUrl) {
-      const media = await DiscordUtilityService.fetchAttachableMedia(
         imageUrl,
-        uploadLimitBytes,
-      );
-      toolImageBuffer = media.buffer;
-      toolImageFallbackUrl = media.fallbackUrl;
-      if (media.contentType?.includes("gif")) toolImageExtension = "gif";
-      else if (media.contentType?.includes("jpeg")) toolImageExtension = "jpg";
-      else if (media.contentType?.includes("webp")) toolImageExtension = "webp";
-      else if (media.contentType?.includes("svg")) toolImageExtension = "svg";
-    }
-
-    const mediaFallbackUrls = [
-      audioFallbackUrl,
-      videoFallbackUrl,
-      toolImageFallbackUrl,
-    ].filter((url): url is string => !!url);
-
-    // Handle media-only response (image/audio/video but no text)
-    if (
-      (!generatedTextResponse || generatedTextResponse.length === 0) &&
-      (encodedImageDataBase64 ||
-        audioBuffer ||
-        videoBuffer ||
-        toolImageBuffer ||
-        mediaFallbackUrls.length > 0)
-    ) {
-      const files: import("discord.js").AttachmentPayload[] = [];
-      if (encodedImageDataBase64) {
-        files.push({
-          attachment: encodedImageDataBase64,
-          name: fileName,
-          description: imageDescription,
-        });
-      }
-      if (audioBuffer) {
-        const audioTimestamp = new Date()
-          .toISOString()
-          .replace(/[-:T]/g, "")
-          .slice(0, 14);
-        files.push({
-          attachment: audioBuffer,
-          name: `${audioTimestamp}.${audioExtension}`,
-          description: "Generated audio",
-        });
-      }
-      if (videoBuffer) {
-        files.push({
-          attachment: videoBuffer,
-          name: `clip.${videoExtension}`,
-          description: "Video clip",
-        });
-      }
-      if (toolImageBuffer) {
-        files.push({
-          attachment: toolImageBuffer,
-          // Prompt-derived name/description when this is a streamed
-          // generate_image (raw buffer absent) — context rebuilds read it.
-          name: imagePrompt
-            ? `${imagePrompt.substring(0, 240)}.${toolImageExtension}`
-            : `image.${toolImageExtension}`,
-          description: imagePrompt ? imageDescription : "Generated image",
-        });
-      }
-      const mediaOnlyOptions: Record<string, unknown> = { files };
-      // Oversized/unfetchable media with no text: URLs become the body.
-      if (mediaFallbackUrls.length > 0) {
-        mediaOnlyOptions.content = mediaFallbackUrls.join("\n");
-      }
-      Object.assign(
-        mediaOnlyOptions,
-        deliveryOptions(mediaOnlyOptions.content as string | undefined),
-      );
-      const mediaOnlyMessage =
-        sendOrReply === "send"
-          ? await (message.channel as TextChannel).send(mediaOnlyOptions)
-          : await message.reply(mediaOnlyOptions);
-      sentMessages.push(mediaOnlyMessage);
-      return { firstMessage: mediaOnlyMessage, sentMessages };
-    }
-
-    const chunks = replyChunks(generatedTextResponse!, messageChunkSizeLimit);
-    for (const [index, chunk] of chunks.entries()) {
-      let messageReplyOptions: Record<string, unknown> = { content: chunk };
-      const files: import("discord.js").AttachmentPayload[] = [];
-
-      const isLastChunk = index === chunks.length - 1;
-
-      if (encodedImageDataBase64 && isLastChunk) {
-        files.push({
-          attachment: encodedImageDataBase64,
-          name: fileName,
-          description: imageDescription,
-        });
-      }
-      if (audioBuffer && isLastChunk) {
-        const audioTimestamp = new Date()
-          .toISOString()
-          .replace(/[-:T]/g, "")
-          .slice(0, 14);
-        files.push({
-          attachment: audioBuffer,
-          name: `${audioTimestamp}.${audioExtension}`,
-          description: "Generated audio",
-        });
-      }
-      if (videoBuffer && isLastChunk) {
-        files.push({
-          attachment: videoBuffer,
-          name: `clip.${videoExtension}`,
-          description: "Video clip",
-        });
-      }
-      if (toolImageBuffer && isLastChunk) {
-        files.push({
-          attachment: toolImageBuffer,
-          name: imagePrompt
-            ? `${imagePrompt.substring(0, 240)}.${toolImageExtension}`
-            : `image.${toolImageExtension}`,
-          description: imagePrompt ? imageDescription : "Generated image",
-        });
-      }
-      messageReplyOptions = {
-        ...messageReplyOptions,
-        files: files,
-        ...deliveryOptions(chunk),
-      };
-      if (sendOrReply === "send") {
-        const sentMessage = await (message.channel as TextChannel).send(
-          messageReplyOptions,
-        );
-        sentMessages.push(sentMessage);
-        if (!returnedFirstMessage) {
-          returnedFirstMessage = sentMessage;
-        }
-      } else if (sendOrReply === "reply") {
-        const repliedMessage = await message.reply(messageReplyOptions);
-        sentMessages.push(repliedMessage);
-        if (!returnedFirstMessage) {
-          returnedFirstMessage = repliedMessage;
-        }
-      }
-    }
-    // Oversized/unfetchable media alongside text: post the URLs as their
-    // own follow-up message so they never push a chunk past the
-    // 2000-char cap.
-    if (mediaFallbackUrls.length > 0) {
-      const fallbackMessage = await (message.channel as TextChannel).send({
-        content: mediaFallbackUrls.join("\n"),
-        ...deliveryOptions(null),
-      });
-      sentMessages.push(fallbackMessage);
-    }
-    return { firstMessage: returnedFirstMessage!, sentMessages };
+      },
+      {
+        how: sendOrReply,
+        uploadLimitBytes: DiscordUtilityService.getUploadLimitBytes(message),
+        delivery,
+      },
+    );
+    return { firstMessage: sentMessages[0], sentMessages };
   },
   // Utility functions — reports-mode analytics moved to
   // discord/ChannelAnalytics.ts (R1 split). These are thin wrappers rather

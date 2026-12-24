@@ -3,19 +3,60 @@
 // ============================================================
 
 /**
- * Convert bare @SNOWFLAKE_ID patterns to proper Discord mention syntax.
- * The AI sometimes outputs "@124296008548089858" instead of "<@124296008548089858>".
- * It also sometimes drops the <@ prefix entirely, producing "166745313258897409>".
- * Discord snowflake IDs are 17-20 digit numbers.
- * Only matches patterns that are NOT already wrapped in <@...>.
+ * A web address, as a regular-expression source. It ends at white space,
+ * at an angle bracket, and where the Markdown around it goes on: at the
+ * `](` after a label, and at a closing parenthesis it did not open itself.
+ */
+export const WEB_ADDRESS =
+  "https?://(?:\\((?:[^\\s<>()]|\\([^\\s<>()]*\\))*\\)|\\](?!\\()|[^\\s<>()\\]])+";
+
+/**
+ * A link, or a whole Discord token — `<@ID>`, `<@!ID>`, `<@&ID>`, `<#ID>`,
+ * `<:name:ID>`, `<a:name:ID>`, `</command:ID>`, `<t:SECONDS:R>` — as a
+ * regular-expression source. Text that is repaired, censored or cut goes
+ * around these: a change inside one leaves broken text in the channel.
+ */
+export const LINK_OR_TOKEN =
+  `${WEB_ADDRESS}|` +
+  "<(?:@[!&]?\\d+|#\\d+|a?:\\w+:\\d+|/[^:>]+:\\d+|t:-?\\d+(?::\\w)?)>";
+
+/** A labelled link, or one whose preview `<…>` holds back, with its marks. */
+export const MARKED_LINK = `\\[[^\\]\\n]*\\]\\(<?${WEB_ADDRESS}>?\\)|<${WEB_ADDRESS}>`;
+
+const CHARACTERS = new Intl.Segmenter("en", { granularity: "grapheme" });
+
+/**
+ * The last place at or before `at` to cut the text without splitting what
+ * a reader sees as one character: an emoji of several parts, a flag, a
+ * letter and its accents.
+ */
+export function characterBoundary(text: string, at: number): number {
+  return CHARACTERS.segment(text).containing(at)?.index ?? at;
+}
+
+const MENTIONS_TO_FIX = new RegExp(
+  `(?<whole>${LINK_OR_TOKEN})` +
+    "|<(?<emoji>\\w+):(?<emojiId>\\d{17,20})>" +
+    "|(?<!\\d)(?<orphan>\\d{17,20})>" +
+    "|@(?<bare>\\d{17,20})(?!\\d)",
+  "g",
+);
+
+/**
+ * Repair the mention and emoji syntax the AI sometimes drops: a bare
+ * "@124296008548089858", an orphaned "166745313258897409>" (its "<@"
+ * missing) and an emoji without its first colon ("<kek:1065…>"). Discord
+ * ids are 17-20 digits. Links and tokens already whole are left alone.
  */
 export function fixBareMentions(string: string) {
-  // Pass 1: Fix orphaned "DIGITS>" — missing <@ prefix (e.g. "166745313258897409>")
-  // Negative lookbehind ensures we don't re-wrap already-valid <@ID> mentions
-  let result = string.replace(/(?<!<@!?)(?<!\d)(\d{17,20})>/g, "<@$1>");
-  // Pass 2: Fix bare "@DIGITS" — missing angle brackets (e.g. "@166745313258897409")
-  result = result.replace(/(?<!<)@(\d{17,20})(?!>)/g, "<@$1>");
-  return result;
+  return string.replace(MENTIONS_TO_FIX, (matched, ...rest) => {
+    const { whole, emoji, emojiId, orphan, bare } = rest.at(-1) as Record<
+      string,
+      string | undefined
+    >;
+    if (whole) return matched;
+    return emoji ? `<:${emoji}:${emojiId}>` : `<@${orphan ?? bare}>`;
+  });
 }
 
 export function removeMentions(string: string) {

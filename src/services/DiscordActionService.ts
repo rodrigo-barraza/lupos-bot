@@ -92,7 +92,9 @@ function readDurationHours(value: unknown): number {
     return POLL_DURATION_HOURS_DEFAULT;
   }
   const hours =
-    typeof value === "number" || typeof value === "string" ? Number(value) : NaN;
+    typeof value === "number" || typeof value === "string"
+      ? Number(value)
+      : NaN;
   if (
     !Number.isInteger(hours) ||
     hours < POLL_DURATION_HOURS_MIN ||
@@ -106,7 +108,11 @@ function readDurationHours(value: unknown): number {
   return hours;
 }
 
-function readBoolean(value: unknown, field: string, fallback: boolean): boolean {
+function readBoolean(
+  value: unknown,
+  field: string,
+  fallback: boolean,
+): boolean {
   if (value === undefined || value === null) return fallback;
   if (typeof value !== "boolean") {
     throw new ActionError(400, `${field} must be true or false.`);
@@ -122,7 +128,11 @@ export async function createPoll(
   client: Client,
   body: ActionBody,
 ): Promise<{ messageId: string; url: string }> {
-  const question = readText(body.question, "question", POLL_QUESTION_MAX_LENGTH);
+  const question = readText(
+    body.question,
+    "question",
+    POLL_QUESTION_MAX_LENGTH,
+  );
   const answers = readAnswers(body.answers);
   const durationHours = readDurationHours(body.durationHours);
   const allowMultiselect = readBoolean(
@@ -131,8 +141,16 @@ export async function createPoll(
     false,
   );
 
-  const { guild, channel, requester } = await resolveActionContext(client, body);
-  assertRequesterCan(channel, requester, [PermissionFlagsBits.SendPolls], "create polls");
+  const { guild, channel, requester } = await resolveActionContext(
+    client,
+    body,
+  );
+  assertRequesterCan(
+    channel,
+    requester,
+    [PermissionFlagsBits.SendPolls],
+    "create polls",
+  );
   const bot = await resolveBotMember(guild);
   assertBotCan(
     channel,
@@ -216,7 +234,10 @@ export async function createThread(
   const messageId = readOptionalSnowflake(body.messageId, "messageId");
   const autoArchiveDuration = readAutoArchiveMinutes(body.autoArchiveMinutes);
 
-  const { guild, channel, requester } = await resolveActionContext(client, body);
+  const { guild, channel, requester } = await resolveActionContext(
+    client,
+    body,
+  );
   if (channel.isThread()) {
     throw new ActionError(
       400,
@@ -257,7 +278,9 @@ export async function createThread(
     "create threads",
   );
   assertClean([name]);
-  const starter = messageId ? await fetchStarterMessage(channel, messageId) : null;
+  const starter = messageId
+    ? await fetchStarterMessage(channel, messageId)
+    : null;
 
   const reason = auditReason(requester);
   const thread = await withCooldown(
@@ -313,7 +336,10 @@ export async function setOwnNickname(
     );
   }
 
-  const { guild, channel, requester } = await resolveActionContext(client, body);
+  const { guild, channel, requester } = await resolveActionContext(
+    client,
+    body,
+  );
   assertRequesterCan(channel, requester, [], "ask Lupos for that");
   const bot = await resolveBotMember(guild);
   if (!bot.permissions.has(PermissionFlagsBits.ChangeNickname)) {
@@ -357,7 +383,11 @@ export async function checkReactScope(
   const channelId = String(body.channelId);
   let guildId = (body.guildId as string | undefined) || fallbackGuildId;
 
-  if (scopeGuildId !== undefined && scopeGuildId !== null && scopeGuildId !== "") {
+  if (
+    scopeGuildId !== undefined &&
+    scopeGuildId !== null &&
+    scopeGuildId !== ""
+  ) {
     if (body.guildId && body.guildId !== scopeGuildId) {
       throw new ActionError(403, SCOPE_ERROR);
     }
@@ -373,7 +403,11 @@ export async function checkReactScope(
   }
 
   const requesterUserId = body.requesterUserId;
-  if (requesterUserId !== undefined && requesterUserId !== null && requesterUserId !== "") {
+  if (
+    requesterUserId !== undefined &&
+    requesterUserId !== null &&
+    requesterUserId !== ""
+  ) {
     if (!isSnowflake(requesterUserId)) {
       throw new ActionError(400, "requesterUserId must be a Discord id.");
     }
@@ -383,9 +417,7 @@ export async function checkReactScope(
       const requester = await fetchMember(guild, requesterUserId);
       const canView =
         requester &&
-        channel
-          .permissionsFor(requester)
-          ?.has(PermissionFlagsBits.ViewChannel);
+        channel.permissionsFor(requester)?.has(PermissionFlagsBits.ViewChannel);
       if (!canView) {
         throw new ActionError(
           403,

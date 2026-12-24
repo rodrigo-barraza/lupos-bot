@@ -4,12 +4,8 @@
  */
 
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
-import {
-  BASE_TIMEOUT_MINUTES,
-  formatStatsString,
-  formatStreak,
-  getMultiplierName,
-} from "./mmr.ts";
+import { BASE_TIMEOUT_MINUTES, UNRANKED_DISPLAY, formatStreak } from "./mmr.ts";
+import { computeWagerPot, formatGold } from "../gold/goldMath.ts";
 import type { GameState, PlayerProfile } from "./types.ts";
 
 export interface EndGameDisplayStats {
@@ -25,88 +21,118 @@ export interface EndGameDisplayStats {
   winnerPot?: number;
 }
 
-export function formatGameMessage(
+/** "50g each, winner takes 90g", or null for a game without gold. */
+function describeWager({ wager }: GameState) {
+  if (wager <= 0) return null;
+  return `${formatGold(wager)} each, winner takes ${formatGold(computeWagerPot(wager, 2))}`;
+}
+
+/** The rolls so far, a line per player, in the order they roll in. */
+function describeRolls(game: GameState) {
+  const [first] = game.rolls;
+  if (!first) return "";
+  const rollers = [...new Set(game.rolls.map(({ userId }) => userId))];
+  const lines = rollers.map((userId) => {
+    const rolls = game.rolls
+      .filter((roll) => roll.userId === userId)
+      .map(({ roll }) => (roll === 1 ? "1 ⚡" : String(roll)));
+    return `-# <@${userId}> ${rolls.join(" → ")}`;
+  });
+  return [
+    `-# From ${game.startingNumber}. 🪙 The coin had <@${first.userId}> roll first.`,
+    ...lines,
+  ].join("\n");
+}
+
+function describePlayer(userId: string, profile: PlayerProfile | undefined) {
+  if (!profile) return `<@${userId}>`;
+  return profile.isPlacement
+    ? `${UNRANKED_DISPLAY.emoji} <@${userId}> unranked`
+    : `${profile.rank.emoji} <@${userId}> ${profile.mmr}`;
+}
+
+/** What the players bring along: their ratings and their earlier games. */
+function describePlayers(game: GameState, stats: EndGameDisplayStats | null) {
+  const parts = stats
+    ? [
+        describePlayer(game.initiator, stats.initiator),
+        describePlayer(game.opponent as string, stats.opponent),
+      ]
+    : [];
+  const { player1Wins = 0, player2Wins = 0 } = game.h2h ?? {};
+  if (player1Wins + player2Wins > 0) {
+    parts.push(`past games ${player1Wins}–${player2Wins}`);
+  }
+  return parts.length > 0 ? `-# ${parts.join(" · ")}` : "";
+}
+
+/** The number, whose turn it is, and below them, small, how it got there. */
+export function formatTurnMessage(
   game: GameState,
-  lastRoll: number,
-  lastRoller: string | null | undefined,
-  lastRollerId: string,
-  isGameOver: boolean,
   stats: EndGameDisplayStats | null,
 ) {
-  const timeoutMinutes = (game.timeoutMultiplier || 1) * BASE_TIMEOUT_MINUTES;
-  let content = `🎲 **Deathroll Game**${game.timeoutMultiplier > 1 ? ` 🎰 **${getMultiplierName(game.timeoutMultiplier).toUpperCase()} OR NOTHING (${timeoutMinutes}min timeout)**` : ""}\n`;
-  if (game.wager > 0) {
-    content += `💰 **${game.wager}g wager each** — winner takes the pot\n`;
-  }
+  const headline = [
+    `🎲 <@${game.initiator}> vs <@${game.opponent as string}>`,
+    describeWager(game),
+    game.timeoutMultiplier > 1
+      ? `🎰 ${game.timeoutMultiplier * BASE_TIMEOUT_MINUTES} min timeout`
+      : null,
+  ];
+  return [
+    headline.filter(Boolean).join(" · "),
+    `# ${game.currentNumber}`,
+    `<@${game.currentTurn as string}>, it's your turn! Roll a 0 and you lose.`,
+    describeRolls(game),
+    describePlayers(game, stats),
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
 
-  if (stats && !isGameOver) {
-    const initiatorRecord = stats.initiator
-      ? formatStatsString(stats.initiator as Partial<PlayerProfile>)
-      : "";
-    const opponentRecord = stats.opponent
-      ? formatStatsString(stats.opponent as Partial<PlayerProfile>)
-      : "";
-    content += `<@${game.initiator}>${initiatorRecord}\nvs\n<@${game.opponent as string}>${opponentRecord}\n`;
-  } else {
-    content += `<@${game.initiator}>\nvs\n<@${game.opponent as string}>\n`;
-  }
-
-  if (game.h2h && (game.h2h.player1Wins > 0 || game.h2h.player2Wins > 0)) {
-    content += `-# H2H: <@${game.initiator}> ${game.h2h.player1Wins} - ${game.h2h.player2Wins} <@${game.opponent as string}>\n`;
-  }
-
-  content += `Starting number: **${game.startingNumber}**\n\n`;
-  content += `**Roll History:**\n`;
-  for (let i = 0; i < game.rolls.length; i++) {
-    const roll = game.rolls[i];
-    const clutch = roll.roll === 1 ? " ⚡ **CLUTCH!**" : "";
-    content += `-# ${i + 1}. <@${roll.userId}> rolled **${roll.roll}** (from 0-${roll.maxNumber})${clutch}\n`;
-  }
-
-  content += `\n`;
-
-  if (isGameOver) {
-    const winnerId =
-      lastRollerId === game.initiator
-        ? (game.opponent as string)
-        : game.initiator;
-
-    if (stats) {
-      content += `📊 **Game Stats**\n`;
-      content += `-# Total rolls: ${game.rolls.length}\n\n`;
-
-      const winnerRank = stats.winnerRank || "";
-      const loserRank = stats.loserRank || "";
-      const winnerMmrChange = stats.winnerMmrChange || "";
-      const loserMmrChange = stats.loserMmrChange || "";
-      const winnerStreakStr = stats.winnerStreak
-        ? " · " + formatStreak(stats.winnerStreak)
-        : "";
-      const loserStreakStr = stats.loserStreak
-        ? " · " + formatStreak(stats.loserStreak)
-        : "";
-
-      const winnerGoldStr = stats.winnerGold
-        ? ` · 🪙 +${stats.winnerGold}g`
-        : "";
-      const winnerPotStr = stats.winnerPot
-        ? ` · 💰 +${stats.winnerPot}g pot`
-        : "";
-
-      content += `💀 ${loserRank} <@${lastRollerId}>${loserMmrChange} loses!${loserStreakStr}\n`;
-      content += `🎉 ${winnerRank} <@${winnerId}>${winnerMmrChange} wins!${winnerStreakStr}${winnerGoldStr}${winnerPotStr}\n`;
-      content += `-# 💰 /gold ransom can buy the loser out of their timeout`;
-    } else {
-      content += `💀 <@${lastRollerId}> loses!\n`;
-      content += `🎉 <@${winnerId}> wins!`;
-    }
-  } else {
-    const nextPlayerId = game.currentTurn;
-    content += `Current number: **${game.currentNumber}**\n`;
-    content += `<@${nextPlayerId}>, it's your turn!`;
-  }
-
-  return content;
+/**
+ * Who won, and how much. The loser's timeout is not mentioned: it comes only
+ * once a rematch is off the table. A forfeit is lost by not rolling in time.
+ */
+export function formatGameOverMessage(
+  game: GameState,
+  {
+    winnerId,
+    loserId,
+    isForfeit = false,
+  }: { winnerId: string; loserId: string; isForfeit?: boolean },
+  stats: EndGameDisplayStats | null,
+) {
+  const won = (stats?.winnerGold ?? 0) + (stats?.winnerPot ?? 0);
+  const describeEnd = (
+    userId: string,
+    rank = "",
+    change = "",
+    streak: number | undefined,
+  ) =>
+    `${rank} <@${userId}>${change}${streak ? ` · ${formatStreak(streak)}` : ""}`.trim();
+  return [
+    `## 🏆 <@${winnerId}> wins${won > 0 ? ` ${formatGold(won)}` : "!"}`,
+    isForfeit
+      ? `<@${loserId}> took too long to roll and loses.`
+      : `<@${loserId}> rolled **0** and loses.`,
+    describeRolls(game),
+    ...(stats
+      ? [
+          describeEnd(
+            winnerId,
+            stats.winnerRank,
+            stats.winnerMmrChange,
+            stats.winnerStreak,
+          ),
+          describeEnd(
+            loserId,
+            stats.loserRank,
+            stats.loserMmrChange,
+            stats.loserStreak,
+          ),
+        ]
+      : []),
+  ].join("\n");
 }
 
 // ─── Button Rows ──────────────────────────────────────────────────────
@@ -117,7 +143,7 @@ export function formatGameMessage(
 export function buildRollRow(gameId: string, maxNumber: number) {
   const rollButton = new ButtonBuilder()
     .setCustomId(`deathroll_roll_${gameId}`)
-    .setLabel(`Roll (0-${maxNumber})`)
+    .setLabel(`Roll 0–${maxNumber}`)
     .setStyle(ButtonStyle.Primary)
     .setEmoji("🎲");
 
@@ -149,42 +175,28 @@ export function buildEngageDeclineRow(interactionId: string, label: string) {
 }
 
 /**
- * The Double-or-Nothing agreement button attached to a game-over message.
- */
-export function buildDoubleOrNothingAgreeRow(
-  winnerId: string,
-  loserId: string,
-  startingNumber: number,
-  nextMultiplier: number,
-) {
-  const nextTimeout = nextMultiplier * BASE_TIMEOUT_MINUTES;
-  const multiplierName = getMultiplierName(nextMultiplier);
-
-  const donButton = new ButtonBuilder()
-    .setCustomId(
-      `deathroll_don_agree_${winnerId}_${loserId}_${startingNumber}_${nextMultiplier}`,
-    )
-    .setLabel(`${multiplierName} or Nothing (${nextTimeout}min timeout)`)
-    .setStyle(ButtonStyle.Danger)
-    .setEmoji("🎰");
-
-  return [new ActionRowBuilder<ButtonBuilder>().addComponents(donButton)];
-}
-
-/**
- * DoN row derived from the finished game's state (label shows the *next*
- * multiplier).
+ * The Double-or-Nothing button. It says what is at stake: the timeout
+ * doubles, and the pot, if there is one, is played for again as it is.
  */
 export function buildDoubleOrNothingRow(
   game: GameState,
   winnerId: string,
   loserId: string,
 ) {
-  const nextMultiplier = (game.timeoutMultiplier || 1) * 2;
-  return buildDoubleOrNothingAgreeRow(
-    winnerId,
-    loserId,
-    game.startingNumber,
-    nextMultiplier,
-  );
+  const multiplier = (game.timeoutMultiplier || 1) * 2;
+  const timeout = `${multiplier * BASE_TIMEOUT_MINUTES} min timeout`;
+  const pot =
+    game.wager > 0
+      ? `, same ${formatGold(computeWagerPot(game.wager, 2))} pot`
+      : "";
+
+  const donButton = new ButtonBuilder()
+    .setCustomId(
+      `deathroll_don_agree_${winnerId}_${loserId}_${game.startingNumber}_${multiplier}`,
+    )
+    .setLabel(`Double or nothing: ${timeout}${pot}`)
+    .setStyle(ButtonStyle.Danger)
+    .setEmoji("🎰");
+
+  return [new ActionRowBuilder<ButtonBuilder>().addComponents(donButton)];
 }

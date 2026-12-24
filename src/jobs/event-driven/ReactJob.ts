@@ -1,35 +1,44 @@
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
+import { RoleHolders } from "#root/jobs/guildRoles.ts";
+import { runEvery } from "#root/jobs/schedule.ts";
 import config from "#root/config.ts";
-import {
-  Client,
-  MessageReaction,
-  User,
-  Guild,
-  Role,
-  GuildMember,
-} from "discord.js";
-import { MongoClient } from "mongodb";
-
-interface Reactor {
-  id: string;
-  name: string;
-  role: string;
-  timestamp: Date;
-}
+import type { Client, Guild, MessageReaction, User } from "discord.js";
 
 interface QueueItem {
   reaction: MessageReaction;
   user: User;
 }
 
+const FLAG_ROLE_MS = 30 * 60 * 1000;
+
 let queueIsProcessing = false;
 const queue: QueueItem[] = [];
 
-let reactors: Reactor[] = [];
+/**
+ * When each wearer last reacted with the flag (ms), or was first seen with
+ * the role by a bot that had just started. Not stored: a restart gives the
+ * few who wear it at most another half hour.
+ */
+const lastFlagAt = new Map<string, number>();
+
+let holders: RoleHolders | null = null;
+
+/** The primary guild and its flag role's wearers, or null without either. */
+function flagRole(
+  client: Client,
+): { guild: Guild; flagHolders: RoleHolders } | null {
+  const guild = DiscordUtilityService.getGuildById(
+    client,
+    config.GUILD_ID_PRIMARY || "",
+  );
+  const roleId = config.ROLE_ID_FLAG;
+  if (!guild || !roleId || !guild.roles.cache.has(roleId)) return null;
+  holders ??= new RoleHolders(roleId);
+  return { guild, flagHolders: holders };
+}
 
 async function generateReactors(
   client: Client,
-  mongo: MongoClient,
   reaction: MessageReaction,
   user: User,
 ) {
@@ -37,76 +46,50 @@ async function generateReactors(
     reaction.emoji.id ||
     (reaction as unknown as { _emoji?: { id?: string } })._emoji?.id;
   // if reaction is flag emoji, give flag role
-  if (emojiId === config.EMOJI_ID_FLAG) {
-    const guild = DiscordUtilityService.getGuildById(
-      client,
-      config.GUILD_ID_PRIMARY || "",
-    ) as Guild | undefined;
-    if (!guild) return;
-    const role = guild.roles.cache.find(
-      (role: Role) => role.id === config.ROLE_ID_FLAG,
-    );
-    if (!role) return;
-    const member = await guild.members.fetch(user.id);
-
-    if (member) {
-      await member.roles.add(role);
-      const reactor: Reactor = {
-        id: member.id,
-        name: user.globalName || user.username,
-        role: role.name,
-        timestamp: new Date(),
-      };
-      reactors.push(reactor);
-    }
-    return;
-  }
+  if (emojiId !== config.EMOJI_ID_FLAG) return;
+  const flag = flagRole(client);
+  if (!flag) return;
+  // Noted before the role is given: the sweep may run in between.
+  lastFlagAt.set(user.id, Date.now());
+  await flag.flagHolders.add(flag.guild, user.id);
 }
 
-async function clearReactors(client: Client, _mongo: MongoClient) {
-  // Clear the reactors and remove the role if their timestamp was more than 30 minutes ago
-  const oneMinuteAgo = new Date(Date.now() - 30 * 60 * 1000);
-  const guild = DiscordUtilityService.getGuildById(
-    client,
-    config.GUILD_ID_PRIMARY || "",
-  ) as Guild | undefined;
-  if (!guild) return;
-  const role = guild.roles.cache.find(
-    (role: Role) => role.id === config.ROLE_ID_FLAG,
-  );
-  if (!role) return;
-  const membersWithRole = guild.members.cache.filter((member: GuildMember) =>
-    member.roles.cache.some((r: Role) => r.id === role.id),
-  );
+/**
+ * Take the flag role from everyone whose last flag is over 30 minutes old.
+ * A wearer whose time is unknown may have got it a moment before a restart:
+ * their half hour counts from now.
+ */
+export async function clearReactors(client: Client): Promise<void> {
+  const flag = flagRole(client);
+  if (!flag) return;
+  const { guild, flagHolders } = flag;
+  const isRecent = (userId: string) =>
+    (lastFlagAt.get(userId) ?? 0) >= Date.now() - FLAG_ROLE_MS;
 
-  // Process all members who have the role
-  for (const member of membersWithRole.values()) {
-    const reactor = reactors.find((r: Reactor) => r.id === member.id);
-
-    // Remove role if: member is not in reactors array OR their timestamp is old
-    if (!reactor || reactor.timestamp < oneMinuteAgo) {
-      await member.roles.remove(role);
-    }
+  const wearers = await flagHolders.current(guild);
+  for (const userId of wearers) {
+    if (!lastFlagAt.has(userId)) lastFlagAt.set(userId, Date.now());
+    // Asked per member, not once for all: someone may react during the sweep.
+    if (isRecent(userId)) continue;
+    const change = await flagHolders.remove(guild, userId);
+    // Someone who reacted during the removal may have lost the new role.
+    if (isRecent(userId)) await flagHolders.add(guild, userId);
+    else if (change !== "failed") lastFlagAt.delete(userId);
   }
-
-  // Keep only reactors with recent timestamps
-  reactors = reactors.filter(
-    (reactor: Reactor) => reactor.timestamp >= oneMinuteAgo,
-  );
+  // Before the whole list was read, someone missing from it may well wear
+  // the role, and without their time they would get another half hour.
+  if (!flagHolders.isListed) return;
+  for (const userId of lastFlagAt.keys()) {
+    if (!wearers.has(userId) && !isRecent(userId)) lastFlagAt.delete(userId);
+  }
 }
 
 const ReactJob = {
-  async startJob(client: Client, mongo: MongoClient): Promise<void> {
-    await clearReactors(client, mongo); // Execute immediately
-    setInterval(() => {
-      clearReactors(client, mongo).catch((error: unknown) => {
-        console.error("❌ [ReactJob] clearReactors failed:", error);
-      });
-    }, 1000 * 60); // every minute
+  async startJob(client: Client): Promise<void> {
+    runEvery("ReactJob", 1000 * 60, () => clearReactors(client));
   },
   async processJob(
     client: Client,
-    mongo: MongoClient,
     reaction: MessageReaction,
     user: User,
   ): Promise<void> {
@@ -118,7 +101,7 @@ const ReactJob = {
         const item = queue.shift();
         if (item) {
           try {
-            await generateReactors(client, mongo, item.reaction, item.user);
+            await generateReactors(client, item.reaction, item.user);
           } catch (error: unknown) {
             console.error(
               "❌ [ReactJob] generateReactors failed — continuing queue:",

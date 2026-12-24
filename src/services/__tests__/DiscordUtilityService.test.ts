@@ -1,6 +1,5 @@
-const DiscordUtilityService = (
-  await import("../DiscordUtilityService.ts")
-).default;
+const DiscordUtilityService = (await import("../DiscordUtilityService.ts"))
+  .default;
 
 describe("DiscordUtilityService - Pure Functions", () => {
   describe("getUsernameNoSpaces", () => {
@@ -38,9 +37,7 @@ describe("DiscordUtilityService - Pure Functions", () => {
 
     test("should return username third if displayName and globalName missing", () => {
       const mockUser = { username: "TestUser" };
-      expect(DiscordUtilityService.getNameFromUser(mockUser)).toBe(
-        "TestUser",
-      );
+      expect(DiscordUtilityService.getNameFromUser(mockUser)).toBe("TestUser");
     });
 
     test("should return undefined if user is not provided", () => {
@@ -82,5 +79,31 @@ describe("DiscordUtilityService - Pure Functions", () => {
         DiscordUtilityService.getDisplayNameFromUserOrMember({}),
       ).toBeNull();
     });
+  });
+});
+
+describe("deletions, which Discord sends one by one or as a purge", () => {
+  const listenersAfter = (register: (client: never) => unknown) => {
+    const events: string[] = [];
+    register({ on: (event: string) => events.push(event) } as never);
+    return events.sort();
+  };
+
+  it("are both heard by whoever archives them and by whoever forgets them", () => {
+    const both = ["messageDelete", "messageDeleteBulk"];
+    expect(
+      listenersAfter((client) =>
+        DiscordUtilityService.onEventMessageDelete(
+          client,
+          {} as never,
+          vi.fn(),
+        ),
+      ),
+    ).toEqual(both);
+    expect(
+      listenersAfter((client) =>
+        DiscordUtilityService.onEventMessageDeleteForget(client),
+      ),
+    ).toEqual(both);
   });
 });

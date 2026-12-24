@@ -4,7 +4,6 @@ import type {
   GenerateTextParams,
   AgentResponseParams,
   PrismSseEvent,
-  PromptCacheWindow,
   GenerateImageParams,
   CaptionImageParams,
   TranscribeAudioParams,
@@ -12,6 +11,8 @@ import type {
   MemorySearchParams,
   EmbeddingParams,
 } from "#root/types/prism.ts";
+import { aggregateAgentEvents } from "#root/services/AgentTurnEvents.ts";
+import type { AgentTurnResult } from "#root/services/AgentTurnEvents.ts";
 
 /** Map lupos provider types to Prism provider names */
 const PROVIDER_MAP = {
@@ -53,7 +54,7 @@ function resolveProvider(type: string): string {
 // Streaming agent turns can run far past the 120s default while tools
 // execute — the abort signal covers the whole SSE read, so give it the
 // same ceiling prism-service allows an agentic loop.
-const AGENT_STREAM_TIMEOUT_MS = 600_000;
+export const AGENT_STREAM_TIMEOUT_MS = 600_000;
 
 // POST /agent/stop is a registry lookup on Prism's side — a slow answer
 // means Prism is struggling, and the stop is best effort anyway.
@@ -74,7 +75,12 @@ export const DEFAULT_AGENT_MAX_COST_DOLLARS = 0.5;
 // scripts/evals/lupos (10 cases × k=3, 2026-09-22) passed 10/10 pass^k at
 // both low and the old budget, with low at 6.0 s mean vs 10.8 s and 27%
 // cheaper; "medium" was barely faster than the budget (12.4 vs 13.0 s).
-export const AGENT_THINKING_LEVELS = ["minimal", "low", "medium", "high"] as const;
+export const AGENT_THINKING_LEVELS = [
+  "minimal",
+  "low",
+  "medium",
+  "high",
+] as const;
 export type AgentThinkingLevel = (typeof AGENT_THINKING_LEVELS)[number];
 export const DEFAULT_AGENT_THINKING_LEVEL: AgentThinkingLevel = "low";
 
@@ -216,104 +222,6 @@ export async function readSseEvents(
   return events;
 }
 
-/**
- * Rebuild the /agent?stream=false JSON shape from streamed events.
- * Mirrors prism-service SseUtilities.buildJsonResponseFromEvents for the
- * fields Lupos consumes, so both call paths return identical data.
- * NOTE: streamed image events are lightweight — base64 `data` is stripped
- * when a minioRef exists (createSseEmitter), so images usually arrive as
- * minioRef-only here.
- */
-export function aggregateAgentEvents(events: PrismSseEvent[]) {
-  const errorEvent = events.find((event) => event.type === "error");
-  if (errorEvent) {
-    throw new Error(errorEvent.message || "Prism agent stream error");
-  }
-  const doneEvent =
-    events.find((event) => event.type === "done") ?? ({} as PrismSseEvent);
-
-  // Split streamed text at tool-call boundaries: each agentic pass's
-  // chunks form one segment. Only the LAST non-empty segment is the
-  // reply — models sometimes leak planning/reasoning as content on
-  // mid-loop passes, and joining every pass would prepend that noise
-  // to the real answer. Last NON-EMPTY (not merely last) so a reply
-  // written just before a trailing tool call (e.g.
-  // react_to_discord_message) still counts when the final pass is
-  // silent.
-  //
-  // A follow-up folded in through POST /agent/input and applied at
-  // `before_end` is the exception: the pass before it had already
-  // written the finished reply to the trigger, and the turn only went
-  // on to answer the follow-up — both answers are the reply. (At any
-  // other boundary the fold needs no split: `iteration_start` and
-  // `after_tools` follow a tool call, `turn_end` has no text after it,
-  // and `native_steer` lands mid-stream inside one continuing pass.)
-  const textSegments: { text: string; finished: boolean }[] = [
-    { text: "", finished: false },
-  ];
-  for (const event of events) {
-    const current = textSegments[textSegments.length - 1];
-    if (event.type === "chunk") {
-      current.text += event.content ?? "";
-    } else if (
-      event.type === "tool_execution" &&
-      event.status === "calling"
-    ) {
-      textSegments.push({ text: "", finished: false });
-    } else if (
-      event.type === "turn_input" &&
-      event.boundary === "before_end"
-    ) {
-      current.finished = true;
-      textSegments.push({ text: "", finished: false });
-    }
-  }
-  const lastIndex = textSegments.findLastIndex(
-    (segment) => segment.text.trim().length > 0,
-  );
-  const replyText = textSegments
-    .filter(
-      (segment, index) =>
-        segment.text.trim().length > 0 &&
-        (index === lastIndex || (segment.finished && index < lastIndex)),
-    )
-    .map((segment) => segment.text)
-    .join("\n\n");
-
-  return {
-    text: replyText || null,
-    images: events
-      .filter((event) => event.type === "image")
-      .map((event) => ({
-        data: event.data,
-        mimeType: event.mimeType,
-        minioRef: event.minioRef || null,
-      })),
-    toolCalls: events
-      .filter(
-        (event) =>
-          event.type === "tool_execution" && event.status === "calling",
-      )
-      .map((event) => ({ name: event.tool?.name, args: event.tool?.args })),
-    toolResults: events
-      .filter(
-        (event) =>
-          event.type === "tool_execution" &&
-          (event.status === "done" || event.status === "error"),
-      )
-      .map((event) => ({
-        name: event.tool?.name,
-        args: event.tool?.args,
-        result: event.tool?.result,
-        status: event.status,
-      })),
-    audioRef: doneEvent.audioRef || null,
-    model: doneEvent.model,
-    provider: doneEvent.provider,
-    promptCache: doneEvent.promptCache ?? null,
-  };
-}
-
 export default class PrismService {
   // ---------------------------------------------------------------------------
   // Chat
@@ -440,24 +348,26 @@ export default class PrismService {
         stopRequested = true;
         void PrismService.stopAgentTurn(conversationId, username);
       };
+      const events: PrismSseEvent[] = [];
+      let readFailure: unknown;
       try {
-        const events = await readSseEvents(
+        await readSseEvents(
           response,
           (event) => {
+            events.push(event);
             conversationId ??= conversationIdOf(event);
             onEvent(event);
           },
           signal,
         );
-        // A stream that closes without `done` lost its connection
-        // mid-turn — nobody is reading that turn any more.
-        if (!events.some((event) => event.type === "done")) stopTurn();
-        // Throws on an `error` event.
-        data = aggregateAgentEvents(events);
       } catch (error: unknown) {
-        stopTurn();
-        throw error;
+        readFailure = error;
       }
+      // No `done`: the turn failed or its connection was lost, and nobody
+      // is reading it any more.
+      if (!events.some((event) => event.type === "done")) stopTurn();
+      if (readFailure instanceof AgentTurnAbortedError) throw readFailure;
+      data = aggregateAgentEvents(events, readFailure);
     } else {
       data = await prism().agent({ ...requestBody, username });
     }
@@ -465,17 +375,21 @@ export default class PrismService {
     // finalText (non-streaming path) carries only the last agentic
     // pass's text — prefer it over the legacy all-passes join so
     // mid-loop reasoning leaks never reach Discord.
-    const finalText = (data as { finalText?: string | null }).finalText;
+    const reply = data as Partial<AgentTurnResult> & {
+      finalText?: string | null;
+    };
     return {
-      text: finalText || data.text || null,
-      images: data.images || [],
-      toolCalls: data.toolCalls || [],
-      toolResults: data.toolResults || [],
-      audioRef: data.audioRef || null,
-      model: data.model,
-      provider: data.provider,
-      promptCache:
-        (data as { promptCache?: PromptCacheWindow | null }).promptCache ?? null,
+      text: reply.finalText || reply.text || null,
+      images: reply.images || [],
+      toolCalls: reply.toolCalls || [],
+      toolResults: reply.toolResults || [],
+      audioRef: reply.audioRef || null,
+      model: reply.model,
+      provider: reply.provider,
+      promptCache: reply.promptCache ?? null,
+      usage: reply.usage ?? null,
+      estimatedCost: reply.estimatedCost ?? null,
+      interrupted: reply.interrupted ?? false,
     };
   }
 

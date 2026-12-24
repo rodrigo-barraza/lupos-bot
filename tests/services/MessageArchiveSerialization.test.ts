@@ -161,9 +161,9 @@ describe("transformMessageRoot BSON serialization", () => {
     expect(() =>
       BSON.serialize({ dmChannel: message.author.dmChannel }),
     ).toThrow(/circular/i);
-    expect(() =>
-      BSON.serialize({ user: message.interaction!.user }),
-    ).toThrow(/circular/i);
+    expect(() => BSON.serialize({ user: message.interaction!.user })).toThrow(
+      /circular/i,
+    );
   });
 
   it("serializes a message whose author has a cached DM channel", () => {

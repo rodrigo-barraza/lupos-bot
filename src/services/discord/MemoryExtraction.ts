@@ -68,9 +68,7 @@ export function isVisibleToEveryone(
   if (!target || !("permissionsFor" in target)) return false;
   try {
     return Boolean(
-      target
-        .permissionsFor(target.guild.roles.everyone)
-        ?.has("ViewChannel"),
+      target.permissionsFor(target.guild.roles.everyone)?.has("ViewChannel"),
     );
   } catch {
     return false;

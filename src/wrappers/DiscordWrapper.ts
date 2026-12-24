@@ -20,16 +20,27 @@ const clients: DiscordClientEntry[] = [];
 const gatewayDownSince = new Map<string, number | null>();
 
 /**
- * Maximum number of login retry attempts before giving up.
- * Covers transient network errors and temporary Discord outages.
- */
-const MAX_LOGIN_RETRIES = 5;
-
-/**
- * Base delay in ms for exponential backoff between retries.
- * Actual delay = BASE_RETRY_DELAY * 2^attempt (1s, 2s, 4s, 8s, 16s).
+ * Base delay in ms for exponential backoff between login attempts.
+ * Actual delay = BASE_RETRY_DELAY * 2^attempt, up to MAX_RETRY_DELAY.
  */
 const BASE_RETRY_DELAY = 1000;
+
+/**
+ * The longest wait between login attempts. An outage costs at most this
+ * much on top of itself, and even if every attempt reached Discord a day
+ * of them stays under its 1,000 logins.
+ */
+export const MAX_RETRY_DELAY = 2 * 60_000;
+
+/**
+ * How a login ends when Discord refuses the bot itself. Trying again would
+ * get the same answer, so these alone end the attempts.
+ */
+const REFUSED_LOGIN_MESSAGES = new Set([
+  "Authentication failed",
+  "Used disallowed intents",
+  "Used invalid intents",
+]);
 
 /** Gateway close code for an IDENTIFY that asks for intents the app lacks. */
 const CLOSE_CODE_DISALLOWED_INTENTS = 4014;
@@ -103,7 +114,11 @@ export function resolveGrantedIntents(
  * 4014 and the bot never comes up. Runs before every login attempt, so a
  * restart after Discord approves an intent picks it up with no code change.
  */
-async function applyGrantedIntents(client: Client, token: string, name: string) {
+async function applyGrantedIntents(
+  client: Client,
+  token: string,
+  name: string,
+) {
   client.rest.setToken(token);
   const application = (await client.rest.get(Routes.currentApplication())) as {
     flags?: number;
@@ -133,53 +148,71 @@ function parseSessionResetTime(error: unknown): Date | null {
   return isNaN(resetDate.getTime()) ? null : resetDate;
 }
 
+/** Whether Discord refused the token or the intents (not the network). */
+function isRefusedLogin(error: unknown): boolean {
+  const { code, status, message } = (error ?? {}) as {
+    code?: unknown;
+    status?: unknown;
+    message?: string;
+  };
+  return (
+    code === "TokenInvalid" ||
+    status === 401 ||
+    REFUSED_LOGIN_MESSAGES.has(message ?? "")
+  );
+}
+
 /**
- * Attempt client.login() with retry logic and session exhaustion detection.
- *
- * - Session exhaustion ("Not enough sessions remaining"): sleeps until
- *   Discord's advertised reset time + 30s buffer, then retries once.
- * - Transient errors: exponential backoff up to MAX_LOGIN_RETRIES.
- * - Fatal/unknown errors after retries: keeps the process alive but
- *   logs the failure — prevents Docker restart loops from burning sessions.
+ * How long to wait before the next login attempt: until Discord's
+ * advertised reset (+30s buffer) when the daily logins are used up
+ * ("Not enough sessions remaining"), else an exponential backoff.
+ */
+function retryDelayMs(error: unknown, attempt: number): number {
+  const resetTime = parseSessionResetTime(error);
+  if (resetTime) {
+    const untilReset = resetTime.getTime() - Date.now() + 30_000;
+    return Math.max(untilReset, BASE_RETRY_DELAY);
+  }
+  return Math.min(BASE_RETRY_DELAY * 2 ** attempt, MAX_RETRY_DELAY);
+}
+
+/**
+ * Log in, trying again for as long as it takes. Throws only when Discord
+ * refused the token or the intents.
  */
 async function loginWithRetry(client: Client, token: string, name: string) {
-  for (let attempt = 0; attempt < MAX_LOGIN_RETRIES; attempt++) {
+  for (let attempt = 0; ; attempt++) {
     try {
       await applyGrantedIntents(client, token, name);
       await client.login(token);
       return; // success
     } catch (error: unknown) {
-      // ── Session exhaustion — sleep until reset ──────────────
-      const resetTime = parseSessionResetTime(error);
-      if (resetTime) {
-        const waitMs = resetTime.getTime() - Date.now() + 30_000; // +30s buffer
-        const waitMin = Math.ceil(waitMs / 60_000);
-        console.error(
-          `🚫 [DiscordWrapper] Session limit exhausted for "${name}". ` +
-          `Sleeping ${waitMin} minutes until reset at ${resetTime.toISOString()}...`,
+      const reason = (error as Error).message;
+      if (isRefusedLogin(error)) {
+        throw new Error(
+          `Discord refused the login of "${name}": ${reason}. ` +
+            `Not trying again: fix the token or the intents, then restart.`,
+          { cause: error },
         );
-        if (waitMs > 0) {
-          await sleep(waitMs);
-        }
-        // After sleeping, retry login (counts as next attempt)
-        continue;
       }
-
-      // ── Transient error — exponential backoff ──────────────
-      const delay = BASE_RETRY_DELAY * Math.pow(2, attempt);
+      const delay = retryDelayMs(error, attempt);
       console.error(
-        `⚠️ [DiscordWrapper] Login attempt ${attempt + 1}/${MAX_LOGIN_RETRIES} ` +
-        `failed for "${name}": ${(error as Error).message}. Retrying in ${delay}ms...`,
+        `⚠️ [DiscordWrapper] Login attempt ${attempt + 1} failed for "${name}": ` +
+          `${reason}. Retrying in ${Math.ceil(delay / 1000)}s...`,
       );
       await sleep(delay);
+      clearDestroyedMark(client);
     }
   }
+}
 
-  // All retries exhausted — keep process alive to prevent restart loop
-  console.error(
-    `❌ [DiscordWrapper] All ${MAX_LOGIN_RETRIES} login attempts failed for "${name}". ` +
-    `Process will stay alive to prevent restart loop. Manual intervention required.`,
-  );
+/**
+ * A failed login destroys the client, and discord.js never takes that mark
+ * off again: after a later success isReady() would stay false for good.
+ */
+function clearDestroyedMark(client: Client) {
+  const gateway = client.ws as unknown as { destroyed: boolean } | undefined;
+  if (gateway) gateway.destroyed = false;
 }
 
 /**
@@ -192,7 +225,8 @@ function watchGateway(client: Client, name: string) {
   gatewayDownSince.set(name, Date.now());
   const markUp = () => gatewayDownSince.set(name, null);
   const markDown = () => {
-    if (gatewayDownSince.get(name) == null) gatewayDownSince.set(name, Date.now());
+    if (gatewayDownSince.get(name) == null)
+      gatewayDownSince.set(name, Date.now());
   };
   client.on(Events.ShardReady, markUp);
   client.on(Events.ShardResume, markUp);
@@ -265,7 +299,12 @@ export function isMessageContentWithheld(
 
 const DiscordWrapper = {
   clients: clients,
-  createClient(name: string, token: string): Client {
+  /**
+   * Create a client. It waits for a login, so that everything it needs can
+   * stand before the first event arrives: discord.js emits ClientReady
+   * once, to whoever listens then.
+   */
+  createClient(name: string): Client {
     const client = new Client({
       // Replaced before every login with the intents Discord grants
       // (applyGrantedIntents); this is the full set Lupos is written for.
@@ -284,8 +323,6 @@ const DiscordWrapper = {
     });
 
     watchGateway(client, name);
-    // Fire-and-forget but won't crash the process on failure
-    loginWithRetry(client, token, name);
     client.options.failIfNotExists = false;
 
     clients.push({
@@ -294,6 +331,27 @@ const DiscordWrapper = {
     });
 
     return client;
+  },
+  /**
+   * Log the live bot in, in the background and for as long as it takes: an
+   * outage of the network or of Discord ends by itself, and nobody is there
+   * to restart the bot. Only a refusal ends the attempts; the process then
+   * stays up, since a restart would get the same answer, and
+   * HeartbeatService reports the missing gateway.
+   */
+  login(name: string, token: string): void {
+    const client = DiscordWrapper.getClient(name);
+    loginWithRetry(client, token, name).catch((error: Error) =>
+      console.error(`❌ [DiscordWrapper] ${error.message}`),
+    );
+  },
+  /**
+   * Log a one-off task in, or throw when Discord refuses. How long it may
+   * take is up to the deadline of its whole start (lupos.ts).
+   */
+  loginOrThrow(name: string, token: string): Promise<void> {
+    const client = DiscordWrapper.getClient(name);
+    return loginWithRetry(client, token, name);
   },
   getClient(name: string): Client {
     const entry = clients.find((c) => c.name === name);

@@ -5,29 +5,43 @@ import type {
   SlashCommandIntegerOption,
   SlashCommandSubcommandBuilder,
   SlashCommandUserOption,
+  User,
 } from "discord.js";
 import {
   buildLeaderboardEmbed,
   clearGameTimeoutRecord,
-  fetchGameTimeout,
+  isGameTimeout,
+  isTimedOut,
+  serverAvatarOf,
 } from "./commandUtils.ts";
 import {
-  adjustGold,
   claimDaily,
   fetchGoldLeaderboard,
+  fetchLiveStreak,
   fetchWallet,
-  transferGold,
+  userInfoFromMember,
 } from "./gold/goldRepository.ts";
 import type { GoldLeaderboardEntry } from "./gold/goldRepository.ts";
 import {
-  DAILY_STREAK_BONUS,
+  moveGold,
+  returnHold,
+  spendStake,
+  takeStake,
+} from "./gold/goldEscrow.ts";
+import { settleOnce } from "./gold/goldTransaction.ts";
+import { settleGold } from "./gold/settlement.ts";
+import {
   GOLD_COLOR,
   GOLD_EMOJI,
   RANSOM_GOLD_PER_MINUTE,
   computeRansomCost,
+  computeStreakBonus,
   formatGold,
 } from "./gold/goldMath.ts";
 import ActivityGold from "./gold/activityGold.ts";
+
+const callerInfo = ({ member, user }: ChatInputCommandInteraction) =>
+  userInfoFromMember(member as GuildMember | null, user);
 
 async function executeBalance(interaction: ChatInputCommandInteraction) {
   const targetUser = interaction.options.getUser("user") || interaction.user;
@@ -39,7 +53,7 @@ async function executeBalance(interaction: ChatInputCommandInteraction) {
   const embed = new EmbedBuilder()
     .setTitle(`${GOLD_EMOJI} Gold Balance`)
     .setColor(GOLD_COLOR)
-    .setThumbnail(targetUser.displayAvatarURL({ size: 128 }))
+    .setThumbnail(serverAvatarOf(interaction, targetUser))
     .setTimestamp();
 
   if (!wallet) {
@@ -49,8 +63,9 @@ async function executeBalance(interaction: ChatInputCommandInteraction) {
   } else {
     let description = `<@${targetUser.id}>\n## ${formatGold(wallet.balance)}\n`;
     description += `**Lifetime Earned:** ${formatGold(wallet.lifetimeEarned)}\n`;
-    if (wallet.dailyStreak > 0) {
-      description += `**Daily Streak:** 🔥×${wallet.dailyStreak} (best ×${wallet.bestDailyStreak})\n`;
+    const streak = await fetchLiveStreak(interaction.guildId!, wallet);
+    if (streak > 0) {
+      description += `**Daily Streak:** 🔥×${streak} (best ×${wallet.bestDailyStreak})\n`;
     }
     if (wallet.lastDailyAt) {
       description += `**Last Daily:** <t:${Math.floor(wallet.lastDailyAt / 1000)}:R>\n`;
@@ -71,12 +86,11 @@ async function executeBalance(interaction: ChatInputCommandInteraction) {
 }
 
 async function executeDaily(interaction: ChatInputCommandInteraction) {
-  const result = await claimDaily(interaction.guildId!, interaction.user.id, {
-    username: interaction.user.username,
-    displayName:
-      (interaction.member as { displayName?: string } | null)?.displayName ??
-      interaction.user.username,
-  });
+  const result = await claimDaily(
+    interaction.guildId!,
+    interaction.user.id,
+    callerInfo(interaction),
+  );
 
   if (!result.claimed) {
     return interaction.editReply({
@@ -86,7 +100,7 @@ async function executeDaily(interaction: ChatInputCommandInteraction) {
 
   let content = `${GOLD_EMOJI} <@${interaction.user.id}> claimed **${formatGold(result.amount)}**!`;
   if (result.streak > 1) {
-    content += ` 🔥 ${result.streak}-day streak (+${Math.min((result.streak - 1) * DAILY_STREAK_BONUS, 100)}g bonus)`;
+    content += ` 🔥 ${result.streak}-day streak (+${computeStreakBonus(result.streak)}g bonus)`;
   }
   if (result.streakRescuedByChat) {
     content += `\n-# 🐺 You forgot to claim, but chatting every day kept your streak alive.`;
@@ -112,18 +126,24 @@ async function executeGive(interaction: ChatInputCommandInteraction) {
     });
   }
 
-  const result = await transferGold(
+  const result = await moveGold(
     interaction.guildId!,
-    interaction.user.id,
-    targetUser.id,
-    amount,
-    {
-      username: interaction.user.username,
-      displayName:
-        (interaction.member as { displayName?: string } | null)?.displayName ??
-        interaction.user.username,
-    },
-    { username: targetUser.username, displayName: targetUser.username },
+    { userId: interaction.user.id, userInfo: callerInfo(interaction) },
+    "gift_sent",
+    interaction.id,
+    [
+      {
+        userId: targetUser.id,
+        amount,
+        reason: "gift_received",
+        userInfo: userInfoFromMember(
+          interaction.options.getMember("user") as GuildMember | null,
+          targetUser,
+        ),
+        meta: { from: interaction.user.id },
+      },
+    ],
+    { to: targetUser.id },
   );
 
   if (!result.ok) {
@@ -137,7 +157,10 @@ async function executeGive(interaction: ChatInputCommandInteraction) {
       });
     }
     return interaction.editReply({
-      content: `${GOLD_EMOJI} Something went wrong with the transfer. Please try again.`,
+      content:
+        result.error === "unknown"
+          ? `${GOLD_EMOJI} The bank stopped answering: that gift may or may not have gone through. Look at /gold balance before you send it again.`
+          : `${GOLD_EMOJI} Something went wrong with the transfer. Please try again.`,
     });
   }
 
@@ -148,95 +171,150 @@ async function executeGive(interaction: ChatInputCommandInteraction) {
   });
 }
 
+/** The member as Discord has them now: a cached timeout may be outdated. */
+const fetchFresh = (interaction: ChatInputCommandInteraction, user: User) =>
+  interaction
+    .guild!.members.fetch({ user: user.id, force: true })
+    .catch(() => null);
+
+/** The timeout a ransom would lift, or why there is none to lift. */
+async function findRansomableTimeout(
+  interaction: ChatInputCommandInteraction,
+  targetUser: User,
+) {
+  if (targetUser.bot) {
+    return { refusal: "Bots can't be timed out, let alone ransomed!" };
+  }
+  const member = await fetchFresh(interaction, targetUser);
+  if (!member) return { refusal: "That user is not in this server!" };
+
+  const now = Date.now();
+  if (!isTimedOut(member, now)) {
+    return {
+      refusal: `<@${targetUser.id}> isn't timed out — nothing to ransom!`,
+    };
+  }
+  if (!(await isGameTimeout(member))) {
+    return {
+      refusal:
+        "That timeout wasn't from a game — no amount of gold can buy out a moderator's justice!",
+    };
+  }
+  const until = member.communicationDisabledUntilTimestamp!;
+  return { until, remainingMs: until - now };
+}
+
+/**
+ * Lifts the timeout that ends at `until`, and no other one. Resolves with
+ * why it did not.
+ */
+async function liftTimeout(
+  interaction: ChatInputCommandInteraction,
+  targetUser: User,
+  until: number,
+  reason: string,
+): Promise<string | null> {
+  // Paying took a while, and a moderator may have stepped in meanwhile.
+  const member = await fetchFresh(interaction, targetUser);
+  if (member && !isTimedOut(member)) {
+    return `<@${targetUser.id}> is free already`;
+  }
+  if (member && member.communicationDisabledUntilTimestamp !== until) {
+    return "A moderator has changed that timeout meanwhile";
+  }
+  try {
+    if (!member) throw new Error("the member could not be fetched");
+    await member.timeout(null, reason);
+    return null;
+  } catch (error: unknown) {
+    console.error("[gold] Failed to lift ransomed timeout:", error);
+    return "I couldn't lift the timeout (permissions?)";
+  }
+}
+
+/** Members being ransomed right now: two payers must not both pay. */
+const ransomsInProgress = new Set<string>();
+
 async function executeRansom(interaction: ChatInputCommandInteraction) {
   const targetUser = interaction.options.getUser("user", true);
+  const claim = `${interaction.guildId!}:${targetUser.id}`;
+  if (ransomsInProgress.has(claim)) {
+    return interaction.editReply({
+      content: `${GOLD_EMOJI} Someone is already paying to free <@${targetUser.id}>!`,
+    });
+  }
+  ransomsInProgress.add(claim);
+  try {
+    await payRansom(interaction, targetUser);
+  } finally {
+    ransomsInProgress.delete(claim);
+  }
+}
+
+async function payRansom(
+  interaction: ChatInputCommandInteraction,
+  targetUser: User,
+) {
   const guildId = interaction.guildId!;
-  const now = Date.now();
-
-  if (targetUser.bot) {
+  const payerId = interaction.user.id;
+  const timeout = await findRansomableTimeout(interaction, targetUser);
+  if (timeout.refusal !== undefined) {
     return interaction.editReply({
-      content: `${GOLD_EMOJI} Bots can't be timed out, let alone ransomed!`,
+      content: `${GOLD_EMOJI} ${timeout.refusal}`,
     });
   }
-
-  const member = (await interaction
-    .guild!.members.fetch(targetUser.id)
-    .catch(() => null)) as GuildMember | null;
-  if (!member) {
-    return interaction.editReply({
-      content: `${GOLD_EMOJI} That user is not in this server!`,
-    });
-  }
-
-  const timedOutUntil = member.communicationDisabledUntilTimestamp;
-  if (!timedOutUntil || timedOutUntil <= now) {
-    return interaction.editReply({
-      content: `${GOLD_EMOJI} <@${targetUser.id}> isn't timed out — nothing to ransom!`,
-    });
-  }
-
-  // Only game-issued timeouts can be bought out — a moderator timeout
-  // extends past (or isn't in) the GameTimeouts record and stays put.
-  const gameTimeout = await fetchGameTimeout(guildId, targetUser.id);
-  const RECORD_SLACK_MS = 5_000;
-  if (!gameTimeout || timedOutUntil > gameTimeout.until + RECORD_SLACK_MS) {
-    return interaction.editReply({
-      content: `${GOLD_EMOJI} That timeout wasn't from a game — no amount of gold can buy out a moderator's justice!`,
-    });
-  }
-
-  const remainingMs = timedOutUntil - now;
+  const { until, remainingMs } = timeout;
   const cost = computeRansomCost(remainingMs);
+  const stake = { userId: payerId, stakeKey: interaction.id, amount: cost };
 
-  const debit = await adjustGold(
-    guildId,
-    interaction.user.id,
-    -cost,
-    "ransom",
-    {
-      userInfo: {
-        username: interaction.user.username,
-        displayName:
-          (interaction.member as { displayName?: string } | null)
-            ?.displayName ?? interaction.user.username,
-      },
-      meta: { freed: targetUser.id, remainingMs },
-    },
-  );
+  const debit = await takeStake(guildId, stake, "ransom", "ransom_refund", {
+    userInfo: callerInfo(interaction),
+    meta: { freed: targetUser.id, remainingMs },
+  });
   if (!debit.ok) {
     if (debit.error === "insufficient") {
-      const wallet = await fetchWallet(guildId, interaction.user.id);
+      const wallet = await fetchWallet(guildId, payerId);
       return interaction.editReply({
         content: `${GOLD_EMOJI} Freeing <@${targetUser.id}> costs **${formatGold(cost)}** (${RANSOM_GOLD_PER_MINUTE}g/min) — you only have ${formatGold(wallet?.balance ?? 0)}!`,
       });
     }
     return interaction.editReply({
-      content: `${GOLD_EMOJI} Something went wrong — no gold was taken. Please try again.`,
+      content:
+        debit.error === "unknown"
+          ? `${GOLD_EMOJI} The bank stopped answering — nobody was freed, and any gold it took goes back to you.`
+          : `${GOLD_EMOJI} Something went wrong — the ransom wasn't paid. Please try again.`,
     });
   }
 
-  try {
-    await member.timeout(
-      null,
-      `Ransomed out of a game timeout by ${interaction.user.username} for ${cost}g`,
+  const obstacle = await liftTimeout(
+    interaction,
+    targetUser,
+    until,
+    `Ransomed out of a game timeout by ${interaction.user.username} for ${cost}g`,
+  );
+  if (obstacle) {
+    const refunded = await settleGold(`failed ransom ${interaction.id}`, () =>
+      returnHold(guildId, stake, "ransom_refund", {
+        gameId: interaction.id,
+        refundFailedRansomOf: targetUser.id,
+      }),
     );
-  } catch (error: unknown) {
-    console.error("[gold] Failed to lift ransomed timeout:", error);
-    // The timeout couldn't be lifted — give the gold back.
-    await adjustGold(guildId, interaction.user.id, cost, "ransom", {
-      meta: { refundFailedRansomOf: targetUser.id },
-    });
     return interaction.editReply({
-      content: `${GOLD_EMOJI} I couldn't lift the timeout (permissions?) — your gold was refunded.`,
+      content: `${GOLD_EMOJI} ${obstacle} — your gold ${refunded ? "was refunded" : "is on its way back to you"}.`,
     });
   }
 
+  await settleGold(`ransom ${interaction.id}`, () =>
+    settleOnce(`ransom:${interaction.id}`, (session) =>
+      spendStake(session, guildId, stake),
+    ),
+  );
   clearGameTimeoutRecord(guildId, targetUser.id);
 
   const minutes = Math.ceil(remainingMs / 60_000);
   await interaction.editReply({
     content:
-      `${GOLD_EMOJI} <@${interaction.user.id}> paid **${formatGold(cost)}** to ransom <@${targetUser.id}> out of their timeout ` +
+      `${GOLD_EMOJI} <@${payerId}> paid **${formatGold(cost)}** to ransom <@${targetUser.id}> out of their timeout ` +
       `(${minutes} minute${minutes !== 1 ? "s" : ""} remaining)! The gold burns in the house's forge. 🔥\n` +
       `-# Balance: ${formatGold(debit.balance)}`,
   });

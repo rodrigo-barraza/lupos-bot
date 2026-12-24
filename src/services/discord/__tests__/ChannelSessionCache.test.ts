@@ -47,7 +47,7 @@ const MINUTE = 60 * 1000;
 const planMode = () =>
   ChannelSessionCache.planFor({
     channelId: CHANNEL,
-    recentMessageIds: ["999", "1000", "1001"],
+    recentMessageIds: ["999", "1000", "1001", "1002"],
     windowSize: 2,
   }).mode;
 
@@ -200,6 +200,23 @@ describe("ChannelSessionCache", () => {
       reason: "watermark outside fetch window",
     });
   });
+
+  it.each(["1000", "998"])(
+    "rebaselines for trigger %s, which the session is already past, and stays for the next",
+    (trigger) => {
+      commitBaseline({ trigger: "1000" });
+      const plan = ChannelSessionCache.planFor({
+        channelId: CHANNEL,
+        recentMessageIds: ["997", trigger],
+        windowSize: 1,
+      });
+      expect(plan).toEqual({
+        mode: "rebaseline",
+        reason: "trigger behind the session",
+      });
+      expect(planMode()).toBe("piggyback");
+    },
+  );
 
   it("rebaselines when the trigger asks for more history than the session holds", () => {
     commitBaseline({ envelopeIds: ["998", "999", "1000"] });

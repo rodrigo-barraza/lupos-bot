@@ -136,6 +136,19 @@ export function getDiscordAvatarUrl(
   });
 }
 
+/** Someone's picture: their avatar for this server, else their own. */
+export function avatarUrlOf(user: User, member?: GuildMember | null) {
+  if (!user.avatar && !member?.avatar) return null;
+  return getDiscordAvatarUrl(
+    user.id,
+    user.avatar,
+    512,
+    member?.avatar
+      ? { guildId: member.guild.id, avatarHash: member.avatar }
+      : null,
+  );
+}
+
 /**
  * Build a Discord CDN banner URL.
  * Handles animated banners (a_ prefix → .gif) vs static (.png).

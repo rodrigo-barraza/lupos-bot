@@ -7,28 +7,42 @@
 // contained here so a bad button can never crash the process.
 // ============================================================
 
-import type { ButtonInteraction, Client } from "discord.js";
+import type {
+  ButtonInteraction,
+  Client,
+  StringSelectMenuInteraction,
+} from "discord.js";
 
-export type ButtonHandler = (
-  client: Client,
-  interaction: ButtonInteraction,
-) => Promise<void>;
+/** A press of a button, or a choice from a menu. */
+export type RoutedInteraction = ButtonInteraction | StringSelectMenuInteraction;
 
-const handlers: [prefix: string, handler: ButtonHandler][] = [];
+export type ButtonHandler<
+  Handled extends RoutedInteraction = ButtonInteraction,
+> = (client: Client, interaction: Handled) => Promise<void>;
+
+type AnyHandler = ButtonHandler<RoutedInteraction>;
+const handlers: [prefix: string, handler: AnyHandler][] = [];
 
 const ButtonRouter = {
   /**
    * Register a handler for customIds starting with `prefix`.
-   * First registered match wins.
+   * First registered match wins. Whoever registers knows by the id whether
+   * a button or a menu answers.
    */
-  register(prefix: string, handler: ButtonHandler): void {
-    handlers.push([prefix, handler]);
+  register<Handled extends RoutedInteraction = ButtonInteraction>(
+    prefix: string,
+    handler: ButtonHandler<Handled>,
+  ): void {
+    handlers.push([prefix, handler as unknown as AnyHandler]);
   },
 
   /**
-   * Route a button interaction. Returns true if a handler matched.
+   * Route a button or menu interaction. Returns true if a handler matched.
    */
-  async dispatch(client: Client, interaction: ButtonInteraction): Promise<boolean> {
+  async dispatch(
+    client: Client,
+    interaction: RoutedInteraction,
+  ): Promise<boolean> {
     for (const [prefix, handler] of handlers) {
       if (interaction.customId.startsWith(prefix)) {
         try {

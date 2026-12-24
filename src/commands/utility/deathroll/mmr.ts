@@ -119,20 +119,28 @@ export function calculateConfidence(rd: number) {
 
 /**
  * Time-decay for Rating Deviation: RD grows by RD_DECAY_PER_DAY for each
- * day of inactivity, capped at MAX_RD. Returning players become volatile.
+ * day of inactivity up to `at`, capped at MAX_RD. Returning players become
+ * volatile. A time before the last game adds nothing.
  */
-export function applyTimeDecayRD(rd: number, lastPlayedAt: number | undefined) {
+export function applyTimeDecayRD(
+  rd: number,
+  lastPlayedAt: number | undefined,
+  at = Date.now(),
+) {
   if (!lastPlayedAt) return MAX_RD;
-  const daysSince = (Date.now() - lastPlayedAt) / MILLISECONDS_PER_DAY;
+  const daysSince = Math.max(0, at - lastPlayedAt) / MILLISECONDS_PER_DAY;
   return Math.min(MAX_RD, rd + daysSince * RD_DECAY_PER_DAY);
 }
 
 /**
- * Returns the current-season MMR/RD for a player from their UserStats doc.
- * If mmrSeason doesn't match the current season, returns defaults.
+ * Returns a season's MMR/RD for a player from their UserStats doc, the
+ * current season's by default. A doc of another season gives the defaults.
  */
-export function getSeasonMMR(userStats: Partial<UserStats> | null) {
-  if (!userStats || userStats.mmrSeason !== config.DEATHROLL_SEASON) {
+export function getSeasonMMR(
+  userStats: Partial<UserStats> | null,
+  season = config.DEATHROLL_SEASON,
+) {
+  if (!userStats || userStats.mmrSeason !== season) {
     return { mmr: BASE_MMR, rd: MAX_RD };
   }
   return {
@@ -141,20 +149,27 @@ export function getSeasonMMR(userStats: Partial<UserStats> | null) {
   };
 }
 
+/** A streak after one more game: wins count up from 0, losses down. */
+export function nextStreak(streak: number | undefined, isWin: boolean) {
+  return isWin ? Math.max(0, streak || 0) + 1 : Math.min(0, streak || 0) - 1;
+}
+
 /**
- * Post-game stat deltas for the winner of a game.
+ * Post-game stat deltas for the winner of a game that ended at `endedAt`.
  * Reads the player's current (possibly null) stats doc and computes the
- * new MMR, RD, and streak values. Pure aside from Date.now-based RD decay.
+ * new MMR, RD, and streak values.
  */
 export function computeWinStatsUpdate(
   currentStats: Partial<UserStats> | null,
   timeoutMultiplier: number,
+  endedAt = Date.now(),
+  gameSeason = config.DEATHROLL_SEASON,
 ) {
-  const season = getSeasonMMR(currentStats);
-  const rd = applyTimeDecayRD(season.rd, currentStats?.lastPlayedAt);
+  const season = getSeasonMMR(currentStats, gameSeason);
+  const rd = applyTimeDecayRD(season.rd, currentStats?.lastPlayedAt, endedAt);
   const k = calculateKFactor(rd);
   const mult = mmrMultiplier(timeoutMultiplier);
-  const currentStreak = Math.max(0, currentStats?.currentStreak || 0) + 1;
+  const currentStreak = nextStreak(currentStats?.currentStreak, true);
   return {
     mmr: Math.round(season.mmr + k * mult * gravityGainScale(season.mmr)),
     rd: Math.max(MIN_RD, rd - RD_DECREASE_PER_GAME),
@@ -169,9 +184,11 @@ export function computeWinStatsUpdate(
 export function computeLossStatsUpdate(
   currentStats: Partial<UserStats> | null,
   timeoutMultiplier: number,
+  endedAt = Date.now(),
+  gameSeason = config.DEATHROLL_SEASON,
 ) {
-  const season = getSeasonMMR(currentStats);
-  const rd = applyTimeDecayRD(season.rd, currentStats?.lastPlayedAt);
+  const season = getSeasonMMR(currentStats, gameSeason);
+  const rd = applyTimeDecayRD(season.rd, currentStats?.lastPlayedAt, endedAt);
   const k = calculateKFactor(rd);
   const mult = mmrMultiplier(timeoutMultiplier);
   return {
@@ -180,8 +197,33 @@ export function computeLossStatsUpdate(
       Math.round(season.mmr - k * mult * gravityLossScale(season.mmr)),
     ),
     rd: Math.max(MIN_RD, rd - RD_DECREASE_PER_GAME),
-    currentStreak: Math.min(0, currentStats?.currentStreak || 0) - 1,
+    currentStreak: nextStreak(currentStats?.currentStreak, false),
+    bestStreak: currentStats?.bestStreak || 0,
   };
+}
+
+/** What a player's numbers take from a game in the history. */
+export interface HistoryGame {
+  gameId?: string;
+  winnerId: string;
+  endedAt: number;
+  timeoutMultiplier?: number;
+  season?: UserStats["mmrSeason"];
+}
+
+/** A player's numbers after these games of theirs, given as they ended. */
+export function replayGames(userId: string, games: HistoryGame[]) {
+  let stats: Partial<UserStats> | null = null;
+  for (const { winnerId, endedAt, timeoutMultiplier, season } of games) {
+    const computeStats =
+      winnerId === userId ? computeWinStatsUpdate : computeLossStatsUpdate;
+    stats = {
+      ...computeStats(stats, timeoutMultiplier || 1, endedAt, season),
+      mmrSeason: season,
+      lastPlayedAt: endedAt,
+    };
+  }
+  return stats;
 }
 
 /**

@@ -1,6 +1,6 @@
+import { EMBED_DESCRIPTION_LIMIT } from "#root/constants.ts";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
-  getServerAgeYears,
   computeStartDate,
   formatTimePeriod,
   getMedal,
@@ -10,9 +10,10 @@ import {
   truncateAtLineBoundary,
   buildLeaderboardEmbed,
   tryTimeoutMember,
-  EMBED_DESCRIPTION_LIMIT,
   MAX_TIMEOUT_DURATION_MS,
 } from "../commandUtils.ts";
+import { startOver } from "./support/gameHarness.ts";
+import type { FakeMember } from "./support/gameHarness.ts";
 import { SlashCommandBuilder } from "discord.js";
 import type {
   ChatInputCommandInteraction,
@@ -20,22 +21,12 @@ import type {
   GuildMember,
 } from "discord.js";
 
+vi.mock(
+  "#root/services/MongoService.ts",
+  async () => (await import("./support/gameHarness.ts")).mongoServiceMock,
+);
+
 describe("commandUtils", () => {
-  describe("getServerAgeYears", () => {
-    it("computes whole years from the guild creation timestamp", () => {
-      const threeYearsAgo = Date.now() - 3 * 365 * 24 * 60 * 60 * 1000 - 1000;
-      expect(
-        getServerAgeYears({ createdTimestamp: threeYearsAgo } as Guild),
-      ).toBe(3);
-    });
-
-    it("returns 0 for a brand-new server", () => {
-      expect(getServerAgeYears({ createdTimestamp: Date.now() } as Guild)).toBe(
-        0,
-      );
-    });
-  });
-
   describe("computeStartDate", () => {
     beforeEach(() => {
       vi.useFakeTimers();
@@ -51,6 +42,13 @@ describe("commandUtils", () => {
       expect(startDate.getFullYear()).toBe(2025);
       expect(startDate.getMonth()).toBe(4); // May
       expect(startDate.getDate()).toBe(12);
+    });
+
+    it("ends on the last day of a month too short for today's date", () => {
+      vi.setSystemTime(new Date(2026, 2, 31, 12)); // 31 March
+      const { startDate } = computeStartDate(0, 1, 0);
+      expect(startDate.getMonth()).toBe(1); // February, not 3 March
+      expect(startDate.getDate()).toBe(28);
     });
 
     it("returns a matching unix timestamp", () => {
@@ -138,17 +136,20 @@ describe("commandUtils", () => {
       expect(period.unixStartDate).toBe(Math.floor(period.startDate.getTime()));
     });
 
-    it("defaults to server lifetime + 1 year when all options are zero", () => {
-      const threeYearsAgo = Date.now() - 3.5 * 365 * 24 * 60 * 60 * 1000;
-      const period = resolvePeriod(fakeInteraction({}, threeYearsAgo));
-      expect(period.years).toBe(4); // 3 whole years + 1
+    it("defaults to the server's lifetime, from the day it was created", () => {
+      const created = Date.now() - 3.5 * 365 * 24 * 60 * 60 * 1000;
+      const period = resolvePeriod(fakeInteraction({}, created));
+      expect(period.unixStartDate).toBe(created);
+      expect(period.isLifetime).toBe(true);
       expect(period.label).toBe("Server lifetime (default)");
     });
 
-    it("does not collapse to a zero-length window for young servers", () => {
-      const period = resolvePeriod(fakeInteraction({}, Date.now()));
-      expect(period.years).toBe(1);
-      expect(period.unixStartDate).toBeLessThan(Date.now());
+    it("never starts before the server existed", () => {
+      const created = Date.now() - 24 * 60 * 60 * 1000;
+      const period = resolvePeriod(fakeInteraction({ years: 5 }, created));
+      expect(period.unixStartDate).toBe(created);
+      expect(period.isLifetime).toBe(false);
+      expect(period.label).toBe("Last 5 years");
     });
 
     it("falls back to 1 year outside a guild", () => {
@@ -272,6 +273,19 @@ describe("commandUtils", () => {
       expect(embed.data.description ?? "").not.toContain("💀");
     });
 
+    it("lists nobody both at the top and at the bottom", () => {
+      const embed = buildLeaderboardEmbed({
+        title: "Test Board",
+        color: 0x123456,
+        entries: entries.slice(0, 11),
+        topN: 10,
+        bottomN: 5,
+        formatLine,
+      });
+      const description = embed.data.description ?? "";
+      expect(description.match(/💀 #\d+/g)).toEqual(["💀 #11"]);
+    });
+
     it("includes preamble description and footer, truncated to the embed limit", () => {
       const embed = buildLeaderboardEmbed({
         title: "Test Board",
@@ -295,7 +309,7 @@ describe("commandUtils", () => {
 
   describe("tryTimeoutMember", () => {
     it("times out a moderatable member with the clamped duration", async () => {
-      const timeout = vi.fn().mockResolvedValue(undefined);
+      const timeout = vi.fn().mockResolvedValue({});
       const member = { moderatable: true, timeout } as unknown as GuildMember;
 
       const result = await tryTimeoutMember(member, 60000, "test reason");
@@ -304,7 +318,7 @@ describe("commandUtils", () => {
     });
 
     it("clamps the duration to Discord's 28-day maximum", async () => {
-      const timeout = vi.fn().mockResolvedValue(undefined);
+      const timeout = vi.fn().mockResolvedValue({});
       const member = { moderatable: true, timeout } as unknown as GuildMember;
 
       await tryTimeoutMember(member, MAX_TIMEOUT_DURATION_MS * 2, "too long");
@@ -338,6 +352,49 @@ describe("commandUtils", () => {
 
       const result = await tryTimeoutMember(member, 60000, "test");
       expect(result).toEqual({ ok: false, error: "boom" });
+    });
+  });
+
+  describe("tryTimeoutMember on a member already timed out", () => {
+    const MINUTE = 60_000;
+    let bob: FakeMember;
+    const timeOut = (duration: number) =>
+      tryTimeoutMember(bob as unknown as GuildMember, duration, "game");
+
+    beforeEach(() => {
+      ({ bob } = startOver());
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("leaves a moderator's timeout alone, shorter or longer", async () => {
+      for (const duration of [MINUTE, 60 * MINUTE]) {
+        const until = bob.timeOutByModerator(duration);
+        expect((await timeOut(5 * MINUTE)).ok).toBe(false);
+        expect(bob.communicationDisabledUntilTimestamp).toBe(until);
+      }
+      expect(bob.timeouts).toEqual([]);
+    });
+
+    it("leaves it alone also when a game had timed them out before", async () => {
+      await timeOut(MINUTE);
+      bob.timeOutByModerator(30 * MINUTE);
+      expect((await timeOut(60 * MINUTE)).ok).toBe(false);
+    });
+
+    it("lengthens a game's timeout but never shortens it", async () => {
+      await timeOut(5 * MINUTE);
+      expect(await timeOut(MINUTE)).toEqual({ ok: true });
+      expect(await timeOut(10 * MINUTE)).toEqual({ ok: true });
+      expect(bob.timeouts).toEqual([5 * MINUTE, 10 * MINUTE]);
+    });
+
+    it("counts one that has run out as none", async () => {
+      bob.timeOutByModerator(MINUTE);
+      await vi.advanceTimersByTimeAsync(MINUTE);
+      expect(await timeOut(MINUTE)).toEqual({ ok: true });
     });
   });
 

@@ -17,7 +17,9 @@ import {
 } from "../../src/formatters/AvatarStateFormatter.ts";
 import type { SomaticStats } from "../../src/formatters/SomaticStatsFormatter.ts";
 
-function makeStats(overrides: Partial<Omit<SomaticStats, "mood">> = {}): SomaticStats {
+function makeStats(
+  overrides: Partial<Omit<SomaticStats, "mood">> = {},
+): SomaticStats {
   return {
     mood: { level: 50, name: "Neutral", emoji: "😑" },
     hunger: 0,
@@ -33,12 +35,18 @@ function makeStats(overrides: Partial<Omit<SomaticStats, "mood">> = {}): Somatic
 
 describe("resolveAvatarState — mood mapping", () => {
   it("maps a primary emotion to its mood portrait", () => {
-    const result = resolveAvatarState(makeStats(), { dominant: "joy", intensity: 60 });
+    const result = resolveAvatarState(makeStats(), {
+      dominant: "joy",
+      intensity: 60,
+    });
     expect(result).toEqual({ key: "mood-joy", source: "mood", label: "Joy" });
   });
 
   it("maps a dyad to its mood portrait", () => {
-    const result = resolveAvatarState(makeStats(), { dominant: "love", intensity: 40 });
+    const result = resolveAvatarState(makeStats(), {
+      dominant: "love",
+      intensity: 40,
+    });
     expect(result).toEqual({ key: "mood-love", source: "mood", label: "Love" });
   });
 
@@ -68,7 +76,8 @@ describe("resolveAvatarState — mood mapping", () => {
 
   it("is case-insensitive on the dominant emotion", () => {
     expect(
-      resolveAvatarState(makeStats(), { dominant: "Curiosity", intensity: 30 }).key,
+      resolveAvatarState(makeStats(), { dominant: "Curiosity", intensity: 30 })
+        .key,
     ).toBe("mood-curiosity");
   });
 });
@@ -76,23 +85,49 @@ describe("resolveAvatarState — mood mapping", () => {
 describe("resolveAvatarState — physical state ladder", () => {
   it("severe physical states override any mood", () => {
     const joy = { dominant: "joy", intensity: 100 };
-    expect(resolveAvatarState(makeStats({ alcohol: 7 }), joy).key).toBe("state-wasted");
-    expect(resolveAvatarState(makeStats({ substance: 7 }), joy).key).toBe("state-tripping");
-    expect(resolveAvatarState(makeStats({ sickness: 70 }), joy).key).toBe("state-severely-ill");
-    expect(resolveAvatarState(makeStats({ hunger: 80 }), joy).key).toBe("state-starving");
-    expect(resolveAvatarState(makeStats({ thirst: 80 }), joy).key).toBe("state-parched");
-    expect(resolveAvatarState(makeStats({ bathroom: 80 }), joy).key).toBe("state-gotta-go");
-    expect(resolveAvatarState(makeStats({ energy: 10 }), joy).key).toBe("state-exhausted");
+    expect(resolveAvatarState(makeStats({ alcohol: 7 }), joy).key).toBe(
+      "state-wasted",
+    );
+    expect(resolveAvatarState(makeStats({ substance: 7 }), joy).key).toBe(
+      "state-tripping",
+    );
+    expect(resolveAvatarState(makeStats({ sickness: 70 }), joy).key).toBe(
+      "state-severely-ill",
+    );
+    expect(resolveAvatarState(makeStats({ hunger: 80 }), joy).key).toBe(
+      "state-starving",
+    );
+    expect(resolveAvatarState(makeStats({ thirst: 80 }), joy).key).toBe(
+      "state-parched",
+    );
+    expect(resolveAvatarState(makeStats({ bathroom: 80 }), joy).key).toBe(
+      "state-gotta-go",
+    );
+    expect(resolveAvatarState(makeStats({ energy: 10 }), joy).key).toBe(
+      "state-exhausted",
+    );
   });
 
   it("moderate states pre-empt mood at their thresholds", () => {
     const joy = { dominant: "joy", intensity: 100 };
-    expect(resolveAvatarState(makeStats({ alcohol: 4 }), joy).key).toBe("state-drunk");
-    expect(resolveAvatarState(makeStats({ alcohol: 2 }), joy).key).toBe("state-tipsy");
-    expect(resolveAvatarState(makeStats({ substance: 4 }), joy).key).toBe("state-high");
-    expect(resolveAvatarState(makeStats({ sickness: 40 }), joy).key).toBe("state-nauseous");
-    expect(resolveAvatarState(makeStats({ hunger: 65 }), joy).key).toBe("state-hungry");
-    expect(resolveAvatarState(makeStats({ energy: 25 }), joy).key).toBe("state-tired");
+    expect(resolveAvatarState(makeStats({ alcohol: 4 }), joy).key).toBe(
+      "state-drunk",
+    );
+    expect(resolveAvatarState(makeStats({ alcohol: 2 }), joy).key).toBe(
+      "state-tipsy",
+    );
+    expect(resolveAvatarState(makeStats({ substance: 4 }), joy).key).toBe(
+      "state-high",
+    );
+    expect(resolveAvatarState(makeStats({ sickness: 40 }), joy).key).toBe(
+      "state-nauseous",
+    );
+    expect(resolveAvatarState(makeStats({ hunger: 65 }), joy).key).toBe(
+      "state-hungry",
+    );
+    expect(resolveAvatarState(makeStats({ energy: 25 }), joy).key).toBe(
+      "state-tired",
+    );
   });
 
   it("below every threshold, mood wins", () => {
@@ -105,7 +140,10 @@ describe("resolveAvatarState — physical state ladder", () => {
       substance: 3,
       bathroom: 75,
     });
-    const result = resolveAvatarState(stats, { dominant: "hope", intensity: 55 });
+    const result = resolveAvatarState(stats, {
+      dominant: "hope",
+      intensity: 55,
+    });
     expect(result).toEqual({ key: "mood-hope", source: "mood", label: "Hope" });
   });
 
@@ -117,12 +155,19 @@ describe("resolveAvatarState — physical state ladder", () => {
 
   it("reports source and label for state picks", () => {
     const result = resolveAvatarState(makeStats({ alcohol: 9 }), null);
-    expect(result).toEqual({ key: "state-wasted", source: "state", label: "Wasted" });
+    expect(result).toEqual({
+      key: "state-wasted",
+      source: "state",
+      label: "Wasted",
+    });
   });
 });
 
 describe("AVATAR_KEYS ↔ images/mood-set", () => {
-  const moodSetDirectory = path.resolve(import.meta.dirname, "../../images/mood-set");
+  const moodSetDirectory = path.resolve(
+    import.meta.dirname,
+    "../../images/mood-set",
+  );
 
   it("every declared key has a PNG on disk", () => {
     for (const key of AVATAR_KEYS) {
@@ -139,7 +184,9 @@ describe("AVATAR_KEYS ↔ images/mood-set", () => {
       .filter((file) => file.endsWith(".png"))
       .map((file) => file.replace(/\.png$/, ""));
     for (const file of files) {
-      expect(AVATAR_KEYS.has(file), `undeclared portrait ${file}.png`).toBe(true);
+      expect(AVATAR_KEYS.has(file), `undeclared portrait ${file}.png`).toBe(
+        true,
+      );
     }
     expect(files.length).toBe(AVATAR_KEYS.size);
   });

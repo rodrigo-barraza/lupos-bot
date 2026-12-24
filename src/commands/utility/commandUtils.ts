@@ -5,7 +5,8 @@
  */
 
 import MongoService from "#root/services/MongoService.ts";
-import { MONGO_DB_NAME } from "#root/constants.ts";
+import { EMBED_DESCRIPTION_LIMIT, MONGO_DB_NAME } from "#root/constants.ts";
+import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 import { EmbedBuilder, Guild } from "discord.js";
 import type {
   ChatInputCommandInteraction,
@@ -13,12 +14,16 @@ import type {
   SlashCommandBuilder,
   SlashCommandIntegerOption,
   SlashCommandOptionsOnlyBuilder,
+  User,
 } from "discord.js";
 import { Db } from "mongodb";
 import { chromium } from "playwright";
 import { MILLISECONDS_PER_DAY } from "@rodrigo-barraza/utilities-library";
 
 // ─── Database ─────────────────────────────────────────────────────────
+
+/** The end reason of a collector that the game stopped itself. */
+export const STOPPED = "manually stopped";
 
 /**
  * Returns the Lupos database instance from the local Mongo client.
@@ -33,17 +38,9 @@ export function getMongoDb(): Db {
 // ─── Time Helpers ─────────────────────────────────────────────────────
 
 /**
- * Calculates the server's age in whole years from its creation timestamp.
- */
-export function getServerAgeYears(guild: Guild): number {
-  const serverAgeInDays = Math.floor(
-    (Date.now() - guild.createdTimestamp) / MILLISECONDS_PER_DAY,
-  );
-  return Math.floor(serverAgeInDays / 365);
-}
-
-/**
  * Computes a start date offset from now by the given years/months/days.
+ * A month shorter than today's date ends the step on its last day: one
+ * month before 31 March is the last of February.
  * Returns { startDate: Date, unixStartDate: number }.
  */
 export function computeStartDate(
@@ -51,11 +48,14 @@ export function computeStartDate(
   months: number,
   days: number,
 ): { startDate: Date; unixStartDate: number } {
-  const startDate = new Date();
-  startDate.setFullYear(startDate.getFullYear() - years);
-  startDate.setMonth(startDate.getMonth() - months);
-  startDate.setDate(startDate.getDate() - days);
-  return { startDate, unixStartDate: Math.floor(startDate.getTime()) };
+  const unixStartDate = TemporalHelpers.toEpochMs(
+    TemporalHelpers.minus(TemporalHelpers.fromMillis(Date.now()), {
+      years,
+      months,
+      days,
+    }),
+  );
+  return { startDate: new Date(unixStartDate), unixStartDate };
 }
 
 /**
@@ -113,57 +113,73 @@ export function addTimePeriodOptions(
     );
 }
 
-export interface ResolvedPeriod {
+/** How far back to look; all zero means "no period was chosen". */
+export interface Lookback {
   years: number;
   months: number;
   days: number;
+}
+
+/** The period used when none is chosen, in place of the server's lifetime. */
+export type DefaultPeriod = Partial<Lookback> & { label?: string };
+
+export interface ResolvedPeriod extends Lookback {
   startDate: Date;
   unixStartDate: number;
   label: string;
+  /** Nobody chose a period: it runs from the server's creation. */
+  isLifetime: boolean;
+}
+
+/**
+ * The window a statistic covers, for the slash commands and the HTTP
+ * routes alike. With nothing chosen and no `defaultPeriod` that is the
+ * server's lifetime (1 year outside a guild). It never starts before the
+ * server existed.
+ */
+export function resolveLookback(
+  chosen: Lookback,
+  guild: Pick<Guild, "createdTimestamp"> | null | undefined,
+  defaultPeriod?: DefaultPeriod,
+): ResolvedPeriod {
+  const nothingChosen = !chosen.years && !chosen.months && !chosen.days;
+  const isLifetime = nothingChosen && !defaultPeriod;
+  const fallback = defaultPeriod ?? { years: guild ? 0 : 1 };
+  const { years = 0, months = 0, days = 0 } = nothingChosen ? fallback : chosen;
+
+  const createdTimestamp = guild?.createdTimestamp ?? 0;
+  const unixStartDate =
+    isLifetime && guild
+      ? createdTimestamp
+      : Math.max(
+          createdTimestamp,
+          computeStartDate(years, months, days).unixStartDate,
+        );
+  const label = isLifetime
+    ? "Server lifetime (default)"
+    : (nothingChosen && defaultPeriod?.label) ||
+      formatTimePeriod(years, months, days);
+
+  const startDate = new Date(unixStartDate);
+  return { years, months, days, startDate, unixStartDate, label, isLifetime };
 }
 
 /**
  * Reads the years/months/days options (see addTimePeriodOptions) and resolves
- * the look-back window plus a human-readable label.
- *
- * When all three options are zero the window defaults to the server's
- * lifetime (`getServerAgeYears + 1`, so servers younger than a year don't
- * collapse to a zero-length window) with the label "Server lifetime (default)".
- * Outside a guild the fallback is 1 year. A command can override that default
- * via `defaultPeriod` (e.g. leaderboard's "Last 7 days (default)").
+ * the look-back window plus a human-readable label. A command can override
+ * the server's lifetime as the default via `defaultPeriod` (e.g.
+ * leaderboard's "Last 7 days (default)").
  */
 export function resolvePeriod(
   interaction: ChatInputCommandInteraction,
-  defaultPeriod?: {
-    years?: number;
-    months?: number;
-    days?: number;
-    label?: string;
-  },
+  defaultPeriod?: DefaultPeriod,
 ): ResolvedPeriod {
-  let years = interaction.options.getInteger("years") ?? 0;
-  let months = interaction.options.getInteger("months") ?? 0;
-  let days = interaction.options.getInteger("days") ?? 0;
-  let label: string;
-
-  if (years === 0 && months === 0 && days === 0) {
-    if (defaultPeriod) {
-      years = defaultPeriod.years ?? 0;
-      months = defaultPeriod.months ?? 0;
-      days = defaultPeriod.days ?? 0;
-      label = defaultPeriod.label ?? formatTimePeriod(years, months, days);
-    } else {
-      // Default to the server's lifetime; +1 so servers younger than 1 year
-      // don't collapse to a zero-length window.
-      years = interaction.guild ? getServerAgeYears(interaction.guild) + 1 : 1;
-      label = "Server lifetime (default)";
-    }
-  } else {
-    label = formatTimePeriod(years, months, days);
-  }
-
-  const { startDate, unixStartDate } = computeStartDate(years, months, days);
-  return { years, months, days, startDate, unixStartDate, label };
+  const chosen: Lookback = {
+    years: interaction.options.getInteger("years") ?? 0,
+    months: interaction.options.getInteger("months") ?? 0,
+    days: interaction.options.getInteger("days") ?? 0,
+  };
+  return resolveLookback(chosen, interaction.guild, defaultPeriod);
 }
 
 // ─── Display Helpers ──────────────────────────────────────────────────
@@ -187,8 +203,14 @@ export function getMedal(index: number): string {
   }
 }
 
-/** Discord's maximum embed description length. */
-export const EMBED_DESCRIPTION_LIMIT = 4096;
+/** The picture someone goes by in this server, or else everywhere. */
+export function serverAvatarOf(
+  { guild }: ChatInputCommandInteraction,
+  user: User,
+): string {
+  const member = guild?.members.cache.get(user.id);
+  return (member ?? user).displayAvatarURL({ size: 128 });
+}
 
 /**
  * Truncates text to `max` characters at a line boundary, appending "…"
@@ -228,6 +250,7 @@ export interface LeaderboardEmbedOptions<T> {
   /**
    * When set and there are more entries than `topN`, also renders the last
    * `bottomN` entries (worst first), each formatted with its original index.
+   * An entry already in the top section is not repeated.
    */
   bottomN?: number;
   /** Bold header line above the top section. */
@@ -276,7 +299,8 @@ export function buildLeaderboardEmbed<T>(
   }
 
   if (bottomN && entries.length > topCount) {
-    const bottomEntries = entries.slice(-bottomN).reverse();
+    const bottomStart = Math.max(topCount, entries.length - bottomN);
+    const bottomEntries = entries.slice(bottomStart).reverse();
     const bottomLines = bottomEntries.map((entry: T) => {
       const index = entries.indexOf(entry);
       return formatLine(entry, index, getMedal(index), "bottom");
@@ -328,7 +352,7 @@ function getGameTimeoutsCollection() {
 export interface GameTimeoutRecord {
   userId: string;
   guildId: string;
-  /** Epoch ms when the timeout ends. */
+  /** Epoch ms when the timeout ends, exactly as Discord has it. */
   until: number;
   reason: string;
   at: number;
@@ -357,13 +381,49 @@ export function clearGameTimeoutRecord(guildId: string, userId: string) {
     );
 }
 
+/** Whether the member is serving a timeout, whoever issued it. */
+export function isTimedOut(member: GuildMember, now = Date.now()): boolean {
+  return (member.communicationDisabledUntilTimestamp ?? 0) > now;
+}
+
+/**
+ * Whether a game issued the timeout the member is serving. One that ends
+ * at any other moment than the recorded one was set by a moderator since.
+ */
+export async function isGameTimeout(member: GuildMember): Promise<boolean> {
+  const record = await fetchGameTimeout(member.guild.id, member.id);
+  return (
+    record !== null &&
+    record.until === member.communicationDisabledUntilTimestamp
+  );
+}
+
+/** Fire-and-forget: the ransom bookkeeping must never fail a game. */
+function recordGameTimeout(member: GuildMember, until: number, reason: string) {
+  try {
+    getGameTimeoutsCollection()
+      .updateOne(
+        { userId: member.id, guildId: member.guild.id },
+        { $set: { until, reason, at: Date.now() } },
+        { upsert: true },
+      )
+      .catch((err: unknown) =>
+        console.error("[gameTimeouts] Failed to record timeout:", err),
+      );
+  } catch (err: unknown) {
+    console.error("[gameTimeouts] Failed to record timeout:", err);
+  }
+}
+
 /**
  * Times out a guild member for losing/being hit by a game, clamping the
  * duration to Discord's 28-day maximum. Every successful timeout is
  * recorded in GameTimeouts so /gold ransom can tell game timeouts apart
- * from moderator ones. Never throws: returns `{ ok: false, error }` when
- * the member isn't moderatable or the API call fails ("missing
- * permissions" for Discord error 50013).
+ * from moderator ones. A game never touches a moderator's timeout, however
+ * short, and never shortens one from another game. Never throws: returns
+ * `{ ok: false, error }` when the member isn't moderatable, a moderator
+ * has timed them out, or the API call fails ("missing permissions" for
+ * Discord error 50013).
  */
 export async function tryTimeoutMember(
   member: GuildMember,
@@ -377,28 +437,18 @@ export async function tryTimeoutMember(
   const clampedDuration = Math.min(durationMs, MAX_TIMEOUT_DURATION_MS);
 
   try {
-    await member.timeout(clampedDuration, reason);
-    const now = Date.now();
-    // Fire-and-forget: the ransom bookkeeping must never fail a game.
-    try {
-      getGameTimeoutsCollection()
-        .updateOne(
-          { userId: member.id, guildId: member.guild.id },
-          {
-            $set: {
-              until: now + clampedDuration,
-              reason,
-              at: now,
-            },
-          },
-          { upsert: true },
-        )
-        .catch((err: unknown) =>
-          console.error("[gameTimeouts] Failed to record timeout:", err),
-        );
-    } catch (err: unknown) {
-      console.error("[gameTimeouts] Failed to record timeout:", err);
+    if (isTimedOut(member)) {
+      if (!(await isGameTimeout(member).catch(() => false))) {
+        return { ok: false, error: "already timed out by a moderator" };
+      }
+      const servedUntil = member.communicationDisabledUntilTimestamp!;
+      if (servedUntil >= Date.now() + clampedDuration) return { ok: true };
     }
+    const { communicationDisabledUntilTimestamp: until } = await member.timeout(
+      clampedDuration,
+      reason,
+    );
+    if (until) recordGameTimeout(member, until, reason);
     return { ok: true };
   } catch (error: unknown) {
     if ((error as { code?: number }).code === 50013) {
@@ -428,45 +478,60 @@ export function getPlaywrightOptions(): Record<string, unknown> {
   };
 }
 
+/** How long a page may take to load, and then to draw. */
+const RENDER_TIMEOUT_MS = 8_000;
+
 /**
  * Renders an HTML document to a PNG buffer via headless Chromium.
- * Launches a browser per call (no shared instance yet), waits for the
- * network to go idle plus a small settle delay, screenshots the viewport,
- * and always closes the browser.
+ * Launches a browser per call (no shared instance yet), and always closes
+ * it. The pages load d3 from a CDN and draw with it, so this throws —
+ * within seconds, instead of returning a blank picture — when a script
+ * cannot be loaded or nothing matching `drawnSelector` appears.
  */
 export async function renderHtmlToPng(
   html: string,
   {
     width,
     height,
-    omitBackground = false,
-    settleDelayMs = 500,
+    drawnSelector,
   }: {
     width: number;
     height: number;
-    omitBackground?: boolean;
-    settleDelayMs?: number;
+    drawnSelector: string;
   },
 ): Promise<Buffer> {
   const browser = await chromium.launch(getPlaywrightOptions());
 
   try {
     const page = await browser.newPage({ viewport: { width, height } });
+    page.setDefaultTimeout(RENDER_TIMEOUT_MS);
+    const unloaded: string[] = [];
+    page.on("requestfailed", (request) => unloaded.push(request.url()));
 
-    await page.setContent(html, { waitUntil: "networkidle" });
+    await page.setContent(html, { waitUntil: "load" });
+    if (unloaded.length > 0) {
+      throw new Error(`Could not load ${unloaded.join(", ")}`);
+    }
+    await page.waitForSelector(drawnSelector, { state: "attached" });
 
-    // Wait for client-side rendering (d3 layouts etc.) to settle
-    await new Promise((resolve: (value: void) => void) =>
-      setTimeout(resolve, settleDelayMs),
-    );
-
-    return await page.screenshot({
-      type: "png",
-      fullPage: false,
-      omitBackground,
-    });
+    return await page.screenshot({ type: "png" });
   } finally {
     await browser.close();
+  }
+}
+
+/**
+ * renderHtmlToPng for a command that still has something to say without
+ * its picture: null, logged, when it could not be drawn.
+ */
+export async function tryRenderHtmlToPng(
+  ...args: Parameters<typeof renderHtmlToPng>
+): Promise<Buffer | null> {
+  try {
+    return await renderHtmlToPng(...args);
+  } catch (error: unknown) {
+    console.error("[renderHtmlToPng] No picture:", (error as Error).message);
+    return null;
   }
 }
 

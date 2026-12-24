@@ -14,8 +14,14 @@ vi.mock("discord.js", () => ({
   ButtonBuilder: vi.fn(),
   ButtonStyle: {},
   MessageFlags: {},
+  PermissionFlagsBits: {},
   Events: {},
   ActivityType: { Custom: 4 },
+  RESTJSONErrorCodes: {
+    UnknownChannel: 10003,
+    UnknownMessage: 10008,
+    MissingAccess: 50001,
+  },
   GatewayIntentBits: {},
   Partials: {},
   Client: vi.fn(() => ({ login: vi.fn(), options: {} })),
@@ -29,7 +35,6 @@ vi.mock("../../wrappers/DiscordWrapper", () => ({
   isMessageContentWithheld: vi.fn(() => false),
 }));
 vi.mock("../YouTubeService", () => ({ default: {} }));
-vi.mock("../LightsService", () => ({ default: {} }));
 vi.mock("../MongoService", () => ({
   default: { getClient: vi.fn().mockReturnValue(null) },
 }));
@@ -66,12 +71,9 @@ vi.mock("../CurrentService", () => ({
     setMessage: vi.fn(),
     setStartTime: vi.fn(),
     setEndTime: vi.fn(),
+    setTraceId: vi.fn(),
     clearTraceId: vi.fn(),
     getTraceId: vi.fn().mockReturnValue(null),
-    getModels: vi.fn().mockReturnValue([]),
-    getModelTypes: vi.fn().mockReturnValue([]),
-    clearModels: vi.fn(),
-    clearModelTypes: vi.fn(),
   },
 }));
 vi.mock("../CensorService", () => ({
@@ -98,7 +100,6 @@ vi.mock("../discord/ConversationExtractor", () => ({
 }));
 vi.mock("../discord/PromptBuilder", () => ({
   buildAndGenerateReply: vi.fn(),
-  prefetchTriggerReferenceCaptions: vi.fn(),
   prefetchRepliedImageCaption: vi.fn(),
 }));
 vi.mock("../../jobs/scheduled/BirthdayJob", () => ({ default: {} }));
@@ -109,6 +110,8 @@ vi.mock("../../jobs/scheduled/PermanentTimeOutJob", () => ({ default: {} }));
 vi.mock("../../jobs/scheduled/RandomTagJob", () => ({ default: {} }));
 vi.mock("../../jobs/scheduled/ServerIconJob", () => ({ default: {} }));
 vi.mock("../../jobs/event-driven/ReactJob", () => ({ default: {} }));
+vi.mock("../discord/ReactionHighlights", () => ({ default: {} }));
+vi.mock("../discord/DeletedThreadWatch", () => ({ default: {} }));
 
 const botSettings: Record<string, string[]> = {};
 
@@ -117,7 +120,7 @@ const DiscordState = (await import("../discord/DiscordState.ts")).default;
 const DiscordUtilityService = (await import("../DiscordUtilityService.ts"))
   .default;
 const PrismService = (await import("../PrismService.ts")).default;
-const { extractContentFromMessages } =
+const { extractContentFromMessages, prefetchMessageCaptions } =
   await import("../discord/ConversationExtractor.ts");
 const { buildAndGenerateReply } = await import("../discord/PromptBuilder.ts");
 const { agentTurnRateLimiter } =
@@ -126,6 +129,7 @@ const { AMBIENT_LIMITS, resetAmbientState } =
   await import("../discord/AmbientInterjection.ts");
 const config = (await import("#root/config.ts")).default;
 const { resetTurnSteering } = await import("../discord/TurnSteering.ts");
+const { FAILURE_LINE } = await import("../discord/ReplyQueue.ts");
 
 const BOT_ID = "900000000000000001";
 const AUTHOR_ID = "800000000000000001";
@@ -273,7 +277,7 @@ describe("replyMessage — ambient outcomes", () => {
     expect(DiscordState.typingIntervals[CHANNEL_ID]).toBeUndefined();
   });
 
-  it('an ambient turn that came back empty posts nothing — no "..."', async () => {
+  it("an ambient turn that came back empty posts nothing", async () => {
     resetAmbientState();
     botSettings.CHANNEL_IDS_AMBIENT = [CHANNEL_ID];
     config.LANGUAGE_MODEL_OPENAI_LOW = "gpt-4.1-nano";
@@ -293,14 +297,14 @@ describe("replyMessage — ambient outcomes", () => {
     expect(DiscordState.typingIntervals[CHANNEL_ID]).toBeUndefined();
   });
 
-  it('an addressed turn that came back empty still gets the "..." fallback', async () => {
+  it("an addressed turn that came back empty says that it failed", async () => {
     vi.mocked(buildAndGenerateReply).mockResolvedValue(
       generated({ generatedText: null }) as never,
     );
     const message = fakeMessage();
     await processMessage(client, mongoClients, message as never, "CREATE");
     expect(message.reply).toHaveBeenCalledWith({
-      content: "...",
+      content: FAILURE_LINE,
       allowedMentions: { parse: [], repliedUser: false },
     });
   });
@@ -322,6 +326,191 @@ describe("replyMessage — ambient outcomes", () => {
     expect(vi.mocked(buildAndGenerateReply).mock.calls[0][0]).toMatchObject({
       replyMode: "name",
     });
+  });
+});
+
+describe("the reply queue — whose turn it is", () => {
+  const answered = () =>
+    vi
+      .mocked(buildAndGenerateReply)
+      .mock.calls.map(([{ queuedDatum }]) => queuedDatum.message.id);
+  const ask = (message: ReturnType<typeof fakeMessage>) =>
+    processMessage(client, mongoClients, message as never, "CREATE");
+
+  beforeEach(() => {
+    vi.mocked(buildAndGenerateReply).mockResolvedValue(generated() as never);
+  });
+
+  it("answers whoever asked first, though their history takes longer to fetch", async () => {
+    let arrive: (history: unknown) => void = () => {};
+    vi.mocked(DiscordUtilityService.fetchMessages).mockReturnValueOnce(
+      new Promise((resolve) => {
+        arrive = resolve;
+      }) as never,
+    );
+    const [slow, quick] = [fakeMessage(), fakeMessage()];
+    const asked = [ask(slow), ask(quick)];
+    await asked[1];
+    expect(answered()).toEqual([]);
+    const earlier = fakeMessage();
+    arrive({ reverse: () => new Map([[earlier.id, earlier]]) });
+    await Promise.all(asked);
+    expect(answered()).toEqual([slow.id, quick.id]);
+    const [[{ queuedDatum }]] = vi.mocked(buildAndGenerateReply).mock.calls;
+    expect([...queuedDatum.recentMessages.keys()]).toEqual([
+      earlier.id,
+      slow.id,
+    ]);
+  });
+
+  it.each([
+    [
+      "never comes",
+      () =>
+        vi
+          .mocked(DiscordUtilityService.fetchMessages)
+          .mockReturnValueOnce(new Promise(() => {}) as never),
+    ],
+    [
+      "could not even be asked for",
+      () =>
+        vi.mocked(prefetchMessageCaptions).mockImplementationOnce(() => {
+          throw new Error("no captions");
+        }),
+    ],
+  ])(
+    "answers from the messages at hand when the history %s",
+    async (_, goWrong) => {
+      vi.useFakeTimers();
+      try {
+        goWrong();
+        const [stuck, next] = [fakeMessage(), fakeMessage()];
+        void ask(stuck);
+        void ask(next);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(answered()).toEqual([stuck.id, next.id]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+});
+
+describe("replyMessage — a turn that throws", () => {
+  const PRESENCE_TICK_MS = 4000;
+
+  it("tells whoever asked, lets an edit ask again, and stops the presence and typing", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(extractContentFromMessages).mockRejectedValue(
+        new Error("no history"),
+      );
+      const message = fakeMessage();
+      await processMessage(client, mongoClients, message as never, "CREATE");
+      expect(message.reply).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ content: FAILURE_LINE }),
+      );
+      expect(DiscordState.wasAcceptedForReply(message.id)).toBe(false);
+      expect(DiscordState.typingIntervals[CHANNEL_ID]).toBeUndefined();
+      const pushes = vi.mocked(DiscordUtilityService.setUserActivity).mock;
+      expect(pushes.lastCall?.[1]).not.toContain("Reading");
+      const pushed = pushes.calls.length;
+      await vi.advanceTimersByTimeAsync(PRESENCE_TICK_MS * 2);
+      expect(pushes.calls).toHaveLength(pushed);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says nothing more when the answer was already posted", async () => {
+    vi.mocked(buildAndGenerateReply).mockResolvedValue(generated() as never);
+    vi.mocked(PrismService.extractMemories).mockImplementationOnce(() => {
+      throw new Error("Prism is down");
+    });
+    const message = fakeMessage();
+    await processMessage(client, mongoClients, message as never, "CREATE");
+    expect(DiscordUtilityService.sendMessageInChunks).toHaveBeenCalledOnce();
+    expect(message.reply).not.toHaveBeenCalled();
+    expect(DiscordState.wasAcceptedForReply(message.id)).toBe(true);
+  });
+
+  /** How often the asker is written to when Discord refuses the reply. */
+  async function linesAfterRefusal(code: number): Promise<number> {
+    vi.mocked(buildAndGenerateReply).mockResolvedValue(generated() as never);
+    vi.mocked(DiscordUtilityService.sendMessageInChunks).mockRejectedValueOnce(
+      Object.assign(new Error("refused"), { code }),
+    );
+    const message = fakeMessage();
+    await processMessage(client, mongoClients, message as never, "CREATE");
+    expect(DiscordState.typingIntervals[CHANNEL_ID]).toBeUndefined();
+    return message.reply.mock.calls.length;
+  }
+
+  it("tells whoever asked that a reply Discord refused is not coming", async () => {
+    expect(await linesAfterRefusal(50013)).toBe(1);
+  });
+
+  it("says nothing when the message it answers is gone", async () => {
+    expect(await linesAfterRefusal(10008)).toBe(0);
+  });
+
+  it("goes on to the next message", async () => {
+    const first = fakeMessage();
+    const next = fakeMessage();
+    DiscordState.queuedData.push({
+      message: first as never,
+      recentMessages: new Map([[first.id, first]]) as never,
+      actionType: "CREATE",
+      replyMode: "name",
+    });
+    vi.mocked(buildAndGenerateReply)
+      .mockRejectedValueOnce(new Error("broken"))
+      .mockResolvedValue(generated() as never);
+    await processMessage(client, mongoClients, next as never, "CREATE");
+    expect(DiscordUtilityService.sendMessageInChunks).toHaveBeenCalledOnce();
+  });
+});
+
+describe("replyMessage — the record of an answer", () => {
+  const spent = {
+    model: "some-model",
+    provider: "some-provider",
+    usage: { inputTokens: 1200, outputTokens: 30 },
+    estimatedCost: 0.004,
+  };
+
+  it("keeps the model, tokens and cost of the turn", async () => {
+    vi.mocked(buildAndGenerateReply).mockResolvedValue(
+      generated({ spent }) as never,
+    );
+    const message = fakeMessage();
+    await processMessage(client, mongoClients, message as never, "CREATE");
+    expect(insertOne).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        messageId: message.id,
+        models: "some-model",
+        provider: "some-provider",
+        usage: spent.usage,
+        costDollars: 0.004,
+      }),
+    );
+  });
+
+  it("never holds up the queue, and its failure costs nobody an answer", async () => {
+    vi.mocked(buildAndGenerateReply).mockResolvedValue(generated() as never);
+    insertOne.mockReturnValueOnce(new Promise(() => {}));
+    await processMessage(
+      client,
+      mongoClients,
+      fakeMessage() as never,
+      "CREATE",
+    );
+    expect(DiscordState.isProcessingQueue).toBe(false);
+
+    insertOne.mockRejectedValueOnce(new Error("mongo is down"));
+    const message = fakeMessage();
+    await processMessage(client, mongoClients, message as never, "CREATE");
+    expect(message.reply).not.toHaveBeenCalled();
   });
 });
 
@@ -382,13 +571,11 @@ describe("replyMessage — follow-ups folded into the turn", () => {
       if (boundary) {
         steering.observe({ type: "turn_input", id: "input-1", boundary });
       }
-      if (outcome === "replied") steering.modelReplied = true;
+      if (outcome === "replied") steering.conclude(false);
       if (outcome === "abandoned") DiscordState.markCancelled(trigger!.id);
       steering.close();
       return generated(
-        outcome === "replied"
-          ? {}
-          : { generatedText: outcome === "failed" ? "..." : null },
+        outcome === "replied" ? {} : { generatedText: null },
       ) as never;
     });
     vi.mocked(buildAndGenerateReply).mockResolvedValue(generated() as never);
@@ -447,6 +634,54 @@ describe("replyMessage — follow-ups folded into the turn", () => {
         ).queuedDatum.message.id,
       ).toBe(followUp.id);
     }
+  });
+
+  it("two handed back, the first one's preparation never ends: both are answered, in turn", async () => {
+    vi.useFakeTimers();
+    try {
+      const [first, second] = [fakeMessage(), fakeMessage()];
+      vi.mocked(PrismService.postAgentInput)
+        .mockResolvedValueOnce("input-1")
+        .mockResolvedValueOnce("input-2");
+      vi.mocked(buildAndGenerateReply).mockResolvedValue(generated() as never);
+      vi.mocked(buildAndGenerateReply).mockImplementationOnce(async (input) => {
+        const { steering } = input as { steering?: Steering };
+        steering!.observe({ type: "user_message", conversationId: "conv-1" });
+        for (const followUp of [first, second]) {
+          const asked = followUp as never;
+          await processMessage(client, mongoClients, asked, "CREATE");
+        }
+        vi.mocked(DiscordUtilityService.fetchMessages).mockReturnValueOnce(
+          new Promise(() => {}),
+        );
+        return generated({ generatedText: null }) as never;
+      });
+      const trigger = fakeMessage() as never;
+      void processMessage(client, mongoClients, trigger, "CREATE");
+      await vi.advanceTimersByTimeAsync(0);
+      // Its place is behind the first one, not behind the first's answer.
+      expect(DiscordState.queuedData.map(({ message }) => message.id)).toEqual([
+        second.id,
+      ]);
+      await vi.advanceTimersByTimeAsync(30_000);
+      const answered = vi
+        .mocked(buildAndGenerateReply)
+        .mock.calls.map(([{ queuedDatum }]) => queuedDatum.message.id);
+      expect(answered.slice(1)).toEqual([first.id, second.id]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("nothing left to say to anyone still asking: posts nothing, not even that it failed", async () => {
+    vi.mocked(buildAndGenerateReply).mockResolvedValue(
+      generated({ generatedText: null, passed: true }) as never,
+    );
+    const trigger = fakeMessage();
+    await processMessage(client, mongoClients, trigger as never, "CREATE");
+    expect(buildAndGenerateReply).toHaveBeenCalledOnce();
+    expect(trigger.reply).not.toHaveBeenCalled();
+    expect(DiscordUtilityService.sendMessageInChunks).not.toHaveBeenCalled();
   });
 
   it("an ambient turn takes no follow-ups", async () => {

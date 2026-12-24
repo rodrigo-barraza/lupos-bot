@@ -4,7 +4,8 @@
 // Lupos used to answer only @-mentions, so a reply to one of his own
 // messages with the ping switched off, or a plain "lupos, what do you
 // think?", went unanswered. A message is addressed to him when it:
-//   - @-mentions him (message.mentions.has — unchanged semantics);
+//   - @-mentions him, by his own name or his own bot role (mentionsBot);
+//     @everyone, @here and a role he shares with others are for the room;
 //   - replies to one of his messages, ping on OR off. discord.js's
 //     mentions.has() counts the replied-to author only when the ping is
 //     on (MessageMentions.has requires them in mentions.users, which
@@ -271,6 +272,25 @@ export async function repliesToUser(
 }
 
 /**
+ * Whether the message @-mentions the bot itself: its user, a pinging
+ * reply to it, or the managed role Discord made for it alone (typing its
+ * name offers both). @everyone, @here and any other role call on a crowd
+ * it happens to be in.
+ */
+export function mentionsBot(
+  message: Pick<Message, "mentions">,
+  botUser: User,
+): boolean {
+  const { mentions } = message;
+  if (mentions.has(botUser, { ignoreEveryone: true, ignoreRoles: true })) {
+    return true;
+  }
+  return (
+    mentions.roles?.some((role) => role.tags?.botId === botUser.id) ?? false
+  );
+}
+
+/**
  * How (if at all) a guild message addresses Lupos: "mention", "reply"
  * or "name", checked in that order; null when it doesn't.
  */
@@ -278,7 +298,7 @@ export async function resolveAddressing(
   message: Message,
   botUser: User,
 ): Promise<AddressingMode | null> {
-  if (message.mentions.has(botUser)) return "mention";
+  if (mentionsBot(message, botUser)) return "mention";
   if (await repliesToUser(message, botUser.id)) return "reply";
   if (isAddressedByName(message.content)) return "name";
   return null;

@@ -65,8 +65,8 @@ describe("collectMessageBodyParts — non-image attachments", () => {
     ]);
   });
 
-  it("classifies video and audio, and skips images (captioned path owns them)", async () => {
-    const { attachments } = await collectMessageBodyParts(
+  it("classifies video and audio, and still shows a picture that has no caption", async () => {
+    const { attachments, messageImageUrls } = await collectMessageBodyParts(
       fakeMessage([
         {
           contentType: "video/mp4",
@@ -89,13 +89,37 @@ describe("collectMessageBodyParts — non-image attachments", () => {
       null as never,
     );
 
+    const picture = "https://cdn.discordapp.com/attachments/1/2/pic.png";
     expect(attachments.map((attachment) => attachment.kind)).toEqual([
+      "image",
       "video",
       "audio",
     ]);
-    expect(attachments[0].url).toBe(
+    expect(attachments[0]).toEqual({
+      kind: "image",
+      description: "pic.png",
+      url: picture,
+    });
+    expect(attachments[1].url).toBe(
       "https://cdn.discordapp.com/attachments/1/2/clip.mp4",
     );
+    expect(messageImageUrls).toEqual([picture]);
+  });
+
+  it("keeps the line of a picture that could not be opened, but does not show it", async () => {
+    const url = "https://cdn.discordapp.com/attachments/1/2/gone.png";
+    const { attachments, messageImageUrls } = await collectMessageBodyParts(
+      fakeMessage([{ contentType: "image/png", url, name: "gone.png" }]),
+      emptyCollections.transcriptions,
+      new Map([
+        ["msg-1", new Map([[url, { url, outcome: "unreadable" }]])],
+      ]) as never,
+      null as never,
+    );
+    expect(attachments).toEqual([
+      { kind: "image", description: "gone.png", url },
+    ]);
+    expect(messageImageUrls).toEqual([]);
   });
 
   it("treats a missing contentType as a file", async () => {

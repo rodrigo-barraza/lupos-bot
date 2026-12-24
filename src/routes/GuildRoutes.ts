@@ -24,12 +24,14 @@ import type {
   MessageReaction,
   Guild,
 } from "discord.js";
+import type { MongoClient } from "mongodb";
 
 import DiscordWrapper, {
   hasGatewayIntent,
 } from "#root/wrappers/DiscordWrapper.ts";
 import config from "#root/config.ts";
 import utilities from "#root/utilities.ts";
+import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 import DmCampaignService from "#root/services/DmCampaignService.ts";
 import PrismService from "#root/services/PrismService.ts";
 import {
@@ -45,14 +47,35 @@ import {
   resolveAvatarState,
   AVATAR_KEYS,
 } from "#root/formatters/AvatarStateFormatter.ts";
-import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
-import { MILLISECONDS_PER_DAY } from "@rodrigo-barraza/utilities-library";
+import { COUNTED_MESSAGES } from "#root/constants/QueryFilters.ts";
 import {
   getMongoDb,
-  getServerAgeYears,
-  computeStartDate,
-  formatTimePeriod,
+  resolveLookback,
 } from "#root/commands/utility/commandUtils.ts";
+import type {
+  DefaultPeriod,
+  ResolvedPeriod,
+} from "#root/commands/utility/commandUtils.ts";
+import {
+  positiveWholeNumber,
+  readLookback,
+} from "#root/routes/queryNumbers.ts";
+import {
+  DAYS,
+  averagedHours,
+  countArchivedMessages,
+  countByAuthor,
+  countByChannel,
+  countMentioners,
+  countMessages,
+  formatTimeBlock,
+  readActivity,
+  summariseActivity,
+  summariseAuthors,
+} from "#root/services/discord/MessageStats.ts";
+import { reactorsOf } from "#root/services/discord/HighlightCard.ts";
+import { readPresencePanels } from "#root/services/discord/PresencePanels.ts";
+import { WordCounter } from "#root/utilities/WordCounter.ts";
 import {
   luposGetGoldBalance,
   luposGiveGold,
@@ -71,7 +94,9 @@ import type {
 } from "#root/services/discord/AgentActionGuards.ts";
 import {
   computeVisibleChannels,
+  isInView,
   scopeStatsToRequester,
+  viewOfRequester,
 } from "#root/services/discord/ChannelVisibility.ts";
 import {
   checkReactScope,
@@ -141,13 +166,22 @@ interface TransformedGuildMembers {
   presenceNote?: string;
 }
 
+/** Whether the bot is logged in; getClient throws before it is created. */
+function isBotReady(): boolean {
+  try {
+    return DiscordWrapper.getClient("lupos").isReady();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Middleware: reject requests if the Discord client isn't ready yet.
- * Prevents 500s from empty guild cache during the login→ready window.
+ * Prevents 500s from a missing client or an empty guild cache while the
+ * bot starts. Every route below can count on the client.
  */
 router.use((req: Request, res: Response, next: NextFunction) => {
-  const client = DiscordWrapper.getClient("lupos");
-  if (!client?.isReady()) {
+  if (!isBotReady()) {
     res.set("Retry-After", "5");
     return res.status(503).json({ error: "Discord client is not ready yet" });
   }
@@ -174,48 +208,71 @@ function buildAvatarUrl(user: User, member: GuildMember) {
   );
 }
 
+/**
+ * Which channels an answer may name: for a requester (someone talking to
+ * Lupos in Discord) only those they can read, without one all of them.
+ * Null once the request has been refused.
+ */
+async function readableChannels(
+  req: Request,
+  res: Response,
+  guild: Guild,
+): Promise<((channelId: string) => boolean) | null> {
+  const view = await viewOfRequester(guild, req.query.requesterUserId);
+  if (!view.allowed) {
+    res.status(view.status).json({ error: view.error });
+    return null;
+  }
+  return (channelId) => isInView(view.readable, channelId);
+}
+
 // ─── GET /guild/channels ────────────────────────────────────────
 // Returns text channels for a guild, sorted by position.
-// Query: ?guildId=...
+// Query: ?guildId=...&requesterUserId=... (lists only channels they can read)
 
-router.get("/guild/channels", (req: Request, res: Response) => {
-  try {
-    const guildId =
-      (req.query.guildId as string) || config.GUILD_ID_CLOCK_CREW || "";
-    const client = DiscordWrapper.getClient("lupos");
-    const guild = client.guilds.cache.get(guildId);
+router.get(
+  "/guild/channels",
+  asyncHandler(async (req: Request, res: Response) => {
+    try {
+      const guildId =
+        (req.query.guildId as string) || config.GUILD_ID_CLOCK_CREW || "";
+      const client = DiscordWrapper.getClient("lupos");
+      const guild = client.guilds.cache.get(guildId);
 
-    if (!guild) {
-      return res.status(404).json({ error: "Guild not found" });
+      if (!guild) {
+        return res.status(404).json({ error: "Guild not found" });
+      }
+      const isReadable = await readableChannels(req, res, guild);
+      if (!isReadable) return;
+
+      const channels = guild.channels.cache
+        .filter((ch) => ch.type === ChannelType.GuildText && isReadable(ch.id))
+        .sort(
+          (a, b) => (a as GuildChannel).position - (b as GuildChannel).position,
+        )
+        .map((ch) => ({
+          id: ch.id,
+          name: ch.name,
+          topic: "topic" in ch ? (ch as TextChannel).topic || null : null,
+          parentId: ch.parentId || null,
+          parentName: ch.parent?.name || null,
+          position: (ch as GuildChannel).position,
+        }));
+
+      res.json({
+        guildId,
+        guildName: guild.name,
+        guildIcon: guild.iconURL({ extension: "png", size: 128 }),
+        guildBanner: guild.bannerURL({ extension: "png", size: 512 }),
+        guildSplash: guild.splashURL({ extension: "png", size: 512 }),
+        channels,
+      });
+    } catch (error: unknown) {
+      console.error("[guild/channels] Error:", (error as Error).message);
+      res.status(500).json({ error: "Failed to fetch channels" });
     }
-
-    const channels = guild.channels.cache
-      .filter((ch) => ch.type === ChannelType.GuildText)
-      .sort(
-        (a, b) => (a as GuildChannel).position - (b as GuildChannel).position,
-      )
-      .map((ch) => ({
-        id: ch.id,
-        name: ch.name,
-        topic: "topic" in ch ? (ch as TextChannel).topic || null : null,
-        parentId: ch.parentId || null,
-        parentName: ch.parent?.name || null,
-        position: (ch as GuildChannel).position,
-      }));
-
-    res.json({
-      guildId,
-      guildName: guild.name,
-      guildIcon: guild.iconURL({ extension: "png", size: 128 }),
-      guildBanner: guild.bannerURL({ extension: "png", size: 480 }),
-      guildSplash: guild.splashURL({ extension: "png", size: 480 }),
-      channels,
-    });
-  } catch (error: unknown) {
-    console.error("[guild/channels] Error:", (error as Error).message);
-    res.status(500).json({ error: "Failed to fetch channels" });
-  }
-});
+  }),
+);
 
 // ─── GET /guild/members ─────────────────────────────────────────
 // Returns online/idle/dnd members for a guild, grouped by role.
@@ -892,7 +949,7 @@ router.get("/guild/emojis", (req: Request, res: Response) => {
           animated: emoji.animated || false,
           url: emoji.imageURL({
             extension: emoji.animated ? "gif" : "webp",
-            size: 48,
+            size: 64,
           }),
         });
       } catch (emojiErr: unknown) {
@@ -1014,57 +1071,24 @@ router.post(
           return r.emoji.name === emoji && !r.emoji.id;
         },
       );
-
-      if (existingReaction) {
-        const users = await existingReaction.users.fetch();
-        if (users.has(botId)) {
-          return res.status(409).json({ alreadyReacted: true });
-        }
+      const reactors = existingReaction
+        ? await reactorsOf(existingReaction)
+        : [];
+      if (reactors.some((user) => user.id === botId)) {
+        return res.status(409).json({ alreadyReacted: true });
       }
 
       // ── React ───────────────────────────────────────────────────
       await message.react(reactionIdentifier);
 
-      // ── Sync reactions to MongoDB ───────────────────────────────
-      // Re-fetch the message to get the updated reaction cache,
-      // then write the fresh reaction data to the stored document.
-      // This keeps the SSE stream (which reads from MongoDB) in sync.
-      try {
-        const freshMessage = await channel.messages.fetch(messageId);
-        const MongoService = (await import("#root/services/MongoService.ts"))
-          .default;
-        const localMongo = MongoService.getClient("local");
-        if (!localMongo)
-          throw new Error("MongoService: local client not initialized");
-        const db = localMongo.db("lupos");
-        const collection = db.collection("Messages");
-
-        const transformedReactions = freshMessage.reactions.cache.map(
-          (r: MessageReaction) => ({
-            count: r.count,
-            countDetails: {
-              burst: r.countDetails?.burst || 0,
-              normal: r.countDetails?.normal || 0,
-            },
-            emoji: {
-              animated: r.emoji.animated || false,
-              id: r.emoji.id || null,
-              name: r.emoji.name || null,
-            },
-          }),
-        );
-
-        await collection.updateOne(
-          { id: messageId },
-          { $set: { reactions: transformedReactions } },
-        );
-      } catch (syncErr: unknown) {
-        // Non-critical — the reaction was added on Discord, MongoDB sync can lag
-        console.warn(
-          "[guild/react] MongoDB sync failed:",
-          (syncErr as Error).message,
-        );
-      }
+      // discord.js has added it to `message`; the archive's copy follows,
+      // for the SSE stream that reads it.
+      const { default: MongoService } =
+        await import("#root/services/MongoService.ts");
+      await DiscordUtilityService.syncReactionsToMongo(
+        message,
+        MongoService.getClient("local") as MongoClient,
+      );
 
       res.json({ success: true });
     } catch (error: unknown) {
@@ -1338,13 +1362,10 @@ router.get(
             }
           }
 
-          const msgCount = await db
-            .collection("Messages")
-            .estimatedDocumentCount()
-            .catch(() => 0);
-
           database = {
-            totalMessages: msgCount,
+            totalMessages: await countArchivedMessages(
+              db.collection("Messages"),
+            ),
             totalUniqueUsers: memberCount,
           };
         } catch (dbErr: unknown) {
@@ -1355,64 +1376,11 @@ router.get(
         }
       }
 
-      // 3. Top Games — names and play counts only
-      let topGames: { name: string; players: number }[] = [];
-      if (db) {
-        try {
-          const rawGames = await db
-            .collection("GameActivity")
-            .find({}, { projection: { _id: 0, name: 1, count: 1 } })
-            .sort({ count: -1 })
-            .limit(10)
-            .toArray();
-          topGames = rawGames.map((game) => ({
-            name: (game.name as string) || "Unknown",
-            players: (game.count as number) || 0,
-          }));
-        } catch (gameErr: unknown) {
-          console.warn(
-            "[bot/stats] Failed to fetch game activity:",
-            (gameErr as Error).message,
-          );
-        }
-      }
+      // 3. Top games and active streamers — empty while Discord withholds
+      // presence, which the notice says.
+      const panels = await readPresencePanels(client, db);
 
-      // 4. Active Streamers — names only
-      let activeStreamers: string[] = [];
-      if (db) {
-        try {
-          const rawStreamers = await db
-            .collection("ActiveStreamers")
-            .find(
-              { isStreaming: true },
-              {
-                projection: {
-                  _id: 0,
-                  userName: 1,
-                  username: 1,
-                  displayName: 1,
-                },
-              },
-            )
-            .toArray();
-          activeStreamers = rawStreamers
-            .map(
-              (streamer) =>
-                (streamer.displayName as string) ||
-                (streamer.userName as string) ||
-                (streamer.username as string) ||
-                "",
-            )
-            .filter((name) => name && name !== "Unknown");
-        } catch (streamErr: unknown) {
-          console.warn(
-            "[bot/stats] Failed to fetch active streamers:",
-            (streamErr as Error).message,
-          );
-        }
-      }
-
-      // 5. Compact Discord summary
+      // 4. Compact Discord summary
       const uptimeMilliseconds = client?.uptime || 0;
       const uptimeHours = Math.floor(uptimeMilliseconds / 3_600_000);
       const uptimeMinutes = Math.floor(
@@ -1431,8 +1399,8 @@ router.get(
         somaticLabels,
         avatar,
         database,
-        topGames,
-        activeStreamers,
+        ...panels,
+        ...presenceNotice(client),
         discord,
       });
     } catch (error: unknown) {
@@ -1515,10 +1483,21 @@ router.get("/bot/guilds", (req: Request, res: Response) => {
   }
 });
 
+/** Starts of the last 24 clock hours, oldest first; the last is running. */
+function lastDayHours(now: Date): Date[] {
+  const current = new Date(now);
+  current.setUTCMinutes(0, 0, 0);
+  return Array.from(
+    { length: 24 },
+    (_, index) => new Date(current.getTime() - (23 - index) * 60 * 60 * 1000),
+  );
+}
+
 // ─── GET /bot/activity ────────────────────────────────────────────
-// Returns hourly activity metrics for the past 24 hours.
-// Aggregates: messages replied, image generations, image captions,
-// transcriptions, unique users, and total interactions — bucketed by hour.
+// Returns hourly activity metrics for the last 24 clock hours, the
+// running one included. Aggregates: messages replied, image generations,
+// image captions, transcriptions, unique users (Discord accounts Lupos
+// replied to), and total interactions — bucketed by hour.
 router.get(
   "/bot/activity",
   asyncHandler(async (req: Request, res: Response) => {
@@ -1532,15 +1511,13 @@ router.get(
 
       const db = localMongo.db("lupos");
       const prismDb = localMongo.db("prism");
-      const now = new Date();
-      const twentyFourHoursAgo = new Date(now.getTime() - MILLISECONDS_PER_DAY);
+      const hourStarts = lastDayHours(new Date());
+      const [since] = hourStarts;
 
       // MetricsMessageGeneration uses MongoDB ObjectId for timestamps
-      // (no explicit createdAt field), so we filter by _id >= ObjectId(24h ago)
+      // (no explicit createdAt field), so we filter by _id >= ObjectId(since)
       const { ObjectId } = await import("mongodb");
-      const cutoffObjectId = ObjectId.createFromTime(
-        Math.floor(twentyFourHoursAgo.getTime() / 1000),
-      );
+      const cutoffObjectId = ObjectId.createFromTime(since.getTime() / 1000);
 
       // 1. Message reply activity + unique users per hour (MetricsMessageGeneration)
       const messageActivity = (await db
@@ -1559,24 +1536,18 @@ router.get(
               uniqueUserIds: { $addToSet: "$userId" },
             },
           },
-          {
-            $project: {
-              count: 1,
-              uniqueUsers: { $size: "$uniqueUserIds" },
-            },
-          },
         ])
         .toArray()) as unknown as {
         _id: string;
         count: number;
-        uniqueUserIds?: string[];
+        uniqueUserIds: string[];
       }[];
 
       // 2. Audio transcription activity
       const transcriptionActivity = (await db
         .collection("AudioTranscriptions")
         .aggregate([
-          { $match: { createdAt: { $gte: twentyFourHoursAgo } } },
+          { $match: { createdAt: { $gte: since } } },
           {
             $group: {
               _id: {
@@ -1596,7 +1567,7 @@ router.get(
       const imageCaptionActivity = (await db
         .collection("ImageCaptions")
         .aggregate([
-          { $match: { createdAt: { $gte: twentyFourHoursAgo } } },
+          { $match: { createdAt: { $gte: since } } },
           {
             $group: {
               _id: {
@@ -1612,7 +1583,7 @@ router.get(
         ])
         .toArray()) as unknown as { _id: string; count: number }[];
 
-      // 4. Image generation activity + unique IPs per hour (Prism requests for lupos)
+      // 4. Image generation activity (Prism requests for lupos)
       const imageGenActivity = (await prismDb
         .collection(COLLECTIONS.requests)
         .aggregate([
@@ -1621,7 +1592,7 @@ router.get(
               project: "lupos",
               "modalities.imageOut": true,
               success: true,
-              timestamp: { $gte: twentyFourHoursAgo.toISOString() },
+              timestamp: { $gte: since.toISOString() },
             },
           },
           {
@@ -1639,68 +1610,10 @@ router.get(
         ])
         .toArray()) as unknown as { _id: string; count: number }[];
 
-      // 5. Unique users — union of Discord userIds + client IPs (pseudo-users)
-      //    Discord userIds come from MetricsMessageGeneration (already aggregated above).
-      //    Client IPs come from prism requests for the lupos project.
-      //    Prefixing prevents namespace collisions (uid:123 vs ip:1.2.3.4).
-
-      // 5a. Unique client IPs per hour from prism requests (all lupos API interactions)
-      const prismUniqueIps = (await prismDb
-        .collection(COLLECTIONS.requests)
-        .aggregate([
-          {
-            $match: {
-              project: "lupos",
-              success: true,
-              clientIp: { $ne: null },
-              timestamp: { $gte: twentyFourHoursAgo.toISOString() },
-            },
-          },
-          {
-            $group: {
-              _id: {
-                $dateToString: {
-                  format: "%Y-%m-%dT%H:00:00",
-                  date: { $dateFromString: { dateString: "$timestamp" } },
-                },
-              },
-              uniqueIps: { $addToSet: "$clientIp" },
-            },
-          },
-          { $sort: { _id: 1 } },
-        ])
-        .toArray()) as unknown as { _id: string; uniqueIps: string[] }[];
-      const prismIpMap = new Map<string, string[]>(
-        prismUniqueIps.map((r: { _id: string; uniqueIps: string[] }) => [
-          r._id,
-          r.uniqueIps,
-        ]),
-      );
-
-      // 5b. Total 24h unique users (union of Discord userIds + client IPs)
-      const totalUniqueUserIds = await db
-        .collection("MetricsMessageGeneration")
-        .distinct("userId", { _id: { $gte: cutoffObjectId } });
-      const totalUniqueIps = await prismDb
-        .collection(COLLECTIONS.requests)
-        .distinct("clientIp", {
-          project: "lupos",
-          success: true,
-          clientIp: { $ne: null },
-          timestamp: { $gte: twentyFourHoursAgo.toISOString() },
-        });
-      // Merge into a single deduplicated set using namespace prefixes
-      const totalUniqueSet = new Set<string>();
-      for (const uid of totalUniqueUserIds) totalUniqueSet.add(`uid:${uid}`);
-      for (const ip of totalUniqueIps) totalUniqueSet.add(`ip:${ip}`);
-
       // ── Build 24-hour timeline buckets ──────────────────────────
-      const hours: string[] = [];
-      for (let i = 23; i >= 0; i--) {
-        const hourTimestamp = new Date(now.getTime() - i * 60 * 60 * 1000);
-        hourTimestamp.setMinutes(0, 0, 0);
-        hours.push(hourTimestamp.toISOString().slice(0, 13) + ":00:00");
-      }
+      const hours = hourStarts.map(
+        (hourStart) => hourStart.toISOString().slice(0, 13) + ":00:00",
+      );
 
       // ── Transform aggregation results into fast lookup Maps ─────
       const messageMap = new Map<string, number>(
@@ -1728,22 +1641,10 @@ router.get(
         ]),
       );
 
-      // ── Per-hour unique users: merge Discord userIds + Prism IPs ─
-      const msgUserMap = new Map<string, string[]>(
-        messageActivity.map(
-          (r: { _id: string; count: number; uniqueUserIds?: string[] }) => [
-            r._id,
-            (r.uniqueUserIds || []).map((id: string) => `uid:${id}`),
-          ],
-        ),
+      const accountsByHour = new Map<string, string[]>(
+        messageActivity.map((r) => [r._id, r.uniqueUserIds.filter(Boolean)]),
       );
-      const uniqueUsersMap = new Map<string, number>();
-      for (const hour of hours) {
-        const merged = new Set<string>();
-        for (const uid of msgUserMap.get(hour) || []) merged.add(uid);
-        for (const ip of prismIpMap.get(hour) || []) merged.add(`ip:${ip}`);
-        uniqueUsersMap.set(hour, merged.size);
-      }
+      const accountsAt = (hour: string) => accountsByHour.get(hour) ?? [];
 
       const timeline = hours.map((hour: string) => ({
         hour,
@@ -1751,7 +1652,7 @@ router.get(
         transcriptions: transcriptionMap.get(hour) || 0,
         imageCaptions: imageCaptionMap.get(hour) || 0,
         imageGenerations: imageGenMap.get(hour) || 0,
-        uniqueUsers: uniqueUsersMap.get(hour) || 0,
+        uniqueUsers: accountsAt(hour).length,
         total:
           (messageMap.get(hour) || 0) +
           (transcriptionMap.get(hour) || 0) +
@@ -1768,7 +1669,7 @@ router.get(
           (sum, h) => sum + h.imageGenerations,
           0,
         ),
-        uniqueUsers: totalUniqueUserIds.length,
+        uniqueUsers: new Set(hours.flatMap(accountsAt)).size,
         total: timeline.reduce((sum, h) => sum + h.total, 0),
       };
 
@@ -1787,184 +1688,83 @@ router.get(
   }),
 );
 
+/** The guild, window and archive condition a stats request asks for. */
+interface StatsRequest {
+  guild: Guild;
+  period: ResolvedPeriod;
+  /** The messages to count: in that guild and window, in readable channels. */
+  match: Record<string, unknown>;
+}
+
+/**
+ * Reads ?guildId&years&months&days&channelId&requesterUserId, the same way
+ * for every stats route. With a requester, only channels they can read are
+ * counted (tools-service cannot filter an aggregate after the fact). Null
+ * once the request has been refused.
+ */
+async function readStatsRequest(
+  req: Request,
+  res: Response,
+  defaultPeriod?: DefaultPeriod,
+): Promise<StatsRequest | null> {
+  const guildId =
+    (req.query.guildId as string) || config.GUILD_ID_CLOCK_CREW || "";
+  const guild = DiscordWrapper.getClient("lupos").guilds.cache.get(guildId);
+  if (!guild) {
+    res.status(404).json({ error: "Guild not found" });
+    return null;
+  }
+  const channelScope = await scopeStatsToRequester(
+    guild,
+    req.query.requesterUserId,
+    req.query.channelId as string | undefined,
+  );
+  if (!channelScope.allowed) {
+    res.status(channelScope.status).json({ error: channelScope.error });
+    return null;
+  }
+  const lookback = readLookback(req.query);
+  const period = resolveLookback(lookback, guild, defaultPeriod);
+  const match = {
+    ...COUNTED_MESSAGES,
+    guildId,
+    createdTimestamp: { $gte: period.unixStartDate },
+    ...channelScope.filter,
+  };
+  return { guild, period, match };
+}
+
 // ─── GET /guild/heatmap ──────────────────────────────────────────
 // Returns activity heatmap by day/hour for a user.
 // Query: ?guildId=...&userId=...&channelId=...&years=...&months=...&days=...
 //        &requesterUserId=... (counts only channels the requester can read)
+// `actualDays` is what averagePerHour is taken over (see averagedHours).
 router.get(
   "/guild/heatmap",
   asyncHandler(async (req: Request, res: Response) => {
-    const guildId =
-      (req.query.guildId as string) || config.GUILD_ID_CLOCK_CREW || "";
     const userId = req.query.userId as string;
-    const channelId = req.query.channelId as string;
-    let years = req.query.years ? parseInt(req.query.years as string, 10) : 0;
-    const months = req.query.months
-      ? parseInt(req.query.months as string, 10)
-      : 0;
-    const days = req.query.days ? parseInt(req.query.days as string, 10) : 0;
-
     if (!userId) {
       return res.status(400).json({ error: "userId is required" });
     }
-
-    const client = DiscordWrapper.getClient("lupos");
-    const guild = client.guilds.cache.get(guildId);
-    if (!guild) {
-      return res.status(404).json({ error: "Guild not found" });
-    }
-
-    if (years === 0 && months === 0 && days === 0) {
-      years = getServerAgeYears(guild) + 1;
-    }
-
-    const now = new Date();
-    const { startDate, unixStartDate } = computeStartDate(years, months, days);
-    const actualDays = Math.ceil(
-      (now.getTime() - startDate.getTime()) / MILLISECONDS_PER_DAY,
-    );
-
-    const matchQuery: Record<string, unknown> = {
-      ...EXCLUDE_SOFT_DELETED,
-      createdTimestamp: { $gte: unixStartDate },
-      guildId,
-      "author.id": userId,
-      "author.bot": { $ne: true },
-    };
-
-    // With a requester, count only channels they can read (tools-service
-    // cannot filter an aggregate after the fact).
-    const channelScope = await scopeStatsToRequester(
-      guild,
-      req.query.requesterUserId,
-      channelId,
-    );
-    if (!channelScope.allowed) {
-      return res
-        .status(channelScope.status)
-        .json({ error: channelScope.error });
-    }
-    if (channelScope.channelFilter) {
-      matchQuery.channelId = channelScope.channelFilter;
-    }
+    const request = await readStatsRequest(req, res);
+    if (!request) return;
+    const { guild, period, match } = request;
 
     try {
-      const database = getMongoDb();
-      const messagesCollection = database.collection("Messages");
+      const cells = await readActivity(getMongoDb().collection("Messages"), {
+        ...match,
+        "author.id": userId,
+      });
+      const activity = summariseActivity(cells);
+      const member = await fetchMember(guild, userId);
+      const hours = averagedHours(
+        period,
+        member?.joinedTimestamp,
+        activity.firstTimestamp,
+      );
+      const actualDays = Math.max(1, Math.round(hours / 24));
 
-      const [hourlyResult] = await messagesCollection
-        .aggregate([
-          { $match: matchQuery },
-          {
-            $project: {
-              date: { $toDate: "$createdTimestamp" },
-            },
-          },
-          {
-            $group: {
-              _id: {
-                // $dayOfWeek is 1 (Sunday) … 7 (Saturday); remap to
-                // 0 (Monday) … 6 (Sunday) to match the DAYS label array.
-                dayOfWeek: {
-                  $mod: [
-                    {
-                      $add: [
-                        {
-                          $dayOfWeek: {
-                            date: "$date",
-                            timezone: "America/Los_Angeles",
-                          },
-                        },
-                        5,
-                      ],
-                    },
-                    7,
-                  ],
-                },
-                hour: {
-                  $hour: { date: "$date", timezone: "America/Los_Angeles" },
-                },
-                minute: {
-                  $minute: { date: "$date", timezone: "America/Los_Angeles" },
-                },
-              },
-              count: { $sum: 1 },
-            },
-          },
-          {
-            $project: {
-              dayOfWeek: "$_id.dayOfWeek",
-              block: {
-                $add: [
-                  { $multiply: ["$_id.hour", 2] },
-                  { $cond: [{ $gte: ["$_id.minute", 30] }, 1, 0] },
-                ],
-              },
-              count: 1,
-            },
-          },
-          {
-            $group: {
-              _id: {
-                dayOfWeek: "$dayOfWeek",
-                block: "$block",
-              },
-              count: { $sum: "$count" },
-            },
-          },
-          {
-            $group: {
-              _id: null,
-              messages: {
-                $push: {
-                  day: "$_id.dayOfWeek",
-                  block: "$_id.block",
-                  count: "$count",
-                },
-              },
-              totalMessages: { $sum: "$count" },
-            },
-          },
-        ])
-        .toArray();
-
-      const [monthlyResult] = await messagesCollection
-        .aggregate([
-          { $match: matchQuery },
-          {
-            $project: {
-              date: { $toDate: "$createdTimestamp" },
-            },
-          },
-          {
-            $group: {
-              _id: {
-                year: {
-                  $year: { date: "$date", timezone: "America/Los_Angeles" },
-                },
-                month: {
-                  $month: { date: "$date", timezone: "America/Los_Angeles" },
-                },
-              },
-              count: { $sum: 1 },
-            },
-          },
-          {
-            $group: {
-              _id: null,
-              messages: {
-                $push: {
-                  year: "$_id.year",
-                  month: "$_id.month",
-                  count: "$count",
-                },
-              },
-            },
-          },
-        ])
-        .toArray();
-
-      if (!hourlyResult || hourlyResult.totalMessages === 0) {
+      if (activity.totalMessages === 0) {
         return res.json({
           totalMessages: 0,
           actualDays,
@@ -1974,71 +1774,23 @@ router.get(
         });
       }
 
-      const hourlyMessages = hourlyResult.messages as HourlyMessageEntry[];
-      const totalMessages = hourlyResult.totalMessages as number;
-      const monthlyMessages = (monthlyResult?.messages ||
-        []) as MonthlyMessageEntry[];
-
-      const heatmapData = Array(7)
-        .fill(null)
-        .map(() => Array<number>(48).fill(0));
-
-      hourlyMessages.forEach((message) => {
-        heatmapData[message.day][message.block] = message.count;
-      });
-
-      let maxCount = 0;
-      let peakDay = 0;
-      let peakBlock = 0;
-
-      heatmapData.forEach((dayData, dayIndex) => {
-        dayData.forEach((count, blockIndex) => {
-          if (count > maxCount) {
-            maxCount = count;
-            peakDay = dayIndex;
-            peakBlock = blockIndex;
-          }
-        });
-      });
-
-      const averagePerHour =
-        actualDays > 0
-          ? (totalMessages / (actualDays * 24)).toFixed(2)
-          : "0.00";
-
-      const dayCounts = heatmapData.map((dayData) =>
-        dayData.reduce((sum, count) => sum + count, 0),
-      );
-      const maxDayIndex = dayCounts.indexOf(Math.max(...dayCounts));
-      const mostActiveDay = `${DAYS[maxDayIndex]} (${dayCounts[maxDayIndex]} messages)`;
-
-      const blockCounts = Array<number>(48).fill(0);
-      heatmapData.forEach((dayData) => {
-        dayData.forEach((count, blockIndex) => {
-          blockCounts[blockIndex] += count;
-        });
-      });
-      const topActiveTimes = blockCounts
-        .map((count, blockIndex) => ({ blockIndex, count }))
-        .sort((a, b) => b.count - a.count)
-        .slice(0, 3)
-        .map((item) => `${formatTimeBlock(item.blockIndex)} (${item.count})`)
-        .join(", ");
-
+      const { totalMessages, peak, mostActiveDay } = activity;
       res.json({
         totalMessages,
         actualDays,
-        averagePerHour,
-        mostActiveDay,
-        mostActiveTimes: topActiveTimes,
+        averagePerHour: (totalMessages / hours).toFixed(2),
+        mostActiveDay: `${DAYS[mostActiveDay.index]} (${countMessages(mostActiveDay.count)})`,
+        mostActiveTimes: activity.mostActiveBlocks
+          .map(({ block, count }) => `${formatTimeBlock(block)} (${count})`)
+          .join(", "),
         peakActivity: {
-          day: DAYS[peakDay],
-          time: formatTimeBlock(peakBlock),
-          count: maxCount,
+          day: DAYS[peak.day],
+          time: formatTimeBlock(peak.block),
+          count: peak.count,
         },
-        hourlyMessages,
-        monthlyMessages,
-        heatmapData,
+        hourlyMessages: activity.hourlyMessages,
+        monthlyMessages: activity.monthlyMessages,
+        heatmapData: activity.heatmapData,
       });
     } catch (error: unknown) {
       console.error("[guild/heatmap] Error:", (error as Error).message);
@@ -2048,151 +1800,45 @@ router.get(
 );
 
 // ─── GET /guild/mentions ─────────────────────────────────────────
-// Shows top 5 users who have mentioned a specific user.
+// Shows top 10 users who have mentioned a specific user.
 // Query: ?guildId=...&userId=...&years=...&months=...&days=...&channelId=...
 //        &requesterUserId=... (counts only channels the requester can read)
 router.get(
   "/guild/mentions",
   asyncHandler(async (req: Request, res: Response) => {
-    const guildId =
-      (req.query.guildId as string) || config.GUILD_ID_CLOCK_CREW || "";
     const userId = req.query.userId as string;
-    const channelId = req.query.channelId as string;
-    let years = req.query.years ? parseInt(req.query.years as string, 10) : 0;
-    const months = req.query.months
-      ? parseInt(req.query.months as string, 10)
-      : 0;
-    const days = req.query.days ? parseInt(req.query.days as string, 10) : 0;
-
     if (!userId) {
       return res
         .status(400)
         .json({ error: "userId query parameter is required" });
     }
-
-    const client = DiscordWrapper.getClient("lupos");
-    const guild = client.guilds.cache.get(guildId);
-    if (!guild) {
-      return res.status(404).json({ error: "Guild not found" });
-    }
-
-    if (years === 0 && months === 0 && days === 0) {
-      years = getServerAgeYears(guild);
-    }
-
-    const { unixStartDate } = computeStartDate(years, months, days);
-
-    const matchQuery: Record<string, unknown> = {
-      ...EXCLUDE_SOFT_DELETED,
-      createdTimestamp: { $gte: unixStartDate },
-      guildId,
-      "mentions.users": {
-        $elemMatch: { id: userId },
-      },
-    };
-
-    // With a requester, count only channels they can read (tools-service
-    // cannot filter an aggregate after the fact).
-    const channelScope = await scopeStatsToRequester(
-      guild,
-      req.query.requesterUserId,
-      channelId,
-    );
-    if (!channelScope.allowed) {
-      return res
-        .status(channelScope.status)
-        .json({ error: channelScope.error });
-    }
-    if (channelScope.channelFilter) {
-      matchQuery.channelId = channelScope.channelFilter;
-    }
+    const request = await readStatsRequest(req, res);
+    if (!request) return;
 
     try {
-      const database = getMongoDb();
-      const messagesCollection = database.collection("Messages");
-
-      const [result] = await messagesCollection
-        .aggregate([
-          { $match: matchQuery },
-          {
-            $facet: {
-              topMentioners: [
-                {
-                  $match: {
-                    "author.bot": { $ne: true },
-                    "author.id": { $ne: userId },
-                  },
-                },
-                {
-                  $group: {
-                    _id: "$author.id",
-                    username: { $first: "$author.username" },
-                    avatar: { $first: "$author.defaultAvatarURL" },
-                    count: { $sum: 1 },
-                  },
-                },
-                { $sort: { count: -1 } },
-                { $limit: 10 },
-              ],
-              stats: [
-                {
-                  $match: {
-                    "author.bot": { $ne: true },
-                  },
-                },
-                {
-                  $group: {
-                    _id: null,
-                    totalMentions: { $sum: 1 },
-                    uniqueMentioners: { $addToSet: "$author.id" },
-                  },
-                },
-                {
-                  $project: {
-                    totalMentions: 1,
-                    uniqueMentioners: { $size: "$uniqueMentioners" },
-                  },
-                },
-              ],
-            },
-          },
-        ])
-        .toArray();
-
-      const topMentioners = (result?.topMentioners || []) as MentionerEntry[];
-      const stats = (result?.stats[0] || {
-        totalMentions: 0,
-        uniqueMentioners: 0,
-      }) as { totalMentions: number; uniqueMentioners: number };
-
-      const averageMentionsPerUser =
-        stats.uniqueMentioners > 0
-          ? (stats.totalMentions / stats.uniqueMentioners).toFixed(1)
-          : "0.0";
-
-      const formattedMentioners = topMentioners.map(
-        (mentionerItem, indexIndex) => {
-          const percentage =
-            stats.totalMentions > 0
-              ? ((mentionerItem.count / stats.totalMentions) * 100).toFixed(1)
-              : "0.0";
-          return {
-            rank: indexIndex + 1,
-            userId: mentionerItem._id,
-            username: mentionerItem.username,
-            count: mentionerItem.count,
-            percentage: parseFloat(percentage),
-          };
-        },
-      );
+      const { mentioners, totalMentions, averagePerMentioner } =
+        await countMentioners(
+          getMongoDb().collection("Messages"),
+          request.match,
+          userId,
+        );
 
       res.json({
         targetUserId: userId,
-        timePeriod: formatTimePeriod(years, months, days),
-        totalMentions: stats.totalMentions,
-        uniqueMentioners: stats.uniqueMentioners,
-        averageMentionsPerUser: parseFloat(averageMentionsPerUser),
-        topMentioners: formattedMentioners,
+        timePeriod: request.period.label,
+        countedAs: "messages that mention the user, or reply to and ping them",
+        totalMentions,
+        uniqueMentioners: mentioners.length,
+        averageMentionsPerUser: parseFloat(averagePerMentioner.toFixed(1)),
+        topMentioners: mentioners.slice(0, 10).map((mentioner, index) => ({
+          rank: index + 1,
+          userId: mentioner._id,
+          username: mentioner.username,
+          count: mentioner.count,
+          percentage: parseFloat(
+            ((mentioner.count / totalMentions) * 100).toFixed(1),
+          ),
+        })),
       });
     } catch (error: unknown) {
       console.error("[guild/mentions] Error:", (error as Error).message);
@@ -2208,93 +1854,27 @@ router.get(
 router.get(
   "/guild/leaderboard",
   asyncHandler(async (req: Request, res: Response) => {
-    const guildId =
-      (req.query.guildId as string) || config.GUILD_ID_CLOCK_CREW || "";
-    const channelId = req.query.channelId as string;
-    const years = req.query.years ? parseInt(req.query.years as string, 10) : 0;
-    const months = req.query.months
-      ? parseInt(req.query.months as string, 10)
-      : 0;
-    let days = req.query.days ? parseInt(req.query.days as string, 10) : 0;
-
-    if (years === 0 && months === 0 && days === 0) {
-      days = 7;
-    }
-
-    const client = DiscordWrapper.getClient("lupos");
-    const guild = client.guilds.cache.get(guildId);
-    if (!guild) {
-      return res.status(404).json({ error: "Guild not found" });
-    }
-
-    const { unixStartDate } = computeStartDate(years, months, days);
-
-    const matchQuery: Record<string, unknown> = {
-      ...EXCLUDE_SOFT_DELETED,
-      createdTimestamp: { $gte: unixStartDate },
-      guildId,
-    };
-
-    // With a requester, count only channels they can read (tools-service
-    // cannot filter an aggregate after the fact).
-    const channelScope = await scopeStatsToRequester(
-      guild,
-      req.query.requesterUserId,
-      channelId,
-    );
-    if (!channelScope.allowed) {
-      return res
-        .status(channelScope.status)
-        .json({ error: channelScope.error });
-    }
-    if (channelScope.channelFilter) {
-      matchQuery.channelId = channelScope.channelFilter;
-    }
+    const request = await readStatsRequest(req, res, { days: 7 });
+    if (!request) return;
 
     try {
-      const database = getMongoDb();
-      const messagesCollection = database.collection("Messages");
-
-      const [totalMessages, allUsers] = await Promise.all([
-        messagesCollection.countDocuments(matchQuery),
-        messagesCollection
-          .aggregate([
-            { $match: { ...matchQuery, "author.bot": { $ne: true } } },
-            {
-              $group: {
-                _id: "$author.id",
-                username: { $first: "$author.username" },
-                count: { $sum: 1 },
-              },
-            },
-            { $sort: { count: -1 } },
-          ])
-          .toArray() as unknown as Promise<LeaderboardUser[]>,
-      ]);
-
-      const totalUsers = allUsers.length;
-      const totalUserMessages = allUsers.reduce(
-        (sum, userItem) => sum + userItem.count,
-        0,
+      const people = await countByAuthor(
+        getMongoDb().collection("Messages"),
+        request.match,
       );
-      const averageMessagesPerUser =
-        totalUsers > 0 ? totalUserMessages / totalUsers : 0;
-
-      const topContributors = allUsers
-        .slice(0, 20)
-        .map((userItem, indexIndex) => ({
-          rank: indexIndex + 1,
-          userId: userItem._id,
-          username: userItem.username,
-          count: userItem.count,
-        }));
+      const { total, average } = summariseAuthors(people);
 
       res.json({
-        timePeriod: formatTimePeriod(years, months, days),
-        totalMessages,
-        activeUsers: totalUsers,
-        averageMessagesPerUser: parseFloat(averageMessagesPerUser.toFixed(1)),
-        topContributors,
+        timePeriod: request.period.label,
+        totalMessages: total,
+        activeUsers: people.length,
+        averageMessagesPerUser: parseFloat(average.toFixed(1)),
+        topContributors: people.slice(0, 20).map((person, index) => ({
+          rank: index + 1,
+          userId: person._id,
+          username: person.username,
+          count: person.count,
+        })),
       });
     } catch (error: unknown) {
       console.error("[guild/leaderboard] Error:", (error as Error).message);
@@ -2315,213 +1895,43 @@ router.get(
 router.get(
   "/guild/word-frequencies",
   asyncHandler(async (req: Request, res: Response) => {
-    const guildId =
-      (req.query.guildId as string) || config.GUILD_ID_CLOCK_CREW || "";
     const userId = req.query.userId as string;
-    let years = req.query.years ? parseInt(req.query.years as string, 10) : 0;
-    const months = req.query.months
-      ? parseInt(req.query.months as string, 10)
-      : 0;
-    const days = req.query.days ? parseInt(req.query.days as string, 10) : 0;
-    const limit = req.query.limit
-      ? parseInt(req.query.limit as string, 10)
-      : 150;
-
     if (!userId) {
       return res
         .status(400)
         .json({ error: "userId query parameter is required" });
     }
-
-    const client = DiscordWrapper.getClient("lupos");
-    const guild = client.guilds.cache.get(guildId);
-    if (!guild) {
-      return res.status(404).json({ error: "Guild not found" });
-    }
-
-    if (years === 0 && months === 0 && days === 0) {
-      years = getServerAgeYears(guild);
-    }
-
-    // With a requester, only words from channels they can read.
-    const channelScope = await scopeStatsToRequester(
-      guild,
-      req.query.requesterUserId,
-      undefined,
-    );
-    if (!channelScope.allowed) {
-      return res
-        .status(channelScope.status)
-        .json({ error: channelScope.error });
-    }
-
-    const { unixStartDate } = computeStartDate(years, months, days);
+    const request = await readStatsRequest(req, res);
+    if (!request) return;
+    const limit = positiveWholeNumber(req.query.limit, {
+      fallback: 150,
+      max: 1_000,
+    });
 
     try {
-      const database = getMongoDb();
-      const messagesCollection = database.collection("Messages");
-
-      const STOP_WORDS = new Set([
-        "the",
-        "be",
-        "to",
-        "of",
-        "and",
-        "a",
-        "in",
-        "that",
-        "have",
-        "i",
-        "it",
-        "for",
-        "not",
-        "on",
-        "with",
-        "he",
-        "as",
-        "you",
-        "do",
-        "at",
-        "this",
-        "but",
-        "his",
-        "by",
-        "from",
-        "they",
-        "we",
-        "say",
-        "her",
-        "she",
-        "or",
-        "an",
-        "will",
-        "my",
-        "one",
-        "all",
-        "would",
-        "there",
-        "their",
-        "what",
-        "so",
-        "up",
-        "out",
-        "if",
-        "about",
-        "who",
-        "get",
-        "which",
-        "go",
-        "me",
-        "when",
-        "make",
-        "can",
-        "like",
-        "time",
-        "no",
-        "just",
-        "him",
-        "know",
-        "take",
-        "into",
-        "year",
-        "your",
-        "some",
-        "could",
-        "them",
-        "than",
-        "then",
-        "now",
-        "only",
-        "its",
-        "also",
-        "back",
-        "after",
-        "use",
-        "how",
-        "our",
-        "even",
-        "want",
-        "any",
-        "these",
-        "give",
-        "most",
-        "us",
-        "is",
-        "was",
-        "are",
-        "been",
-        "has",
-        "had",
-        "were",
-        "did",
-        "am",
-        "im",
-        "youre",
-        "dont",
-      ]);
-
-      const frequencyMap: Record<string, number> = {};
-      let totalMessages = 0;
-
-      // Stream documents one at a time with content-only projection.
-      // This keeps heap usage at O(1) instead of O(n × doc_size).
-      const cursor = messagesCollection.find(
-        {
-          ...EXCLUDE_SOFT_DELETED,
-          guildId,
-          "author.id": userId,
-          createdTimestamp: { $gte: unixStartDate },
-          ...(channelScope.channelFilter
-            ? { channelId: channelScope.channelFilter }
-            : {}),
-        },
-        { projection: { content: 1 } },
+      const counter = new WordCounter(
+        DiscordWrapper.getClient("lupos").user?.id,
       );
+      const cursor = getMongoDb()
+        .collection("Messages")
+        .find(
+          { ...request.match, "author.id": userId },
+          { projection: { _id: 0, content: 1 } },
+        );
+      for await (const message of cursor) counter.add(message.content);
 
-      for await (const messageItem of cursor) {
-        totalMessages++;
-        if (!messageItem.content) continue;
-
-        const cleanContent = (messageItem.content as string)
-          .replace(/https?:\/\/\S+/g, "")
-          .replace(/<@!?\d+>/g, "")
-          .replace(/<#\d+>/g, "")
-          .replace(/<@&\d+>/g, "")
-          .replace(/<a?:\w+:\d+>/g, "")
-          .replace(/[^\w\s'-]/g, " ")
-          .toLowerCase();
-
-        const words = cleanContent.split(/\s+/).filter((wordItem: string) => {
-          const trimmed = wordItem.trim();
-          return (
-            trimmed.length > 2 &&
-            !STOP_WORDS.has(trimmed) &&
-            !/^\d+$/.test(trimmed) &&
-            /[a-z]/.test(trimmed)
-          );
-        });
-
-        for (const wordItem of words) {
-          frequencyMap[wordItem] = (frequencyMap[wordItem] || 0) + 1;
-        }
-      }
-
-      if (totalMessages === 0) {
+      if (counter.messages === 0) {
         return res.json({
           totalMessages: 0,
           words: [],
         });
       }
 
-      const sortedWords = Object.entries(frequencyMap)
-        .map(([text, value]) => ({ text, value }))
-        .sort((a, b) => b.value - a.value)
-        .slice(0, limit);
-
       res.json({
-        totalMessages,
-        timePeriod: formatTimePeriod(years, months, days),
-        words: sortedWords,
+        // Like the words: only messages that gave one.
+        totalMessages: counter.messages,
+        timePeriod: request.period.label,
+        words: counter.top(limit),
       });
     } catch (error: unknown) {
       console.error(
@@ -2534,6 +1944,8 @@ router.get(
 );
 
 // ─── GET /guild/voice-members ────────────────────────────────────
+// Who is in which voice channel. Query: ?guildId=...
+//        &requesterUserId=... (names only channels the requester can read)
 router.get(
   "/guild/voice-members",
   asyncHandler(async (req: Request, res: Response) => {
@@ -2546,8 +1958,12 @@ router.get(
         return res.status(404).json({ error: "Guild not found" });
       }
 
+      const isReadable = await readableChannels(req, res, guild);
+      if (!isReadable) return;
+
       const voiceChannelMembers = guild.channels.cache.filter(
         (channel) =>
+          isReadable(channel.id) &&
           (channel.type === ChannelType.GuildVoice ||
             (channel.type as unknown as number) === 13) &&
           (channel as import("discord.js").VoiceChannel).members &&
@@ -2595,7 +2011,31 @@ router.get(
   }),
 );
 
+/**
+ * The member's voice connection, or null when they are in no channel, or
+ * in one the requester cannot read: its name alone would give it away.
+ */
+async function describeVoiceState(
+  member: GuildMember | null,
+  requesterUserId: unknown,
+) {
+  const voice = member?.voice;
+  if (!voice?.channel) return null;
+  const { channel } = voice;
+  const view = await viewOfRequester(channel.guild, requesterUserId);
+  if (!view.allowed || !isInView(view.readable, channel.id)) return null;
+  return {
+    channelName: channel.name,
+    deaf: voice.deaf || voice.selfDeaf || false,
+    mute: voice.mute || voice.selfMute || false,
+    streaming: voice.streaming || false,
+    cameraOn: voice.selfVideo || false,
+    suppress: voice.suppress || false,
+  };
+}
+
 // ─── GET /guild/user-profile ─────────────────────────────────────
+// Query: ?guildId=...&userId=...&requesterUserId=...
 router.get(
   "/guild/user-profile",
   asyncHandler(async (req: Request, res: Response) => {
@@ -2692,19 +2132,10 @@ router.get(
           ? member.displayHexColor
           : null;
 
-      // Voice state
-      const voiceState = member?.voice?.channel
-        ? {
-            channelName: member.voice.channel.name,
-            deaf: member.voice.deaf || member.voice.selfDeaf || false,
-            mute: member.voice.mute || member.voice.selfMute || false,
-            streaming:
-              (member.voice as unknown as { streaming?: boolean }).streaming ||
-              false,
-            cameraOn: member.voice.selfVideo || false,
-            suppress: member.voice.suppress || false,
-          }
-        : null;
+      const voiceState = await describeVoiceState(
+        member,
+        req.query.requesterUserId,
+      );
 
       const profileData = {
         id: user.id,
@@ -2767,7 +2198,7 @@ router.get(
 );
 
 // ─── GET /guild/channel-stats ────────────────────────────────────
-// Per-channel message counts. Query: ?guildId=...&days=...
+// Per-channel message counts. Query: ?guildId=...&days=... (7, at most 90)
 //        &requesterUserId=... (ranks only channels the requester can read)
 router.get(
   "/guild/channel-stats",
@@ -2775,9 +2206,10 @@ router.get(
     try {
       const guildId =
         (req.query.guildId as string) || config.GUILD_ID_CLOCK_CREW || "";
-      let days = req.query.days ? parseInt(req.query.days as string, 10) : 7;
-      if (isNaN(days) || days < 1) days = 7;
-      if (days > 90) days = 90; // Cap to prevent massive database scan
+      const days = positiveWholeNumber(req.query.days, {
+        fallback: 7,
+        max: 90, // Cap to prevent massive database scan
+      });
 
       const client = DiscordWrapper.getClient("lupos");
       const guild = client.guilds.cache.get(guildId);
@@ -2797,80 +2229,39 @@ router.get(
           .json({ error: channelScope.error });
       }
 
-      const { unixStartDate } = computeStartDate(0, 0, days);
-      const database = getMongoDb();
-      const messagesCollection = database.collection("Messages");
-
-      const channelStatistics = await messagesCollection
-        .aggregate([
-          {
-            $match: {
-              ...EXCLUDE_SOFT_DELETED,
-              guildId,
-              createdTimestamp: { $gte: unixStartDate },
-              "author.bot": { $ne: true },
-              ...(channelScope.channelFilter
-                ? { channelId: channelScope.channelFilter }
-                : {}),
-            },
-          },
-          {
-            $group: {
-              _id: "$channelId",
-              messageCount: { $sum: 1 },
-              uniqueUsers: { $addToSet: "$author.id" },
-              users: { $push: { id: "$author.id", name: "$author.username" } },
-            },
-          },
-        ])
-        .toArray();
-
-      const formattedStatistics = channelStatistics
-        .map((channelEntry) => {
-          const channelId = channelEntry._id;
-          const channel = guild.channels.cache.get(channelId);
-          const channelName = channel ? channel.name : "unknown-channel";
-
-          // Calculate top contributor/yapper
-          const userCounts: Record<string, { count: number; name: string }> =
-            {};
-          for (const userItem of channelEntry.users) {
-            if (!userCounts[userItem.id]) {
-              userCounts[userItem.id] = {
-                count: 0,
-                name: userItem.name || "Unknown",
-              };
-            }
-            userCounts[userItem.id].count++;
-          }
-
-          let topUser: { id: string; name: string; count: number } | null =
-            null;
-          for (const [id, info] of Object.entries(userCounts)) {
-            if (!topUser || info.count > topUser.count) {
-              topUser = { id, name: info.name, count: info.count };
-            }
-          }
-
-          const uniqueUsersCount = channelEntry.uniqueUsers.length;
-          const messagesPerDay = channelEntry.messageCount / days;
-
-          return {
-            channelId,
-            channelName,
-            messageCount: channelEntry.messageCount,
-            uniqueUsersCount,
-            messagesPerDay: parseFloat(messagesPerDay.toFixed(1)),
-            topUser,
-          };
-        })
-        .sort((a, b) => b.messageCount - a.messageCount);
+      const { unixStartDate } = resolveLookback(
+        { years: 0, months: 0, days },
+        guild,
+      );
+      const channels = await countByChannel(
+        getMongoDb().collection("Messages"),
+        {
+          ...COUNTED_MESSAGES,
+          guildId,
+          createdTimestamp: { $gte: unixStartDate },
+          ...channelScope.filter,
+        },
+      );
 
       res.json({
         guildId,
         guildName: guild.name,
         days,
-        channels: formattedStatistics,
+        channels: channels.map((channel) => ({
+          channelId: channel._id,
+          // An archived thread has left the cache; its messages name it.
+          channelName:
+            guild.channels.cache.get(channel._id)?.name ??
+            channel.channelName ??
+            "unknown-channel",
+          messageCount: channel.messageCount,
+          uniqueUsersCount: channel.uniqueUsers,
+          messagesPerDay: parseFloat((channel.messageCount / days).toFixed(1)),
+          topUser: {
+            ...channel.topUser,
+            name: channel.topUser.name ?? "Unknown",
+          },
+        })),
       });
     } catch (error: unknown) {
       console.error("[guild/channel-stats] Error:", (error as Error).message);
@@ -2878,49 +2269,6 @@ router.get(
     }
   }),
 );
-
-const DAYS = [
-  "Monday",
-  "Tuesday",
-  "Wednesday",
-  "Thursday",
-  "Friday",
-  "Saturday",
-  "Sunday",
-];
-
-function formatTimeBlock(block: number): string {
-  const hour = Math.floor(block / 2);
-  const minute = (block % 2) * 30;
-  const period = hour >= 12 ? "PM" : "AM";
-  const displayHour = hour === 0 ? 12 : hour > 12 ? hour - 12 : hour;
-  return `${displayHour}:${minute === 0 ? "00" : minute} ${period}`;
-}
-
-interface MentionerEntry {
-  _id: string;
-  username: string;
-  avatar: string;
-  count: number;
-}
-
-interface LeaderboardUser {
-  _id: string;
-  username: string;
-  count: number;
-}
-
-interface HourlyMessageEntry {
-  day: number;
-  block: number;
-  count: number;
-}
-
-interface MonthlyMessageEntry {
-  year: number;
-  month: number;
-  count: number;
-}
 
 // ============================================================
 // Gold — Lupos agent economy endpoints
@@ -2971,7 +2319,6 @@ router.get(
       return res.status(400).json({ error: "guildId and userId are required" });
     }
     const client = DiscordWrapper.getClient("lupos");
-    if (!client) return res.status(503).json({ error: "Bot not ready" });
     res.json(await luposGetGoldBalance(client, guildId, userId));
   }),
 );
@@ -2992,7 +2339,6 @@ router.post(
     const refusal = goldRequestRefusal(body);
     if (refusal) return sendAction(res, refusal);
     const client = DiscordWrapper.getClient("lupos");
-    if (!client) return res.status(503).json({ error: "Bot not ready" });
     const guild = await client.guilds.fetch(guildId).catch(() => null);
     if (!guild) return res.status(404).json({ error: "Guild not found" });
     sendGoldResult(
@@ -3025,7 +2371,6 @@ router.post(
     const refusal = goldRequestRefusal(body);
     if (refusal) return sendAction(res, refusal);
     const client = DiscordWrapper.getClient("lupos");
-    if (!client) return res.status(503).json({ error: "Bot not ready" });
     const guild = await client.guilds.fetch(guildId).catch(() => null);
     if (!guild) return res.status(404).json({ error: "Guild not found" });
     sendGoldResult(

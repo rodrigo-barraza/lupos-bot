@@ -11,10 +11,15 @@
 
 import type { Message } from "discord.js";
 import crypto from "crypto";
+import { guardedFetch, readCapped } from "#root/utilities/GuardedFetch.ts";
+import { inferExtension } from "#root/utilities/MediaExtensions.ts";
+import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
+import { WEB_ADDRESS } from "#root/utilities/strings.ts";
 import MinioWrapper from "#root/wrappers/MinioWrapper.ts";
 import ScraperService from "#root/services/ScraperService.ts";
 import utilities from "#root/utilities.ts";
 import MongoService from "#root/services/MongoService.ts";
+import { ensureMediaHashIndex } from "#root/services/discord/DatabaseIndexes.ts";
 
 // ─── Types ──────────────────────────────────────────────────────
 
@@ -36,47 +41,6 @@ const COLLECTION_NAME = "MediaHashes";
 const MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25MB
 const FETCH_TIMEOUT_MS = 30_000;
 const CONCURRENCY_LIMIT = 3;
-
-/**
- * MIME type → file extension map for common media types.
- */
-const MIME_TO_EXT = {
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/gif": "gif",
-  "image/webp": "webp",
-  "image/svg+xml": "svg",
-  "image/apng": "apng",
-  "image/avif": "avif",
-  "video/mp4": "mp4",
-  "video/webm": "webm",
-  "video/quicktime": "mov",
-  "audio/mpeg": "mp3",
-  "audio/ogg": "ogg",
-  "audio/wav": "wav",
-  "audio/webm": "webm",
-  "application/pdf": "pdf",
-};
-
-/**
- * Infer file extension from content-type header or URL.
-
-
- */
-function inferExtension(contentType: string | null, url: string) {
-  if (contentType) {
-    // Strip parameters (e.g. "image/png; charset=utf-8" → "image/png")
-    const mimeBase = contentType.split(";")[0].trim().toLowerCase();
-    if (MIME_TO_EXT[mimeBase as keyof typeof MIME_TO_EXT]) return MIME_TO_EXT[mimeBase as keyof typeof MIME_TO_EXT];
-  }
-  // Fall back to URL extension
-  try {
-    const pathname = new URL(url).pathname;
-    const ext = pathname.split(".").pop()?.toLowerCase();
-    if (ext && ext.length <= 5 && /^[a-z0-9]+$/.test(ext)) return ext;
-  } catch { /* ignore */ }
-  return "bin";
-}
 
 // ─── In-memory hash cache ───────────────────────────────────────
 // Prevents redundant MongoDB lookups within the same process lifetime.
@@ -128,6 +92,13 @@ interface ArchivedMediaHolder {
   }[];
 }
 
+/** Discord signs the address of a file anew each time it hands it out. */
+function withoutSignature(url: string): string {
+  const isDiscordFile =
+    /^https:\/\/(cdn\.discordapp\.com|media\.discordapp\.net)\//.test(url);
+  return isDiscordFile ? url.split("?")[0] : url;
+}
+
 function rewriteHolderUrls(
   holder: ArchivedMediaHolder,
   rewrite: (url: string) => string,
@@ -176,17 +147,11 @@ const MediaArchivalService = {
 
   /**
    * Ensure the MediaHashes collection has required indexes.
-   * Called once at boot.
+   * Called once at boot, after Mongo is connected.
    */
   async ensureIndexes() {
     const collection = this._getCollection();
-    if (!collection) return;
-    try {
-      await collection.createIndex({ hash: 1 }, { unique: true, background: true });
-      console.log(`📦 MediaArchivalService: MediaHashes index ensured`);
-    } catch (error: unknown) {
-      console.warn(`📦 MediaArchivalService: index warning: ${(error as Error).message}`);
-    }
+    if (collection) await ensureMediaHashIndex(collection);
   },
 
   /**
@@ -246,8 +211,10 @@ const MediaArchivalService = {
       hashCache.set(archiveRef.hash, archiveRef);
     } catch (error: unknown) {
       // Duplicate key is fine — another concurrent write won
-      if ((error as Error & { code?: number }).code !== 11000) {
-        console.error(`📦 MediaArchivalService: register error: ${(error as Error).message}`);
+      if (!isDuplicateKeyError(error)) {
+        console.error(
+          `📦 MediaArchivalService: register error: ${(error as Error).message}`,
+        );
       }
     }
   },
@@ -261,32 +228,22 @@ const MediaArchivalService = {
 
     try {
       // ── 1. Fetch the resource ──────────────────────────────────
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-
-      let response: Response;
-      try {
-        response = await fetch(url, { signal: controller.signal });
-      } finally {
-        clearTimeout(timer);
-      }
+      const response = await guardedFetch(url, {
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
 
       if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
         console.warn(`📦 Archive fetch failed (${response.status}): ${url}`);
         return null;
       }
 
-      const contentType = response.headers.get("content-type") || "application/octet-stream";
+      const contentType =
+        response.headers.get("content-type") || "application/octet-stream";
 
       // ── 2. Read buffer ─────────────────────────────────────────
-      const bytes = await response.bytes();
-      const buffer = Buffer.from(bytes);
-
-      // Skip files that exceed size limit
-      if (buffer.length > MAX_FILE_SIZE_BYTES) {
-        console.warn(`📦 Archive skipped (${(buffer.length / 1024 / 1024).toFixed(1)}MB > 25MB): ${url}`);
-        return null;
-      }
+      // Past the size limit this throws, and the file is skipped below.
+      const buffer = await readCapped(response, MAX_FILE_SIZE_BYTES);
 
       // Skip empty responses
       if (buffer.length === 0) return null;
@@ -331,7 +288,9 @@ const MediaArchivalService = {
    * Archive all media from a Discord.js message object.
    * Processes: attachments, stickers, embed images/thumbnails/videos, Tenor GIFs.
    */
-  async archiveMessageMedia(message: Message): Promise<Record<string, ArchiveRef>> {
+  async archiveMessageMedia(
+    message: Message,
+  ): Promise<Record<string, ArchiveRef>> {
     if (!MinioWrapper.isAvailable()) return {};
 
     // ── Collect all archivable URLs ────────────────────────────────
@@ -339,13 +298,18 @@ const MediaArchivalService = {
 
     // Attachments, stickers and embed media, the message's and each
     // forwarded snapshot's.
-    for (const holder of [message, ...(message.messageSnapshots?.values() ?? [])]) {
+    for (const holder of [
+      message,
+      ...(message.messageSnapshots?.values() ?? []),
+    ]) {
       for (const url of mediaUrlsOf(holder)) urlsToArchive.add(url);
     }
 
     // Tenor GIFs in message content
     if (message.content) {
-      const tenorUrls = message.content.match(/https:\/\/tenor\.com\/view\/\S+/g);
+      const tenorUrls = message.content.match(
+        /https:\/\/tenor\.com\/view\/\S+/g,
+      );
       if (tenorUrls) {
         for (const tenorUrl of tenorUrls) {
           try {
@@ -358,16 +322,18 @@ const MediaArchivalService = {
       }
 
       // Direct image URLs in content
-      const contentUrls = message.content.match(/https?:\/\/[^\s]+/g);
+      const contentUrls = message.content.match(new RegExp(WEB_ADDRESS, "g"));
       if (contentUrls) {
         for (let contentUrl of contentUrls) {
-          // Strip trailing angle brackets, parens, punctuation from Discord markdown
-          contentUrl = contentUrl.replace(/[>)}\].,;:!?]+$/, "");
+          // Strip the punctuation and Markdown of the sentence around it
+          contentUrl = contentUrl.replace(/[}\].,;:!?*|]+$/, "");
           if (contentUrl.includes("tenor.com/view/")) continue; // Already handled
           try {
             const isImage = await utilities.isImageUrl(contentUrl);
             if (isImage) urlsToArchive.add(contentUrl);
-          } catch { /* skip non-images */ }
+          } catch {
+            /* skip non-images */
+          }
         }
       }
     }
@@ -403,13 +369,22 @@ const MediaArchivalService = {
    * Rewrite ephemeral Discord CDN URLs in a transformed message document
    * with permanent MinIO public URLs from the archive map.
    *
-   * Mutates the document in-place. Only rewrites URLs that were
+   * Mutates the document in-place. Only rewrites URLs of files that were
    * successfully archived (present in archiveMap).
    */
-  rewriteDocumentUrls(document: ArchiveDocument, archiveMap: Record<string, ArchiveRef>) {
+  rewriteDocumentUrls(
+    document: ArchiveDocument,
+    archiveMap: Record<string, ArchiveRef>,
+  ) {
     if (!archiveMap || Object.keys(archiveMap).length === 0) return;
 
-    const rewrite = (url: string) => archiveMap[url]?.publicUrl || url;
+    const publicUrls = new Map(
+      Object.entries(archiveMap)
+        .filter(([, ref]) => ref?.publicUrl)
+        .map(([url, ref]) => [withoutSignature(url), ref.publicUrl]),
+    );
+    const rewrite = (url: string) =>
+      publicUrls.get(withoutSignature(url)) ?? url;
 
     for (const holder of [document, ...(document.messageSnapshots ?? [])]) {
       if (holder) rewriteHolderUrls(holder, rewrite);

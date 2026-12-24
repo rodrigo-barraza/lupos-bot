@@ -8,6 +8,7 @@ vi.mock("discord.js", () => {
     login = vi.fn();
     options: Record<string, unknown> = {};
     readyAt: Date | null = null;
+    ws = { destroyed: false };
     handlers: Record<string, (...args: unknown[]) => void> = {};
     rest = {
       setToken: vi.fn(),
@@ -101,6 +102,7 @@ const {
   hasGatewayIntent,
   isMessageContentWithheld,
   assertGuildMembersIntent,
+  MAX_RETRY_DELAY,
 } = wrapperModule;
 const { Client, IntentsBitField } = await import("discord.js");
 
@@ -108,6 +110,7 @@ type MockClient = InstanceType<typeof Client> & {
   handlers: Record<string, (...args: unknown[]) => void>;
   rest: { setToken: ReturnType<typeof vi.fn>; get: ReturnType<typeof vi.fn> };
   login: ReturnType<typeof vi.fn>;
+  ws: { destroyed: boolean };
 };
 
 // Mock intent values (see the GatewayIntentBits mock above).
@@ -133,16 +136,19 @@ describe("DiscordWrapper", () => {
   });
 
   test("should create a new client and login", async () => {
-    const client = DiscordWrapper.createClient("testBot", "fakeToken") as MockClient;
+    const client = DiscordWrapper.createClient("testBot") as MockClient;
+    DiscordWrapper.login("testBot", "fakeToken");
 
     expect(client).toBeInstanceOf(Client);
-    await vi.waitFor(() => expect(client.login).toHaveBeenCalledWith("fakeToken"));
+    await vi.waitFor(() =>
+      expect(client.login).toHaveBeenCalledWith("fakeToken"),
+    );
     expect(client.options.failIfNotExists).toBe(false);
   });
 
   test("should store created clients and retrieve them by name", () => {
-    const client1 = DiscordWrapper.createClient("bot1", "token1");
-    const client2 = DiscordWrapper.createClient("bot2", "token2");
+    const client1 = DiscordWrapper.createClient("bot1");
+    const client2 = DiscordWrapper.createClient("bot2");
 
     expect(DiscordWrapper.clients.length).toBe(2);
     expect(DiscordWrapper.getClient("bot1")).toBe(client1);
@@ -152,20 +158,25 @@ describe("DiscordWrapper", () => {
   test("asks Discord for the application flags and logs in with only the granted intents", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     application.flags = 1 << 14; // GuildMembers approved, nothing else
-    const client = DiscordWrapper.createClient("lupos-test", "tok") as MockClient;
+    const client = DiscordWrapper.createClient("lupos-test") as MockClient;
+    DiscordWrapper.login("lupos-test", "tok");
 
     await vi.waitFor(() => expect(client.login).toHaveBeenCalledWith("tok"));
     expect(client.rest.setToken).toHaveBeenCalledWith("tok");
     expect(client.rest.get).toHaveBeenCalledWith("/applications/@me");
     const intents = client.options.intents as unknown as { bits: number[] };
     expect(intents.bits).toEqual([1, 2, 8, 32, 64, 128, 256, 512]);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("GuildPresences, MessageContent"));
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("GuildPresences, MessageContent"),
+    );
     application.flags = 0;
   });
 
   test("tracks the gateway: down until READY, down again on a disconnect", () => {
-    const client = DiscordWrapper.createClient("gw", "tok") as MockClient;
-    expect(DiscordWrapper.getGatewayDownSinceMs("gw")).toEqual(expect.any(Number));
+    const client = DiscordWrapper.createClient("gw") as MockClient;
+    expect(DiscordWrapper.getGatewayDownSinceMs("gw")).toEqual(
+      expect.any(Number),
+    );
 
     client.handlers.shardReady(0);
     expect(DiscordWrapper.getGatewayDownSinceMs("gw")).toBeNull();
@@ -182,7 +193,7 @@ describe("DiscordWrapper", () => {
   test("restarts on a 4014 after READY, never on one at boot", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
-    const client = DiscordWrapper.createClient("revoked", "tok") as MockClient;
+    const client = DiscordWrapper.createClient("revoked") as MockClient;
 
     // At boot (never READY): the same answer would come back after a
     // restart, so the process stays up instead of looping.
@@ -196,6 +207,123 @@ describe("DiscordWrapper", () => {
     client.handlers.shardDisconnect({ code: 4014 }, 0);
     expect(kill).toHaveBeenCalledWith(process.pid, "SIGTERM");
     kill.mockRestore();
+  });
+});
+
+describe("logging in", () => {
+  const HOUR = 60 * 60_000;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    DiscordWrapper.clients.length = 0;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  /** A client whose logins are answered by `login`, and go on until then. */
+  function logIn(login: () => Promise<string>) {
+    const client = DiscordWrapper.createClient("outage") as MockClient;
+    client.login.mockImplementation(login);
+    DiscordWrapper.login("outage", "tok");
+    return client;
+  }
+
+  test("waits for login(), so that the caller can prepare", async () => {
+    const client = DiscordWrapper.createClient("later") as MockClient;
+    await vi.advanceTimersByTimeAsync(HOUR);
+    expect(client.rest.get).not.toHaveBeenCalled();
+    expect(client.login).not.toHaveBeenCalled();
+
+    DiscordWrapper.login("later", "tok");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.login).toHaveBeenCalledWith("tok");
+  });
+
+  test("goes on through an outage of any length, then stands ready", async () => {
+    let online = false;
+    const client = logIn(async () => {
+      if (online) return "tok";
+      // What discord.js does to the client of a failed login.
+      client.ws.destroyed = true;
+      throw new Error("getaddrinfo EAI_AGAIN discord.com");
+    });
+    await vi.advanceTimersByTimeAsync(HOUR);
+    const attempts = client.login.mock.calls.length;
+    expect(attempts).toBeGreaterThan(20);
+
+    online = true;
+    await vi.advanceTimersByTimeAsync(MAX_RETRY_DELAY);
+    expect(client.login).toHaveBeenCalledTimes(attempts + 1);
+    // Left on, isReady() would answer false for the life of the process.
+    expect(client.ws.destroyed).toBe(false);
+    await vi.advanceTimersByTimeAsync(HOUR);
+    expect(client.login).toHaveBeenCalledTimes(attempts + 1);
+  });
+
+  test.each([
+    ["the token", Object.assign(new Error("bad"), { code: "TokenInvalid" })],
+    ["the token over REST", Object.assign(new Error("401"), { status: 401 })],
+    ["the intents", new Error("Used disallowed intents")],
+  ])("stops when Discord refuses %s", async (_what, refusal) => {
+    const client = logIn(() => Promise.reject(refusal));
+    await vi.advanceTimersByTimeAsync(HOUR);
+    expect(client.login).toHaveBeenCalledTimes(1);
+    expect(DiscordWrapper.getGatewayDownSinceMs("outage")).not.toBeNull();
+  });
+
+  test("waits for the reset when the day's logins are used up", async () => {
+    const reset = new Date(Date.now() + 3 * HOUR).toISOString();
+    const client = logIn(() =>
+      Promise.reject(
+        new Error(
+          `Not enough sessions remaining to spawn 1 shards; only 0 remaining; resets at ${reset}`,
+        ),
+      ),
+    );
+    await vi.advanceTimersByTimeAsync(3 * HOUR);
+    expect(client.login).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(client.login.mock.calls.length).toBeGreaterThan(1);
+  });
+});
+
+describe("logging a one-off task in", () => {
+  let client: MockClient;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    DiscordWrapper.clients.length = 0;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    client = DiscordWrapper.createClient("task") as MockClient;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  test("throws at once when Discord refuses the token", async () => {
+    client.login.mockRejectedValue(
+      Object.assign(new Error("bad"), { code: "TokenInvalid" }),
+    );
+    await expect(DiscordWrapper.loginOrThrow("task", "tok")).rejects.toThrow(
+      'Discord refused the login of "task": bad',
+    );
+    expect(client.login).toHaveBeenCalledTimes(1);
+  });
+
+  test("outlasts a hiccup", async () => {
+    client.login.mockRejectedValueOnce(new Error("ETIMEDOUT"));
+    const hiccup = DiscordWrapper.loginOrThrow("task", "tok");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await hiccup;
+    expect(client.login).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -231,7 +359,9 @@ describe("resolveGrantedIntents", () => {
 
 describe("intent checks", () => {
   test("hasGatewayIntent reads the client's intents; no intent information counts as all", () => {
-    expect(hasGatewayIntent(clientWith([1, MESSAGE_CONTENT]), MESSAGE_CONTENT)).toBe(true);
+    expect(
+      hasGatewayIntent(clientWith([1, MESSAGE_CONTENT]), MESSAGE_CONTENT),
+    ).toBe(true);
     expect(hasGatewayIntent(clientWith([1]), MESSAGE_CONTENT)).toBe(false);
     expect(hasGatewayIntent(clientWith(undefined), MESSAGE_CONTENT)).toBe(true);
   });
@@ -249,19 +379,28 @@ describe("intent checks", () => {
     const withoutContent = clientWith([1, GUILD_MEMBERS]);
     expect(isMessageContentWithheld(message(withoutContent))).toBe(true);
     // An @-mention still carries its content.
-    expect(isMessageContentWithheld(message(withoutContent, { content: "hi" }))).toBe(false);
     expect(
-      isMessageContentWithheld(message(withoutContent, { attachments: new Map([["1", {}]]) })),
+      isMessageContentWithheld(message(withoutContent, { content: "hi" })),
+    ).toBe(false);
+    expect(
+      isMessageContentWithheld(
+        message(withoutContent, { attachments: new Map([["1", {}]]) }),
+      ),
     ).toBe(false);
     // With the intent nothing is withheld, empty or not.
-    expect(isMessageContentWithheld(message(clientWith([1, MESSAGE_CONTENT])))).toBe(false);
+    expect(
+      isMessageContentWithheld(message(clientWith([1, MESSAGE_CONTENT]))),
+    ).toBe(false);
   });
 
   test("assertGuildMembersIntent throws without GuildMembers instead of waiting out a fetch", () => {
-    const guild = (intents: number[]) => ({ name: "Whitemane", client: clientWith(intents) }) as never;
+    const guild = (intents: number[]) =>
+      ({ name: "Whitemane", client: clientWith(intents) }) as never;
     expect(() => assertGuildMembersIntent(guild([1, GUILD_PRESENCES]))).toThrow(
       /GuildMembers intent.*Whitemane/,
     );
-    expect(() => assertGuildMembersIntent(guild([1, GUILD_MEMBERS]))).not.toThrow();
+    expect(() =>
+      assertGuildMembersIntent(guild([1, GUILD_MEMBERS])),
+    ).not.toThrow();
   });
 });

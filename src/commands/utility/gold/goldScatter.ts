@@ -4,7 +4,7 @@
  * on an existing message. Used by shock backfires/fumbles and beatup loot.
  */
 
-import { adjustGold } from "./goldRepository.ts";
+import { moveGold } from "./goldEscrow.ts";
 import type { GoldReason } from "./goldRepository.ts";
 import { formatGold, splitGoldPiles } from "./goldMath.ts";
 
@@ -41,7 +41,7 @@ export function pickScatterTargets(
 
 /**
  * Splits `amount` into loot piles and pairs them with distinct targets.
- * Pure aside from randomness — the credits happen in creditScatter.
+ * Pure aside from randomness — the gold moves in scatterGold.
  */
 export function buildScatterAssignments(
   amount: number,
@@ -59,30 +59,31 @@ export function buildScatterAssignments(
 }
 
 /**
- * Credits every assignment. Failures are logged, never thrown — a game
- * must not fail on its economy garnish.
+ * Moves the dropped gold from the dropper to everyone who caught a pile.
+ * All or nothing: when the drop cannot be taken, nobody is credited.
  */
-export async function creditScatter(
+export function scatterGold(
   guildId: string,
+  dropper: ScatterTarget,
   assignments: ScatterAssignment[],
-  reason: GoldReason,
-  meta?: Record<string, unknown>,
+  reasons: { drop: GoldReason; pickup: GoldReason },
+  key: string,
+  meta: { drop: Record<string, unknown>; pickup: Record<string, unknown> },
 ) {
-  for (const assignment of assignments) {
-    await adjustGold(
-      guildId,
-      assignment.target.userId,
-      assignment.amount,
-      reason,
-      {
-        userInfo: {
-          username: assignment.target.username,
-          displayName: assignment.target.displayName,
-        },
-        meta,
-      },
-    ).catch(() => {});
-  }
+  return moveGold(
+    guildId,
+    { userId: dropper.userId, userInfo: dropper },
+    reasons.drop,
+    key,
+    assignments.map(({ target, amount }) => ({
+      userId: target.userId,
+      amount,
+      reason: reasons.pickup,
+      userInfo: { username: target.username, displayName: target.displayName },
+      meta: meta.pickup,
+    })),
+    meta.drop,
+  );
 }
 
 /**

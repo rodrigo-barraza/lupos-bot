@@ -23,6 +23,7 @@ vitest.config.*
 *.log
 *.tsbuildinfo
 
-# Agent worktrees (.claude/worktrees/*, each with its own node_modules)
+# Agent worktrees (.claude/ and .saddle/, each with its own node_modules)
 # are not part of the image — keep them out of the build context.
 .claude
+.saddle

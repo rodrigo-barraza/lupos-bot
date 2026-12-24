@@ -31,8 +31,8 @@ vi.mock("#root/services/discord/transformers.ts", () => ({
   transformReaction: vi.fn(),
 }));
 
-const { default: MessageArchive, archiveUpdate } =
-  await import("../MessageArchive.ts");
+const { default: MessageArchive } = await import("../MessageArchive.ts");
+const { archiveUpdate } = await import("../ArchiveDocument.ts");
 
 const CONTENT_FIELDS = [
   "content",
