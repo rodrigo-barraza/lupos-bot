@@ -192,7 +192,12 @@ async function settleInterrupted(client: Client, doc: DeathrollGameSnapshot) {
   const { gameId, guildId, pendingTimeout } = doc;
   const game = snapshotToGameState(doc);
   if (doc.phase === "don_pending" && doc.pendingResult) {
-    const result = { endReason: "interrupted", ...doc.pendingResult };
+    const result = {
+      endReason: "interrupted",
+      ...doc.pendingResult,
+      // A snapshot without it was written at the end of its game.
+      endedAt: doc.pendingResult.endedAt ?? doc.updatedAt,
+    };
     await payGame(gameId, guildId, game, result);
   } else {
     await refundGame(gameId, guildId, game, "restart");

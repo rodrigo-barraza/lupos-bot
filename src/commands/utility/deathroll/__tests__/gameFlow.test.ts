@@ -302,6 +302,40 @@ describe("a free deathroll", () => {
     expect(balance("11")).toBe(100 + winGold());
   });
 
+  it("keeps the streak and the last game of a newer one saved before it", async () => {
+    const stats = collection("DeathRollUserStats");
+    const ofBob = () => stats.documents.find(({ userId }) => userId === "12")!;
+    await lostByBob(0);
+    const lostAt = Date.now();
+    stats.fail("updateOne");
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    await accept(
+      await runCommand(executeDeathroll, carol, { integers: { wager: 0 } }),
+      40,
+    );
+    rigRandom(0);
+    carol.moderatable = false;
+    click(carol, lastPosted(), "roll");
+    await settle();
+    const wonAt = Date.now();
+    await vi.advanceTimersByTimeAsync(4_000);
+    const offer = lastPosted();
+    click(bob, offer, "don_agree");
+    click(carol, offer, "don_agree");
+    await settle();
+    const newer = structuredClone(ofBob());
+    expect(newer).toMatchObject({ lastPlayedAt: wonAt, currentStreak: 1 });
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(history().map(({ endedAt }) => endedAt)).toEqual([wonAt, lostAt]);
+    const { mmr, rd, ...rest } = ofBob();
+    expect(mmr).toBeLessThan(newer.mmr);
+    expect(rd).toBeLessThan(newer.rd);
+    expect(newer).toMatchObject(rest);
+    expect(winGold()).toBe(balance("11") - 100 + balance("12") - 100);
+  });
+
   it("counts once when its loser finished another before the retry", async () => {
     const stats = collection("DeathRollUserStats");
     await lostByBob(0);
@@ -322,8 +356,9 @@ describe("a free deathroll", () => {
 
     await vi.advanceTimersByTimeAsync(5_000);
     expect(history()).toHaveLength(2);
-    const loser = stats.documents.find(({ userId }) => userId === "12")!;
-    expect(loser.currentStreak).toBe(-2);
+    const winners = history().map(({ winnerId }) => winnerId);
+    expect(winners).toEqual(["13", "11"]);
+    expect(ledger("deathroll_win")).toHaveLength(2);
   });
 });
 
@@ -477,6 +512,21 @@ describe("after a restart", () => {
       "loss",
       "win",
     ]);
+  });
+
+  it("keeps the time at which a decided game ended", async () => {
+    let endedAt = 0;
+    await playBeforeRestart(async () => {
+      await lostByBob();
+      endedAt = Date.now();
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    await restart();
+    expect(history()[0].endedAt).toBe(endedAt);
+    const lastPlayed = collection("DeathRollUserStats").documents.map(
+      ({ lastPlayedAt }) => lastPlayedAt,
+    );
+    expect(lastPlayed).toEqual([endedAt, endedAt]);
   });
 
   it("does not refund a game that was paid before there were receipts", async () => {

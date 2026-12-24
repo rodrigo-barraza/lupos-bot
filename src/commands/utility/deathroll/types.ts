@@ -55,6 +55,8 @@ export interface PendingTimeoutData {
 
 /** A determined outcome, saved and paid once no rematch can replace it. */
 export interface GameResult {
+  /** When the game ended, however much later it is saved. */
+  endedAt: number;
   winnerId: string;
   loserId: string;
   winnerInfo: UserInfo;

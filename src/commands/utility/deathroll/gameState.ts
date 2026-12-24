@@ -170,6 +170,7 @@ async function describeResult(
   loserId: string,
   endReason?: string,
 ): Promise<GameResult> {
+  const endedAt = Date.now();
   const describe = async (userId: string) => {
     const member = await guild.members.fetch(userId).catch(() => null);
     return {
@@ -182,6 +183,7 @@ async function describeResult(
     describe(loserId),
   ]);
   return {
+    endedAt,
     winnerId,
     loserId,
     winnerInfo,

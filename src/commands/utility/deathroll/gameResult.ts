@@ -24,8 +24,8 @@ function buildGameRecord(
   guildId: string,
   game: GameState,
   result: GameResult,
-  endedAt: number,
 ) {
+  const { endedAt } = result;
   return {
     gameId,
     guildId,
@@ -76,16 +76,19 @@ async function payWinner(
   }
 }
 
-/** Updates MMR, RD, streaks & metadata of both players. */
+/**
+ * Updates MMR, RD, streaks & metadata of both players. A game that is saved
+ * after a newer one of theirs counts for the rating alone: their streak and
+ * their last game are the newer one's.
+ */
 async function updateBothStats(
   session: ClientSession,
   guildId: string,
   game: GameState,
   result: GameResult,
-  now: number,
 ) {
   const { statsCollection } = getDeathrollCollections();
-  const { winnerId, loserId, winnerInfo, loserInfo } = result;
+  const { endedAt, winnerId, loserId, winnerInfo, loserInfo } = result;
   const multiplier = game.timeoutMultiplier || 1;
 
   const update = async (
@@ -98,14 +101,21 @@ async function updateBothStats(
     const current = (await statsCollection.findOne(player, {
       session,
     })) as Partial<UserStats> | null;
+    const { mmr, rd, ...streaks } = computeStats(current, multiplier);
     const $set = {
-      lastPlayedAt: now,
-      lastStartingNumber: game.startingNumber,
       mmrSeason: config.DEATHROLL_SEASON,
-      ...computeStats(current, multiplier),
-      ...names,
+      mmr,
+      rd,
+      ...(endedAt >= (current?.lastPlayedAt ?? 0)
+        ? {
+            lastPlayedAt: endedAt,
+            lastStartingNumber: game.startingNumber,
+            ...streaks,
+            ...names,
+          }
+        : {}),
     };
-    const $setOnInsert = { createdAt: now, ...onInsert };
+    const $setOnInsert = { createdAt: endedAt, ...onInsert };
     await statsCollection.updateOne(
       player,
       { $set, $setOnInsert },
@@ -150,13 +160,12 @@ export async function recordGameResult(
   result: GameResult,
 ) {
   const { gamesCollection } = getDeathrollCollections();
-  const now = Date.now();
   const gameId = recordIdOf(guildId, game.messageId);
 
   await gamesCollection.insertOne(
-    buildGameRecord(gameId, guildId, game, result, now),
+    buildGameRecord(gameId, guildId, game, result),
     { session },
   );
   await payWinner(session, gameId, guildId, game, result);
-  await updateBothStats(session, guildId, game, result, now);
+  await updateBothStats(session, guildId, game, result);
 }
