@@ -36,7 +36,7 @@ lupos-bot/
 │   ├── event-driven/       # Reaction-triggered event handlers
 │   └── scheduled/          # Cron jobs (birthdays, roles, server icon, random tags, timeouts)
 ├── routes/                 # Express REST routes (guild API)
-├── scripts/                # Migration and backfill scripts (media archive)
+├── scripts/                # Migration, backfill and clean-up scripts
 ├── services/               # Core business logic (23 services)
 │   └── WebHookService/     # Webhook event handlers
 ├── tests/                  # Vitest test suites
