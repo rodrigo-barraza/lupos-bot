@@ -41,6 +41,22 @@ export async function recordDeletedThread(
     );
 }
 
+/**
+ * What was saved in deleted threads after their messages were marked, or
+ * while marking them failed. The server is named for its index: these ids
+ * alone would have the whole archive read.
+ */
+export async function countUnmarkedMessages(): Promise<number> {
+  const threads = await collection().find().toArray();
+  return MongoService.getDb("local")
+    .collection("Messages")
+    .countDocuments({
+      guildId: { $in: [...new Set(threads.map(({ guildId }) => guildId))] },
+      channelId: { $in: threads.map(({ _id }) => _id) },
+      ...EXCLUDE_SOFT_DELETED,
+    });
+}
+
 export async function readDeletedThreadIds(guildId: string): Promise<string[]> {
   const threads = await collection().find({ guildId }).toArray();
   return threads.map(({ _id }) => _id);

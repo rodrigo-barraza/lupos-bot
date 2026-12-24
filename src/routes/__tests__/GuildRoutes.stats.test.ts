@@ -40,7 +40,7 @@ type Row = Record<string, unknown>;
 
 const rows: Record<string, Row[]> = {};
 const queries: { collection: string; match: Row }[] = [];
-const counts = { archived: 0, deleted: 0 };
+const counts = { archived: 0, deleted: 0, unmarked: 0 };
 const db = {
   collection: (collection: string) => ({
     createIndex: async () => "",
@@ -82,8 +82,9 @@ vi.mock("#root/services/MongoService.ts", () => ({
   default: { getDb: () => db, getClient: () => ({ db: () => db }) },
 }));
 vi.mock("#root/services/discord/DeletedThreads.ts", () => ({
-  // Fails with the database, as the real one does.
+  // Fails with the database, as the real ones do.
   readDeletedThreadIds: async () => (db.collection("DeletedThreads"), []),
+  countUnmarkedMessages: async () => counts.unmarked,
 }));
 vi.mock("#root/services/DmCampaignService.ts", () => ({ default: {} }));
 vi.mock("#root/services/PrismService.ts", () => ({
@@ -120,7 +121,7 @@ afterAll(async () => {
 beforeEach(() => {
   for (const collection of Object.keys(rows)) delete rows[collection];
   queries.length = 0;
-  Object.assign(counts, { archived: 0, deleted: 0 });
+  Object.assign(counts, { archived: 0, deleted: 0, unmarked: 0 });
   getClient = () => makeBot();
   for (const level of ["log", "warn", "error"] as const) {
     vi.spyOn(console, level).mockImplementation(() => {});
@@ -405,9 +406,9 @@ describe("the stats routes", () => {
 
 describe("/bot/stats", () => {
   it("counts the archive without deleted messages", async () => {
-    Object.assign(counts, { archived: 1000, deleted: 60 });
+    Object.assign(counts, { archived: 1000, deleted: 60, unmarked: 5 });
     const { body } = await get("/bot/stats");
-    expect(body.database).toEqual({ totalMessages: 940, totalUniqueUsers: 42 });
+    expect(body.database).toEqual({ totalMessages: 935, totalUniqueUsers: 42 });
   });
 
   it("says presence is withheld instead of showing old games", async () => {

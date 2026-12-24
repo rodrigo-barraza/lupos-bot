@@ -9,6 +9,7 @@
 import type { Collection, Document } from "mongodb";
 import type { ResolvedPeriod } from "#root/commands/utility/commandUtils.ts";
 import { WRITTEN_BY_PEOPLE } from "#root/constants/QueryFilters.ts";
+import { countUnmarkedMessages } from "#root/services/discord/DeletedThreads.ts";
 import { TIMEZONE } from "#root/utilities/TemporalHelpers.ts";
 
 const MILLISECONDS_PER_HOUR = 60 * 60 * 1000;
@@ -41,11 +42,12 @@ export function countMessages(count: number): string {
 export async function countArchivedMessages(
   messages: Collection<Document>,
 ): Promise<number> {
-  const [archived, deleted] = await Promise.all([
+  const [archived, deleted, unmarked] = await Promise.all([
     messages.estimatedDocumentCount(),
     messages.countDocuments({ isDeleted: true }),
-  ]).catch(() => [0, 0]);
-  return Math.max(0, archived - deleted);
+    countUnmarkedMessages(),
+  ]).catch(() => [0, 0, 0]);
+  return Math.max(0, archived - deleted - unmarked);
 }
 
 /** The value on the newest message of a group, whatever index was read. */

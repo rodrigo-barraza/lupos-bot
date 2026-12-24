@@ -170,6 +170,10 @@ export class FakeCollection {
     return this.documents.filter((document) => matches(document, filter)).length;
   }
 
+  async estimatedDocumentCount() {
+    return this.documents.length;
+  }
+
   async deleteOne(filter: Filter) {
     const index = this.documents.findIndex((document) => matches(document, filter));
     if (index >= 0) this.documents.splice(index, 1);
