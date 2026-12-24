@@ -103,6 +103,7 @@ const {
   isMessageContentWithheld,
   assertGuildMembersIntent,
   MAX_RETRY_DELAY,
+  TASK_LOGIN_PATIENCE_MS,
 } = wrapperModule;
 const { Client, IntentsBitField } = await import("discord.js");
 
@@ -136,7 +137,8 @@ describe("DiscordWrapper", () => {
   });
 
   test("should create a new client and login", async () => {
-    const client = DiscordWrapper.createClient("testBot", "fakeToken") as MockClient;
+    const client = DiscordWrapper.createClient("testBot") as MockClient;
+    DiscordWrapper.login("testBot", "fakeToken");
 
     expect(client).toBeInstanceOf(Client);
     await vi.waitFor(() => expect(client.login).toHaveBeenCalledWith("fakeToken"));
@@ -144,8 +146,8 @@ describe("DiscordWrapper", () => {
   });
 
   test("should store created clients and retrieve them by name", () => {
-    const client1 = DiscordWrapper.createClient("bot1", "token1");
-    const client2 = DiscordWrapper.createClient("bot2", "token2");
+    const client1 = DiscordWrapper.createClient("bot1");
+    const client2 = DiscordWrapper.createClient("bot2");
 
     expect(DiscordWrapper.clients.length).toBe(2);
     expect(DiscordWrapper.getClient("bot1")).toBe(client1);
@@ -155,7 +157,8 @@ describe("DiscordWrapper", () => {
   test("asks Discord for the application flags and logs in with only the granted intents", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     application.flags = 1 << 14; // GuildMembers approved, nothing else
-    const client = DiscordWrapper.createClient("lupos-test", "tok") as MockClient;
+    const client = DiscordWrapper.createClient("lupos-test") as MockClient;
+    DiscordWrapper.login("lupos-test", "tok");
 
     await vi.waitFor(() => expect(client.login).toHaveBeenCalledWith("tok"));
     expect(client.rest.setToken).toHaveBeenCalledWith("tok");
@@ -167,7 +170,7 @@ describe("DiscordWrapper", () => {
   });
 
   test("tracks the gateway: down until READY, down again on a disconnect", () => {
-    const client = DiscordWrapper.createClient("gw", "tok") as MockClient;
+    const client = DiscordWrapper.createClient("gw") as MockClient;
     expect(DiscordWrapper.getGatewayDownSinceMs("gw")).toEqual(expect.any(Number));
 
     client.handlers.shardReady(0);
@@ -185,7 +188,7 @@ describe("DiscordWrapper", () => {
   test("restarts on a 4014 after READY, never on one at boot", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
-    const client = DiscordWrapper.createClient("revoked", "tok") as MockClient;
+    const client = DiscordWrapper.createClient("revoked") as MockClient;
 
     // At boot (never READY): the same answer would come back after a
     // restart, so the process stays up instead of looping.
@@ -219,18 +222,14 @@ describe("logging in", () => {
 
   /** A client whose logins are answered by `login`, and go on until then. */
   function logIn(login: () => Promise<string>) {
-    const client = DiscordWrapper.createClient("outage", "tok", {
-      login: false,
-    }) as MockClient;
+    const client = DiscordWrapper.createClient("outage") as MockClient;
     client.login.mockImplementation(login);
     DiscordWrapper.login("outage", "tok");
     return client;
   }
 
-  test("waits for login() when the caller has more to prepare", async () => {
-    const client = DiscordWrapper.createClient("later", "tok", {
-      login: false,
-    }) as MockClient;
+  test("waits for login(), so that the caller can prepare", async () => {
+    const client = DiscordWrapper.createClient("later") as MockClient;
     await vi.advanceTimersByTimeAsync(HOUR);
     expect(client.rest.get).not.toHaveBeenCalled();
     expect(client.login).not.toHaveBeenCalled();
@@ -283,6 +282,47 @@ describe("logging in", () => {
     expect(client.login).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(client.login.mock.calls.length).toBeGreaterThan(1);
+  });
+});
+
+describe("logging a one-off task in", () => {
+  let client: MockClient;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    DiscordWrapper.clients.length = 0;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    client = DiscordWrapper.createClient("task") as MockClient;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  test("throws at once when Discord refuses the token", async () => {
+    client.login.mockRejectedValue(
+      Object.assign(new Error("bad"), { code: "TokenInvalid" }),
+    );
+    await expect(DiscordWrapper.loginOrThrow("task", "tok")).rejects.toThrow(
+      'Discord refused the login of "task": bad',
+    );
+    expect(client.login).toHaveBeenCalledTimes(1);
+  });
+
+  test("outlasts a hiccup, and throws when Discord stays out of reach", async () => {
+    client.login.mockRejectedValueOnce(new Error("ETIMEDOUT"));
+    const hiccup = DiscordWrapper.loginOrThrow("task", "tok");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await hiccup;
+
+    client.login.mockRejectedValue(new Error("ENOTFOUND"));
+    const outcome = expect(
+      DiscordWrapper.loginOrThrow("task", "tok"),
+    ).rejects.toThrow('No login for "task" in time: ENOTFOUND');
+    await vi.advanceTimersByTimeAsync(TASK_LOGIN_PATIENCE_MS);
+    await outcome;
   });
 });
 

@@ -1,10 +1,11 @@
-// The entry point: a live bot that could not start ends its process, so
-// that Docker starts it again; a one-off task keeps its status routes up.
+// The entry point: what could not start ends its process with exit code 1,
+// so that Docker starts the live bot again and whoever started a one-off
+// mode sees that it failed.
 
 const calls = vi.hoisted(() => ({
   shutDown: vi.fn(),
   initializeBotLupos: vi.fn(),
-  cloneMessages: vi.fn(),
+  oneOff: vi.fn(),
   watchDatabase: vi.fn(),
   ensureIndexes: vi.fn(),
   startCommandSync: vi.fn(),
@@ -20,7 +21,13 @@ vi.mock("#root/config.ts", () => ({
 vi.mock("#root/services/DiscordService.ts", () => ({
   default: {
     initializeBotLupos: calls.initializeBotLupos,
-    cloneMessages: calls.cloneMessages,
+    cloneMessages: calls.oneOff,
+    rescrapeChannels: calls.oneOff,
+    deleteDuplicateMessages: calls.oneOff,
+    deleteNewAccounts: calls.oneOff,
+    purgeYoungAccounts: calls.oneOff,
+    sweepForbiddenCombo: calls.oneOff,
+    initializeBotLuposReports: calls.oneOff,
   },
 }));
 vi.mock("#root/services/GracefulShutdown.ts", () => ({
@@ -98,10 +105,36 @@ describe("a start that fails", () => {
     },
   );
 
-  it("leaves a one-off task's process to whoever started it", async () => {
-    calls.cloneMessages.mockRejectedValueOnce(new Error("no database"));
-    await startProcess("mode=clone:messages");
-    expect(calls.shutDown).not.toHaveBeenCalled();
+  it.each([
+    "clone:messages",
+    "rescrape:channels",
+    "delete:duplicates",
+    "delete:newAccounts",
+    "purge:youngAccounts",
+    "sweep:forbiddenCombo",
+    "reports",
+  ])("ends the one-off mode %s with exit code 1", async (mode) => {
+    calls.oneOff.mockRejectedValueOnce(new Error("no database"));
+    await startProcess(`mode=${mode}`);
+    expect(calls.initializeBotLupos).not.toHaveBeenCalled();
+    expect(calls.shutDown).toHaveBeenCalledTimes(1);
+    expect(calls.shutDown.mock.calls[0][1]).toBe(1);
+  });
+});
+
+describe("a stopped process", () => {
+  it.each([
+    ["the live bot", [], 0],
+    ["a rescrape, which is not complete then", ["mode=rescrape:channels"], 1],
+  ])("exits %s with its own code", async (_what, args, exitCode) => {
+    await startProcess(...args);
+    const [, stop] = vi
+      .mocked(process.on)
+      .mock.calls.find(
+        ([signal]) => (signal as string) === "SIGTERM",
+      ) as unknown as [string, () => void];
+    stop();
+    expect(calls.shutDown.mock.calls[0][1]).toBe(exitCode);
   });
 });
 

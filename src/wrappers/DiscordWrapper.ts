@@ -173,13 +173,23 @@ function retryDelayMs(error: unknown, attempt: number): number {
 }
 
 /**
- * Log in, trying again for as long as it takes: an outage of the network
- * or of Discord ends by itself, and nobody is there to restart the bot.
- * Only a refused token or refused intents end the attempts; the process
- * then stays up, since a restart would get the same answer, and
- * HeartbeatService reports the missing gateway.
+ * How long a one-off task tries to log in: long enough for a hiccup, and
+ * short enough for whoever waits for its exit code.
  */
-async function loginWithRetry(client: Client, token: string, name: string) {
+export const TASK_LOGIN_PATIENCE_MS = 2 * 60_000;
+
+/**
+ * Log in, trying again until the next attempt would come later than
+ * `patienceMs` from now. Throws then, and at once when Discord refused the
+ * token or the intents.
+ */
+async function loginWithRetry(
+  client: Client,
+  token: string,
+  name: string,
+  patienceMs: number,
+) {
+  const deadlineMs = Date.now() + patienceMs;
   for (let attempt = 0; ; attempt++) {
     try {
       await applyGrantedIntents(client, token, name);
@@ -188,13 +198,16 @@ async function loginWithRetry(client: Client, token: string, name: string) {
     } catch (error: unknown) {
       const reason = (error as Error).message;
       if (isRefusedLogin(error)) {
-        console.error(
-          `❌ [DiscordWrapper] Discord refused the login of "${name}": ${reason}. ` +
+        throw new Error(
+          `Discord refused the login of "${name}": ${reason}. ` +
           `Not trying again: fix the token or the intents, then restart.`,
+          { cause: error },
         );
-        return;
       }
       const delay = retryDelayMs(error, attempt);
+      if (Date.now() + delay > deadlineMs) {
+        throw new Error(`No login for "${name}" in time: ${reason}`, { cause: error });
+      }
       console.error(
         `⚠️ [DiscordWrapper] Login attempt ${attempt + 1} failed for "${name}": ` +
         `${reason}. Retrying in ${Math.ceil(delay / 1000)}s...`,
@@ -298,15 +311,11 @@ export function isMessageContentWithheld(
 const DiscordWrapper = {
   clients: clients,
   /**
-   * Create a client and log it in. With `login: false` it waits for
-   * login(), so that everything it needs can stand before the first event
-   * arrives: discord.js emits ClientReady once, to whoever listens then.
+   * Create a client. It waits for a login, so that everything it needs can
+   * stand before the first event arrives: discord.js emits ClientReady
+   * once, to whoever listens then.
    */
-  createClient(
-    name: string,
-    token: string,
-    { login = true }: { login?: boolean } = {},
-  ): Client {
+  createClient(name: string): Client {
     const client = new Client({
       // Replaced before every login with the intents Discord grants
       // (applyGrantedIntents); this is the full set Lupos is written for.
@@ -331,13 +340,26 @@ const DiscordWrapper = {
       name: name,
       client: client,
     });
-    if (login) DiscordWrapper.login(name, token);
 
     return client;
   },
-  /** Start logging a created client in; attempts go on in the background. */
+  /**
+   * Log the live bot in, in the background and for as long as it takes: an
+   * outage of the network or of Discord ends by itself, and nobody is there
+   * to restart the bot. Only a refusal ends the attempts; the process then
+   * stays up, since a restart would get the same answer, and
+   * HeartbeatService reports the missing gateway.
+   */
   login(name: string, token: string): void {
-    void loginWithRetry(DiscordWrapper.getClient(name), token, name);
+    const client = DiscordWrapper.getClient(name);
+    loginWithRetry(client, token, name, Infinity).catch((error: Error) =>
+      console.error(`❌ [DiscordWrapper] ${error.message}`),
+    );
+  },
+  /** Log a one-off task in, or throw: somebody waits for how it ends. */
+  loginOrThrow(name: string, token: string): Promise<void> {
+    const client = DiscordWrapper.getClient(name);
+    return loginWithRetry(client, token, name, TASK_LOGIN_PATIENCE_MS);
   },
   getClient(name: string): Client {
     const entry = clients.find((c) => c.name === name);

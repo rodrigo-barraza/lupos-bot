@@ -62,29 +62,16 @@ const onlyTheseRoles =
     .find((arg: string) => arg.startsWith("onlyTheseRoles="))
     ?.split("=")[1] !== "false";
 
-/** Modes that run one task and are watched by whoever started them. */
-const ONE_OFF_MODES = new Set([
-  "clone:messages",
-  "rescrape:channels",
-  "delete:duplicates",
-  "delete:newAccounts",
-  "purge:youngAccounts",
-  "sweep:forbiddenCombo",
-  "reports",
-]);
-
 /**
- * A live bot that could not start must not stay up half-alive: exit, and
- * Docker starts it again. A one-off mode keeps its status routes up.
+ * What could not start must not stay up half-alive: Docker starts the live
+ * bot again, and whoever started a one-off mode sees that it failed.
  */
 function onStartFailed(error: unknown) {
   console.error(
     `❌ [lupos] Initialization failed for mode "${mode ?? "default"}":`,
     error,
   );
-  if (!mode || !ONE_OFF_MODES.has(mode)) {
-    void shutDown("Failed start", 1, httpServer);
-  }
+  void shutDown("Failed start", 1, httpServer);
 }
 
 /** What can only run once the mode has connected to Mongo. */
@@ -198,8 +185,14 @@ main();
 
 // ─── Graceful Shutdown ──────────────────────────────────────────
 // Prevents data loss during Docker SIGTERM / redeployments.
-process.on("SIGTERM", () => void shutDown("SIGTERM received", 0, httpServer));
-process.on("SIGINT", () => void shutDown("SIGINT received", 0, httpServer));
+// A rescrape ends by itself: one that is stopped is not complete.
+const stoppedExitCode = mode === "rescrape:channels" ? 1 : 0;
+for (const signal of ["SIGTERM", "SIGINT"] as const) {
+  process.on(
+    signal,
+    () => void shutDown(`${signal} received`, stoppedExitCode, httpServer),
+  );
+}
 
 // ─── Global Safety Nets ─────────────────────────────────────────
 // Event handlers contain their own errors (see runEventHandler), but any

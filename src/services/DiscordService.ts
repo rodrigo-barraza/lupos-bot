@@ -964,21 +964,12 @@ async function luposOnReady(
   }
 }
 
-async function luposOnReadyReports(
-  client: Client,
-  mongo: import("mongodb").MongoClient,
-) {
+async function luposOnReadyReports(client: Client) {
   utilities.consoleLog("<", "luposOnReadyReports");
   utilities.consoleLog(
     "=",
     `Logged in as ${DiscordUtilityService.getBotName(client)}`,
   );
-  try {
-    await mongo.connect();
-    utilities.consoleLog("=", "Connected to MongoDB");
-  } catch (error: unknown) {
-    utilities.consoleLog("=", `Error connecting to MongoDB \n${error}`);
-  }
   DiscordUtilityService.displayAllChannelActivity(client);
   utilities.consoleLog(">", "luposOnReadyReports");
 }
@@ -2098,15 +2089,17 @@ async function consoleLogAllGuilds(client: Client) {
   console.log(...LogFormatter.displayAllGuilds(guilds));
 }
 
+/** Log a one-off mode in once its handlers stand, or fail the mode. */
+const logInForTask = () =>
+  DiscordWrapper.loginOrThrow("lupos", config.LUPOS_TOKEN as string);
+
 const DiscordService = {
   // LUPOS
   async initializeBotLupos() {
     // Logged in last, below: a failed start then never reached Discord, and
     // no event can arrive before its handler.
     const token = config.LUPOS_TOKEN as string;
-    const luposClient = DiscordWrapper.createClient("lupos", token, {
-      login: false,
-    });
+    const luposClient = DiscordWrapper.createClient("lupos");
     // Initialize MongoDB client
     const mongo = await MongoService.createClient(
       "local",
@@ -2238,10 +2231,7 @@ const DiscordService = {
       "local",
       config.DATABASE_URL as string,
     );
-    const luposClient = DiscordWrapper.createClient(
-      "lupos",
-      config.LUPOS_TOKEN as string,
-    );
+    const luposClient = DiscordWrapper.createClient("lupos");
     DiscordUtilityService.onEventClientReady(
       luposClient,
       { mongo: localMongo, localMongo },
@@ -2253,6 +2243,7 @@ const DiscordService = {
       localMongo,
       luposOnMessageDelete as (...args: unknown[]) => void,
     );
+    await logInForTask();
   },
   async rescrapeChannels({
     channelIds,
@@ -2263,10 +2254,7 @@ const DiscordService = {
       "local",
       config.DATABASE_URL as string,
     );
-    const luposClient = DiscordWrapper.createClient(
-      "lupos",
-      config.LUPOS_TOKEN as string,
-    );
+    const luposClient = DiscordWrapper.createClient("lupos");
     DiscordUtilityService.onEventClientReady(
       luposClient,
       { localMongo, channelIds, guildIds, dateLimit },
@@ -2289,38 +2277,32 @@ const DiscordService = {
       localMongo,
       luposOnMessageDelete as (...args: unknown[]) => void,
     );
+    await logInForTask();
   },
   async deleteDuplicateMessages() {
     const localMongo = await MongoService.createClient(
       "local",
       config.DATABASE_URL as string,
     );
-    const luposClient = DiscordWrapper.createClient(
-      "lupos",
-      config.LUPOS_TOKEN as string,
-    );
+    const luposClient = DiscordWrapper.createClient("lupos");
     DiscordUtilityService.onEventClientReady(
       luposClient,
       { mongo: localMongo, localMongo },
       luposOnReadyDeleteDuplicateMessages as (...args: unknown[]) => void,
     );
+    await logInForTask();
   },
   async deleteNewAccounts() {
-    const luposClient = DiscordWrapper.createClient(
-      "lupos",
-      config.LUPOS_TOKEN as string,
-    );
+    const luposClient = DiscordWrapper.createClient("lupos");
     DiscordUtilityService.onEventClientReady(
       luposClient,
       {},
       luposOnReadyDeleteNewAccounts as (...args: unknown[]) => void,
     );
+    await logInForTask();
   },
   async purgeYoungAccounts({ confirm = false }: { confirm?: boolean } = {}) {
-    const luposClient = DiscordWrapper.createClient(
-      "lupos",
-      config.LUPOS_TOKEN as string,
-    );
+    const luposClient = DiscordWrapper.createClient("lupos");
     // Live purge only when the CLI explicitly passed confirm=true;
     // everything else (including boot-time invocations) stays dry-run.
     DiscordUtilityService.onEventClientReady(
@@ -2328,21 +2310,20 @@ const DiscordService = {
       { dryRun: !confirm },
       luposOnReadyPurgeYoungAccounts as (...args: unknown[]) => void,
     );
+    await logInForTask();
   },
   async sweepForbiddenCombo({
     confirm = false,
     onlyTheseRoles = true,
   }: { confirm?: boolean; onlyTheseRoles?: boolean } = {}) {
-    const luposClient = DiscordWrapper.createClient(
-      "lupos",
-      config.LUPOS_TOKEN as string,
-    );
+    const luposClient = DiscordWrapper.createClient("lupos");
     // Live sweep only when the CLI explicitly passed confirm=true.
     DiscordUtilityService.onEventClientReady(
       luposClient,
       { dryRun: !confirm, onlyTheseRoles },
       luposOnReadySweepForbiddenCombo as (...args: unknown[]) => void,
     );
+    await logInForTask();
   },
   async initializeBotLuposReports() {
     // Create the Mongo client first — reports mode boots standalone, so no
@@ -2351,15 +2332,13 @@ const DiscordService = {
     const mongo = MongoService.getClient(
       "local",
     ) as import("mongodb").MongoClient;
-    const luposClient = DiscordWrapper.createClient(
-      "lupos",
-      config.LUPOS_TOKEN as string,
-    );
+    const luposClient = DiscordWrapper.createClient("lupos");
     DiscordUtilityService.onEventClientReady(
       luposClient,
       { mongo, localMongo: mongo },
       luposOnReadyReports as (...args: unknown[]) => void,
     );
+    await logInForTask();
   },
 };
 

@@ -26,6 +26,7 @@ const mongo = vi.hoisted(() => ({
   db: () => ({ collection: () => ({ createIndex: async () => "ok" }) }),
 }));
 const createMongo = vi.hoisted(() => vi.fn());
+const logInTask = vi.hoisted(() => vi.fn());
 const onReady = vi.hoisted(() => ({
   run: undefined as ((client: unknown, args: unknown) => unknown) | undefined,
 }));
@@ -45,6 +46,7 @@ vi.mock("#root/wrappers/DiscordWrapper.ts", () => ({
     createClient: step("create client", {}),
     getClient: () => ({}),
     login: step("login"),
+    loginOrThrow: logInTask,
   },
   assertGuildMembersIntent: vi.fn(),
   hasGatewayIntent: () => true,
@@ -116,6 +118,9 @@ beforeEach(() => {
     steps.push("mongo");
     return mongo;
   });
+  logInTask.mockReset().mockImplementation(async () => {
+    steps.push("login of a task");
+  });
   // The command files are not what starts here.
   vi.spyOn(fs, "readdirSync").mockReturnValue([]);
   for (const method of ["log", "warn", "error"] as const) {
@@ -146,6 +151,37 @@ describe("initializeBotLupos", () => {
     );
     expect(steps).not.toContain("login");
   });
+});
+
+describe("a one-off mode", () => {
+  const modes = [
+    "cloneMessages",
+    "rescrapeChannels",
+    "deleteDuplicateMessages",
+    "deleteNewAccounts",
+    "purgeYoungAccounts",
+    "sweepForbiddenCombo",
+    "initializeBotLuposReports",
+  ] as const;
+
+  it.each(modes)("%s listens before it logs in", async (mode) => {
+    await DiscordService[mode]();
+    expect(steps.slice(-2)).toEqual(["listen for ready", "login of a task"]);
+  });
+
+  it.each(modes)("%s fails when Discord refuses the login", async (mode) => {
+    logInTask.mockRejectedValue(new Error("refused"));
+    await expect(DiscordService[mode]()).rejects.toThrow("refused");
+  });
+
+  it.each(modes.filter((mode) => !/Accounts|Combo/.test(mode)))(
+    "%s fails when the database cannot be reached",
+    async (mode) => {
+      createMongo.mockRejectedValue(new Error("no database"));
+      await expect(DiscordService[mode]()).rejects.toThrow("no database");
+      expect(logInTask).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("a ready bot", () => {

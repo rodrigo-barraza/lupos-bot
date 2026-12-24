@@ -145,6 +145,8 @@ Additional modes available via `node src/boot.ts mode=<mode>`:
 - `purge:youngAccounts` — Purge accounts under age threshold
 - `reports` — Generate server reports
 
+A one-off mode that cannot reach the database or Discord exits 1.
+
 ## Scripts
 
 ```bash
