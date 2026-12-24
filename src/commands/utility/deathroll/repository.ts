@@ -7,12 +7,10 @@ import MongoService from "#root/services/MongoService.ts";
 import config from "#root/config.ts";
 import { MONGO_DB_NAME } from "#root/constants.ts";
 import utilities from "#root/utilities.ts";
-import type { Collection, Document, ObjectId, UpdateFilter } from "mongodb";
+import type { Collection } from "mongodb";
 import {
   applyTimeDecayRD,
-  computeLossStatsUpdate,
   computePlayerProfile,
-  computeWinStatsUpdate,
   getSeasonMMR,
   mmrMultiplier,
   calculateKFactor,
@@ -25,7 +23,6 @@ import {
   UNRANKED_DISPLAY,
 } from "./mmr.ts";
 import type { GameState, PlayerProfile, UserStats } from "./types.ts";
-import { adjustGold } from "../gold/goldRepository.ts";
 import { DEATHROLL_WIN_GOLD, computeWagerPot } from "../gold/goldMath.ts";
 
 /**
@@ -540,204 +537,6 @@ export async function buildEndGameData(
     console.error("Error building end game data:", error);
     return null;
   }
-}
-
-// ─── Game Result Persistence ──────────────────────────────────────────
-
-/**
- * Applies a per-player stats update with optimistic concurrency:
- * reads the current doc, computes the update from it, then writes with a
- * filter pinned to the previously-read MMR value. On a lost race (another
- * game ended for the same player in between) it re-reads and retries once.
- */
-async function updatePlayerStatsAtomic(
-  statsCollection: Collection,
-  userId: string,
-  guildId: string,
-  buildUpdate: (current: Partial<UserStats> | null) => UpdateFilter<Document>,
-) {
-  const current = (await statsCollection.findOne({
-    userId,
-    guildId,
-  })) as (Partial<UserStats> & { _id: ObjectId }) | null;
-  const update = buildUpdate(current);
-
-  if (current) {
-    const mmrGuard =
-      current.mmr === undefined ? { $exists: false } : current.mmr;
-    const result = await statsCollection.updateOne(
-      { _id: current._id, mmr: mmrGuard },
-      update,
-    );
-    if (result.matchedCount > 0) return;
-
-    // Lost the race — re-read, recompute from fresh state, write once more.
-    const fresh = (await statsCollection.findOne({
-      userId,
-      guildId,
-    })) as Partial<UserStats> | null;
-    await statsCollection.updateOne({ userId, guildId }, buildUpdate(fresh), {
-      upsert: true,
-    });
-    return;
-  }
-
-  try {
-    await statsCollection.updateOne({ userId, guildId }, update, {
-      upsert: true,
-    });
-  } catch (error: unknown) {
-    // Concurrent insert beat our upsert — recompute against the new doc.
-    if ((error as { code?: number }).code === 11000) {
-      const fresh = (await statsCollection.findOne({
-        userId,
-        guildId,
-      })) as Partial<UserStats> | null;
-      await statsCollection.updateOne({ userId, guildId }, buildUpdate(fresh), {
-        upsert: true,
-      });
-      return;
-    }
-    throw error;
-  }
-}
-
-/**
- * Saves game result. Updates MMR, RD, streaks & metadata in DeathRollUserStats.
- * MMR uses Glicko-2 inspired system with K-factor scaled by Rating Deviation.
- *
- * The game record is inserted first and acts as the idempotency token:
- * a duplicate gameId (double save) skips the stats updates entirely.
- */
-export async function saveGameResult(
-  guildId: string,
-  game: GameState,
-  winnerId: string,
-  loserId: string,
-  winnerInfo: { username: string; displayName: string },
-  loserInfo: { username: string; displayName: string },
-  endReason: string | null,
-) {
-  const { statsCollection, gamesCollection } = getDeathrollCollections();
-  const now = Date.now();
-  const multiplier = game.timeoutMultiplier || 1;
-
-  const gameRecord: Record<string, unknown> = {
-    gameId: `${guildId}_${game.messageId}`,
-    guildId,
-    channelId: game.channelId,
-    initiatorId: game.initiator,
-    initiatorName: game.initiatorName,
-    opponentId: game.opponent,
-    opponentName: game.opponentName,
-    startingNumber: game.startingNumber,
-    winnerId,
-    winnerName: winnerInfo.username,
-    loserId,
-    loserName: loserInfo.username,
-    rolls: game.rolls,
-    totalRolls: game.rolls.length,
-    startedAt: game.startedAt,
-    endedAt: now,
-    duration: now - game.startedAt,
-    timeoutMultiplier: multiplier,
-    wager: game.wager || 0,
-    pot: game.wager > 0 ? computeWagerPot(game.wager, 2) : 0,
-    season: config.DEATHROLL_SEASON,
-  };
-  if (endReason) {
-    gameRecord.endReason = endReason;
-  }
-
-  try {
-    await gamesCollection.insertOne(gameRecord);
-  } catch (error: unknown) {
-    if ((error as { code?: number }).code === 11000) {
-      console.warn(
-        `[deathroll] Game ${gameRecord.gameId as string} already saved — skipping duplicate save`,
-      );
-      return;
-    }
-    throw error;
-  }
-
-  // The unique gameId insert above is the idempotency gate, so the gold
-  // awards can't double-pay on a duplicate save.
-  await adjustGold(
-    guildId,
-    winnerId,
-    computeDeathrollWinGold(multiplier),
-    "deathroll_win",
-    {
-      userInfo: winnerInfo,
-      meta: { gameId: gameRecord.gameId },
-    },
-  );
-  // Escrowed wagers pay out here — the only "result saved" moment — so
-  // the pot survives Double-or-Nothing chains and restart reconciliation.
-  if (game.wager > 0) {
-    await adjustGold(
-      guildId,
-      winnerId,
-      computeWagerPot(game.wager, 2),
-      "deathroll_pot",
-      {
-        userInfo: winnerInfo,
-        meta: { gameId: gameRecord.gameId, wager: game.wager },
-      },
-    );
-  }
-
-  await updatePlayerStatsAtomic(
-    statsCollection,
-    loserId,
-    guildId,
-    (current: Partial<UserStats> | null) => {
-      const loss = computeLossStatsUpdate(current, multiplier);
-      return {
-        $set: {
-          username: loserInfo.username,
-          displayName: loserInfo.displayName,
-          lastPlayedAt: now,
-          lastOpponentId: winnerId,
-          lastOpponentName: winnerInfo.username,
-          lastGameResult: "loss",
-          lastStartingNumber: game.startingNumber,
-          currentStreak: loss.currentStreak,
-          mmr: loss.mmr,
-          rd: loss.rd,
-          mmrSeason: config.DEATHROLL_SEASON,
-        },
-        $setOnInsert: { createdAt: now, bestStreak: 0 },
-      };
-    },
-  );
-
-  await updatePlayerStatsAtomic(
-    statsCollection,
-    winnerId,
-    guildId,
-    (current: Partial<UserStats> | null) => {
-      const win = computeWinStatsUpdate(current, multiplier);
-      return {
-        $set: {
-          username: winnerInfo.username,
-          displayName: winnerInfo.displayName,
-          lastPlayedAt: now,
-          lastOpponentId: loserId,
-          lastOpponentName: loserInfo.username,
-          lastGameResult: "win",
-          lastStartingNumber: game.startingNumber,
-          currentStreak: win.currentStreak,
-          bestStreak: win.bestStreak,
-          mmr: win.mmr,
-          rd: win.rd,
-          mmrSeason: config.DEATHROLL_SEASON,
-        },
-        $setOnInsert: { createdAt: now },
-      };
-    },
-  );
 }
 
 // ─── Leaderboard & Rivals ─────────────────────────────────────────────

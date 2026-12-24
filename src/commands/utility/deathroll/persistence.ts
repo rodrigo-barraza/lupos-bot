@@ -1,22 +1,31 @@
 /**
- * Crash-safe persistence for in-flight deathroll games (P1.23).
+ * Crash-safe persistence for in-flight deathroll games.
  *
  * Every state change upserts a compact snapshot to the
  * `DeathrollActiveGames` collection; the doc is deleted when the game
  * resolves (result saved, declined, or expired). On boot,
  * `reconcileInterruptedGames` sweeps leftover docs: it marks the game
  * message as interrupted, applies any pending timeout, and saves the
- * result when the outcome was already determined (DoN-pending phase).
+ * result when the outcome was already determined (DoN-pending phase) or
+ * returns the wagers when it was not.
  */
 
-import type { Client, GuildTextBasedChannel } from "discord.js";
+import type { Client } from "discord.js";
 import utilities from "#root/utilities.ts";
 import { tryTimeoutMember } from "../commandUtils.ts";
-import { adjustGold } from "../gold/goldRepository.ts";
-import { getDeathrollDb, saveGameResult } from "./repository.ts";
+import { returnAbandonedStakes, returnStakes } from "../gold/goldEscrow.ts";
+import type { Stake } from "../gold/goldEscrow.ts";
+import {
+  closeInterruptedMessage,
+  createSnapshotStore,
+} from "../gold/gameSnapshots.ts";
+import { settleGold } from "../gold/settlement.ts";
+import { saveGameResult } from "./gameResult.ts";
+import { getDeathrollDb } from "./repository.ts";
 import type {
   DeathrollGameSnapshot,
   GamePhase,
+  GameResult,
   GameState,
   PendingTimeoutData,
 } from "./types.ts";
@@ -41,7 +50,19 @@ function getActiveGamesCollection() {
   return collection;
 }
 
+const snapshots = createSnapshotStore<DeathrollGameSnapshot>(
+  "deathroll",
+  "gameId",
+  getActiveGamesCollection,
+);
+
 // ─── Snapshot Building & Writing ──────────────────────────────────────
+
+/** What a snapshot adds once the outcome is determined. */
+interface OutcomeExtras {
+  pendingTimeout?: PendingTimeoutData;
+  pendingResult?: GameResult;
+}
 
 /**
  * Builds the compact snapshot document for an in-flight game.
@@ -52,10 +73,7 @@ export function buildGameSnapshot(
   guildId: string,
   game: GameState,
   phase: GamePhase,
-  extras?: {
-    pendingTimeout?: PendingTimeoutData;
-    pendingResult?: DeathrollGameSnapshot["pendingResult"];
-  },
+  extras?: OutcomeExtras,
 ): DeathrollGameSnapshot {
   const snapshot: DeathrollGameSnapshot = {
     gameId,
@@ -72,8 +90,9 @@ export function buildGameSnapshot(
     startingNumber: game.startingNumber,
     timeoutMultiplier: game.timeoutMultiplier || 1,
     wager: game.wager || 0,
+    stakes: [...(game.stakes ?? [])],
     phase,
-    rolls: game.rolls,
+    rolls: [...game.rolls],
     startedAt: game.startedAt,
     updatedAt: Date.now(),
   };
@@ -83,74 +102,35 @@ export function buildGameSnapshot(
 }
 
 /**
- * Upserts the snapshot for a game. Fire-and-forget: never throws and never
- * blocks game flow on Mongo availability.
+ * Upserts the snapshot for a game. Never rejects and need not be awaited;
+ * resolves with whether it was written, for the caller whose next step
+ * depends on it.
  */
 export function persistGameSnapshot(
   gameId: string,
   guildId: string,
   game: GameState,
   phase: GamePhase,
-  extras?: {
-    pendingTimeout?: PendingTimeoutData;
-    pendingResult?: DeathrollGameSnapshot["pendingResult"];
-  },
-): void {
-  try {
-    const snapshot = buildGameSnapshot(gameId, guildId, game, phase, extras);
-    // pendingTimeout/pendingResult are cleared unless re-provided so a
-    // phase rollback (e.g. DoN accepted) can't leave stale outcome data.
-    const unset = buildUnsetFields(extras);
-    const update =
-      Object.keys(unset).length > 0
-        ? { $set: snapshot, $unset: unset }
-        : { $set: snapshot };
-    getActiveGamesCollection()
-      .updateOne({ gameId }, update, { upsert: true })
-      .catch((err: unknown) =>
-        console.error(
-          `[deathroll] Failed to persist snapshot for ${gameId}:`,
-          utilities.errorMessage(err),
-        ),
-      );
-  } catch (err: unknown) {
-    console.error(
-      `[deathroll] Failed to persist snapshot for ${gameId}:`,
-      utilities.errorMessage(err),
-    );
-  }
-}
-
-function buildUnsetFields(extras?: {
-  pendingTimeout?: PendingTimeoutData;
-  pendingResult?: DeathrollGameSnapshot["pendingResult"];
-}) {
-  const unset: Record<string, ""> = {};
-  if (!extras?.pendingTimeout) unset.pendingTimeout = "";
-  if (!extras?.pendingResult) unset.pendingResult = "";
-  return unset;
+  extras: OutcomeExtras = {},
+): Promise<boolean> {
+  // pendingTimeout/pendingResult are cleared unless re-provided so a
+  // phase rollback (e.g. DoN accepted) can't leave stale outcome data.
+  const stale = (["pendingTimeout", "pendingResult"] as const).filter(
+    (field) => !extras[field],
+  );
+  return snapshots.save(
+    gameId,
+    buildGameSnapshot(gameId, guildId, game, phase, extras),
+    stale,
+  );
 }
 
 /**
  * Deletes the snapshot for a resolved game (result saved, declined, or
- * expired). Fire-and-forget: never throws.
+ * expired). Never rejects.
  */
-export function deleteGameSnapshot(gameId: string): void {
-  try {
-    getActiveGamesCollection()
-      .deleteOne({ gameId })
-      .catch((err: unknown) =>
-        console.error(
-          `[deathroll] Failed to delete snapshot for ${gameId}:`,
-          utilities.errorMessage(err),
-        ),
-      );
-  } catch (err: unknown) {
-    console.error(
-      `[deathroll] Failed to delete snapshot for ${gameId}:`,
-      utilities.errorMessage(err),
-    );
-  }
+export function deleteGameSnapshot(gameId: string): Promise<boolean> {
+  return snapshots.remove(gameId);
 }
 
 // ─── Boot Reconciliation ──────────────────────────────────────────────
@@ -175,135 +155,100 @@ function snapshotToGameState(doc: DeathrollGameSnapshot): GameState {
     currentMessageId: doc.currentMessageId,
     timeoutMultiplier: doc.timeoutMultiplier || 1,
     wager: doc.wager || 0,
+    stakes: snapshotStakes(doc),
   };
 }
 
+function snapshotStakes(doc: DeathrollGameSnapshot): Stake[] {
+  if (doc.stakes) return doc.stakes;
+  return [doc.initiator, doc.opponent]
+    .filter((userId) => userId !== null)
+    .map((userId) => ({ userId }));
+}
+
+/** Applies the timeout of a loser whose DoN offer never resolved. */
+async function applyInterruptedTimeout(
+  client: Client,
+  guildId: string,
+  { loserId, timeoutDuration }: PendingTimeoutData,
+) {
+  const guild = await client.guilds.fetch(guildId).catch(() => null);
+  const member = await guild?.members.fetch(loserId).catch(() => null);
+  if (!member) return;
+  const result = await tryTimeoutMember(
+    member,
+    timeoutDuration,
+    `Lost a deathroll game (${timeoutDuration / 60000}min) — applied after bot restart`,
+  );
+  if (!result.ok) {
+    console.warn(
+      `[deathroll] Could not apply post-restart timeout to ${loserId}: ${result.error}`,
+    );
+  }
+}
+
 /**
- * On boot: sweep leftover DeathrollActiveGames docs from before a restart.
- * For each doc, best-effort:
- *  1. Edit the live game message to say the game was interrupted (and
- *     strip its buttons so stale collectors can't be clicked).
- *  2. Apply a pending timeout if one was recorded (DoN offer never resolved).
- *  3. Save the game result if the outcome was already determined.
- * Each doc is deleted after handling; one bad doc never aborts the loop.
+ * Closes one interrupted game. Resolves with whether its gold is settled;
+ * when not, the snapshot stays for the retries and the next start.
+ */
+async function reconcileGame(client: Client, doc: DeathrollGameSnapshot) {
+  const { gameId, guildId, pendingTimeout } = doc;
+  await closeInterruptedMessage(
+    client,
+    doc,
+    "⚠️ This deathroll game was interrupted by a bot restart.",
+  );
+  if (pendingTimeout) {
+    await applyInterruptedTimeout(client, guildId, pendingTimeout);
+  }
+  await snapshots.markAnnounced(gameId, ["pendingTimeout"]);
+
+  return settleGold(`interrupted deathroll ${gameId}`, async () => {
+    if (doc.phase === "don_pending" && doc.pendingResult) {
+      await saveGameResult(guildId, snapshotToGameState(doc), {
+        endReason: "interrupted",
+        ...doc.pendingResult,
+      });
+    } else {
+      await returnStakes(
+        guildId,
+        snapshotStakes(doc),
+        doc.wager || 0,
+        "deathroll_refund",
+        { gameId, restart: true },
+      );
+    }
+    await deleteGameSnapshot(gameId);
+  });
+}
+
+/**
+ * On boot: sweep leftover DeathrollActiveGames docs from before a restart,
+ * then return the wagers no doc accounts for. One bad doc never aborts the
+ * loop.
  */
 export async function reconcileInterruptedGames(client: Client) {
-  let docs: DeathrollGameSnapshot[];
-  try {
-    docs = (await getActiveGamesCollection()
-      .find({})
-      .toArray()) as unknown as DeathrollGameSnapshot[];
-  } catch (err: unknown) {
-    console.error(
-      "[deathroll] Failed to fetch interrupted games:",
-      utilities.errorMessage(err),
-    );
-    return;
-  }
-
-  if (docs.length === 0) return;
-  console.log(
-    `🎲 [deathroll] Reconciling ${docs.length} interrupted game${docs.length !== 1 ? "s" : ""} after restart`,
-  );
-
-  for (const doc of docs) {
-    try {
-      const guild = await client.guilds.fetch(doc.guildId).catch(() => null);
-
-      // 1. Mark the live game message as interrupted and remove buttons.
-      const liveMessageId = doc.currentMessageId;
-      if (guild && doc.channelId && liveMessageId) {
-        const channel = (await guild.channels
-          .fetch(doc.channelId)
-          .catch(() => null)) as GuildTextBasedChannel | null;
-        if (channel && channel.isTextBased()) {
-          const message = await channel.messages
-            .fetch(liveMessageId)
-            .catch(() => null);
-          if (message) {
-            await message
-              .edit({
-                content:
-                  message.content +
-                  "\n\n⚠️ This deathroll game was interrupted by a bot restart.",
-                components: [],
-              })
-              .catch(() => {});
-          }
-        }
-      }
-
-      // 2. Apply a recorded pending timeout (loser lost, DoN never resolved).
-      if (guild && doc.pendingTimeout) {
-        const member = await guild.members
-          .fetch(doc.pendingTimeout.loserId)
-          .catch(() => null);
-        if (member) {
-          const timeoutMinutes = doc.pendingTimeout.timeoutDuration / 60000;
-          const result = await tryTimeoutMember(
-            member,
-            doc.pendingTimeout.timeoutDuration,
-            `Lost a deathroll game (${timeoutMinutes}min) — applied after bot restart`,
-          );
-          if (!result.ok) {
-            console.warn(
-              `[deathroll] Could not apply post-restart timeout to ${doc.pendingTimeout.loserId}: ${result.error}`,
-            );
-          }
-        }
-      }
-
-      // 3. Save the result when the outcome was already determined
-      //    (saveGameResult also pays out any escrowed wager pot).
-      if (doc.phase === "don_pending" && doc.pendingResult) {
-        await saveGameResult(
-          doc.guildId,
-          snapshotToGameState(doc),
-          doc.pendingResult.winnerId,
-          doc.pendingResult.loserId,
-          doc.pendingResult.winnerInfo,
-          doc.pendingResult.loserInfo,
-          "interrupted",
-        ).catch((err: unknown) =>
-          console.error(
-            `[deathroll] Failed to save interrupted game ${doc.gameId}:`,
-            utilities.errorMessage(err),
-          ),
-        );
-      } else if ((doc.wager || 0) > 0) {
-        // No result was ever determined — the game is voided, so return
-        // the escrowed wagers to everyone who paid in.
-        await adjustGold(
-          doc.guildId,
-          doc.initiator,
-          doc.wager,
-          "deathroll_refund",
-          { meta: { gameId: doc.gameId, restart: true } },
-        );
-        if (doc.opponent) {
-          await adjustGold(
-            doc.guildId,
-            doc.opponent,
-            doc.wager,
-            "deathroll_refund",
-            { meta: { gameId: doc.gameId, restart: true } },
-          );
-        }
-      }
-    } catch (err: unknown) {
-      console.error(
-        `[deathroll] Error reconciling game ${doc.gameId}:`,
-        utilities.errorMessage(err),
+  await settleGold("the interrupted deathrolls", async () => {
+    const docs = await snapshots.fetchInterrupted();
+    if (docs.length > 0) {
+      console.log(
+        `🎲 [deathroll] Reconciling ${docs.length} interrupted game${docs.length !== 1 ? "s" : ""} after restart`,
       );
-    } finally {
-      await getActiveGamesCollection()
-        .deleteOne({ gameId: doc.gameId })
-        .catch((err: unknown) =>
-          console.error(
-            `[deathroll] Failed to delete reconciled game ${doc.gameId}:`,
-            utilities.errorMessage(err),
-          ),
-        );
     }
-  }
+    const unpaid = new Set<string>();
+    for (const doc of docs) {
+      const settled = await reconcileGame(client, doc).catch((err: unknown) => {
+        console.error(
+          `[deathroll] Error reconciling game ${doc.gameId}:`,
+          utilities.errorMessage(err),
+        );
+        return false;
+      });
+      if (settled) continue;
+      for (const { stakeKey } of doc.stakes ?? []) {
+        if (stakeKey) unpaid.add(stakeKey);
+      }
+    }
+    await returnAbandonedStakes("deathroll_wager", "deathroll_refund", unpaid);
+  });
 }

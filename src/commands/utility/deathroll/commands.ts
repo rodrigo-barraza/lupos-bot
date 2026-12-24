@@ -5,7 +5,11 @@
  */
 
 import { EmbedBuilder, PermissionFlagsBits } from "discord.js";
-import type { ChatInputCommandInteraction, GuildMember } from "discord.js";
+import type {
+  ChatInputCommandInteraction,
+  GuildMember,
+  User,
+} from "discord.js";
 import config from "#root/config.ts";
 import { truncateAtLineBoundary } from "../commandUtils.ts";
 import {
@@ -20,11 +24,85 @@ import {
   fetchSinglePlayerStats,
   fetchTopRivals,
 } from "./repository.ts";
-import { adjustGold } from "../gold/goldRepository.ts";
+import { takeStake } from "../gold/goldEscrow.ts";
 import { HOUSE_RAKE, computeWagerPot, formatGold } from "../gold/goldMath.ts";
 import type { RankedPlayer } from "./repository.ts";
 import { buildEngageDeclineRow } from "./render.ts";
-import { createEngageCollector, createGame } from "./gameState.ts";
+import { createEngageCollector, createGame, voidGame } from "./gameState.ts";
+import type { GameState } from "./types.ts";
+
+/** Why this challenge cannot be made, or null when it can. */
+async function refuseChallenge(
+  interaction: ChatInputCommandInteraction,
+  targetUser: User | null,
+): Promise<string | null> {
+  const guild = interaction.guild!;
+  if (
+    !guild.members.me?.permissions.has(PermissionFlagsBits.ModerateMembers)
+  ) {
+    return "🎲 I don't have permission to timeout members!";
+  }
+  const member = interaction.member as GuildMember;
+  if (!member || !member.moderatable) {
+    return "🎲 You can't be timed out (you have higher permissions), so you can't play deathroll!";
+  }
+  if (!targetUser) return null;
+  if (targetUser.id === interaction.user.id) {
+    return "🎲 You can't challenge yourself!";
+  }
+  if (targetUser.bot) return "🎲 You can't challenge a bot!";
+  const targetMember = await guild.members
+    .fetch(targetUser.id)
+    .catch(() => null);
+  if (!targetMember) return "🎲 That user is not in this server!";
+  return targetMember.moderatable
+    ? null
+    : "🎲 That user can't be timed out (they have higher permissions)!";
+}
+
+/** Posts the challenge with its accept and decline buttons. */
+async function postChallenge(
+  interaction: ChatInputCommandInteraction,
+  targetUser: User | null,
+  { startingNumber, wager }: { startingNumber: number; wager: number },
+) {
+  const guild = interaction.guild!;
+  const userId = interaction.user.id;
+  const initiatorStats = await fetchSinglePlayerStats(guild.id, userId);
+  const targetStats = targetUser
+    ? await fetchSinglePlayerStats(guild.id, targetUser.id)
+    : null;
+  const targetMember = targetUser
+    ? await guild.members.fetch(targetUser.id).catch(() => null)
+    : null;
+
+  const wagerSuffix = wager > 0 ? ` · ${wager}g wager` : "";
+  const buttonLabel = targetMember
+    ? `Accept Deathroll ${targetMember.displayName} (0-${startingNumber})${wagerSuffix}`
+    : `Accept Deathroll (0-${startingNumber})${wagerSuffix}`;
+
+  const initiatorRecord = formatStatsString(initiatorStats || {});
+  let content = `🎲 <@${userId}>${initiatorRecord} has started a deathroll from **${startingNumber}**!\n`;
+  if (wager > 0) {
+    content += `💰 Both players stake **${formatGold(wager)}** — winner takes **${formatGold(computeWagerPot(wager, 2))}** (${Math.round(HOUSE_RAKE * 100)}% house rake).\n`;
+  }
+  content += `\n`;
+
+  if (targetUser) {
+    const targetRecord = formatStatsString(targetStats || {});
+    content +=
+      `<@${targetUser.id}>${targetRecord}, you have been challenged!\n` +
+      `Click the button below to accept or decline! The loser gets timed out for ${BASE_TIMEOUT_MINUTES} minutes.`;
+  } else {
+    content += `Click the button below to engage! The loser gets timed out for ${BASE_TIMEOUT_MINUTES} minutes.`;
+  }
+
+  return interaction.editReply({
+    content,
+    components: buildEngageDeclineRow(interaction.id, buttonLabel),
+    allowedMentions: { users: targetUser ? [targetUser.id] : [] },
+  });
+}
 
 /**
  * /deathroll command handler
@@ -40,65 +118,29 @@ export async function executeDeathroll(
 
   await interaction.deferReply();
 
-  if (
-    !interaction.guild!.members.me?.permissions.has(
-      PermissionFlagsBits.ModerateMembers,
-    )
-  ) {
-    return interaction.editReply({
-      content: "🎲 I don't have permission to timeout members!",
-    });
-  }
-
-  const member = interaction.member as GuildMember;
-  if (!member || !member.moderatable) {
-    return interaction.editReply({
-      content:
-        "🎲 You can't be timed out (you have higher permissions), so you can't play deathroll!",
-    });
-  }
-
-  let targetMember = null;
-  if (targetUser) {
-    if (targetUser.id === userId) {
-      return interaction.editReply({
-        content: "🎲 You can't challenge yourself!",
-      });
-    }
-    if (targetUser.bot) {
-      return interaction.editReply({
-        content: "🎲 You can't challenge a bot!",
-      });
-    }
-
-    targetMember = await interaction
-      .guild!.members.fetch(targetUser.id)
-      .catch(() => null);
-
-    if (!targetMember) {
-      return interaction.editReply({
-        content: "🎲 That user is not in this server!",
-      });
-    }
-    if (!targetMember.moderatable) {
-      return interaction.editReply({
-        content:
-          "🎲 That user can't be timed out (they have higher permissions)!",
-      });
-    }
-  }
+  const refusal = await refuseChallenge(interaction, targetUser);
+  if (refusal) return interaction.editReply({ content: refusal });
 
   const guildId = interaction.guild!.id;
+  const gameId = `${interaction.channelId}_${interaction.id}`;
+  const stake = { userId, stakeKey: interaction.id };
 
-  // The initiator's wager goes into escrow up front; it's refunded on
+  // The initiator's wager is held up front; it's refunded on
   // decline/expiry and paid out (minus rake) when a result is saved.
   if (wager > 0) {
-    const debit = await adjustGold(guildId, userId, -wager, "deathroll_wager", {
-      userInfo: {
-        username: interaction.user.username,
-        displayName: member.displayName,
+    const debit = await takeStake(
+      guildId,
+      { ...stake, amount: wager },
+      "deathroll_wager",
+      "deathroll_refund",
+      {
+        userInfo: {
+          username: interaction.user.username,
+          displayName: (interaction.member as GuildMember).displayName,
+        },
+        meta: { gameId },
       },
-    });
+    );
     if (!debit.ok) {
       return interaction.editReply({
         content:
@@ -109,63 +151,38 @@ export async function executeDeathroll(
     }
   }
 
-  const initiatorStats = await fetchSinglePlayerStats(guildId, userId);
-  const targetStats = targetUser
-    ? await fetchSinglePlayerStats(guildId, targetUser.id)
-    : null;
-
-  const wagerSuffix = wager > 0 ? ` · ${wager}g wager` : "";
-  const buttonLabel =
-    targetUser && targetMember
-      ? `Accept Deathroll ${targetMember.displayName} (0-${startingNumber})${wagerSuffix}`
-      : `Accept Deathroll (0-${startingNumber})${wagerSuffix}`;
-
-  const initiatorRecord = formatStatsString(initiatorStats || {});
-  let content = `🎲 <@${interaction.user.id}>${initiatorRecord} has started a deathroll from **${startingNumber}**!\n`;
-  if (wager > 0) {
-    content += `💰 Both players stake **${formatGold(wager)}** — winner takes **${formatGold(computeWagerPot(wager, 2))}** (${Math.round(HOUSE_RAKE * 100)}% house rake).\n`;
-  }
-  content += `\n`;
-
-  if (targetUser) {
-    const targetRecord = formatStatsString(targetStats || {});
-    content +=
-      `<@${targetUser.id}>${targetRecord}, you have been challenged!\n` +
-      `Click the button below to accept or decline! The loser gets timed out for ${BASE_TIMEOUT_MINUTES} minutes.`;
-  } else {
-    content += `Click the button below to engage! The loser gets timed out for ${BASE_TIMEOUT_MINUTES} minutes.`;
-  }
-
-  const reply = await interaction.editReply({
-    content,
-    components: buildEngageDeclineRow(interaction.id, buttonLabel),
-  });
-
-  const gameId = `${interaction.channelId}_${interaction.id}`;
-  createGame(
-    gameId,
-    guildId,
-    {
-      initiator: interaction.user.id,
-      initiatorName: interaction.user.username,
-      opponent: null,
-      opponentName: null,
-      targetUserId: targetUser ? targetUser.id : null,
-      currentNumber: startingNumber,
-      currentTurn: null,
-      messageId: reply.id,
-      channelId: interaction.channelId,
-      startingNumber: startingNumber,
-      rolls: [],
-      startedAt: now,
-      currentMessageId: reply.id,
-      timeoutMultiplier: 1,
+  const game: GameState = {
+    initiator: userId,
+    initiatorName: interaction.user.username,
+    opponent: null,
+    opponentName: null,
+    targetUserId: targetUser ? targetUser.id : null,
+    currentNumber: startingNumber,
+    currentTurn: null,
+    messageId: "",
+    channelId: interaction.channelId,
+    startingNumber,
+    rolls: [],
+    startedAt: now,
+    currentMessageId: null,
+    timeoutMultiplier: 1,
+    wager,
+    stakes: wager > 0 ? [stake] : [],
+  };
+  try {
+    const reply = await postChallenge(interaction, targetUser, {
+      startingNumber,
       wager,
-    },
-    "pending",
-  );
-
-  createEngageCollector(reply, gameId, interaction);
+    });
+    game.messageId = reply.id;
+    game.currentMessageId = reply.id;
+    createGame(gameId, guildId, game, "pending");
+    createEngageCollector(reply, gameId, interaction);
+  } catch (error: unknown) {
+    // Nobody can accept a challenge that was not posted.
+    await voidGame(gameId, guildId, game, "challenge not posted");
+    throw error;
+  }
 }
 
 /**

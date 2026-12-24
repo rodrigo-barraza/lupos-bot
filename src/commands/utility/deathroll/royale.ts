@@ -23,17 +23,26 @@ import type {
   Collection,
   Guild,
   GuildMember,
-  GuildTextBasedChannel,
   Message,
 } from "discord.js";
 import { shuffleArray, tryTimeoutMember } from "../commandUtils.ts";
-import { adjustGold } from "../gold/goldRepository.ts";
+import type { Stake } from "../gold/goldEscrow.ts";
+import { fetchWallet } from "../gold/goldRepository.ts";
 import { HOUSE_RAKE, computeRoyalePot, formatGold } from "../gold/goldMath.ts";
 import { BASE_TIMEOUT, BASE_TIMEOUT_MINUTES } from "./mmr.ts";
 import {
-  deleteRoyaleSnapshot,
+  postGameMessage,
+  postInChannel,
+  replyPrivately,
+  updateClicked,
+} from "./posting.ts";
+import type { PostMessage } from "./posting.ts";
+import {
   persistRoyaleSnapshot,
-  saveRoyaleResult,
+  refundRoyale,
+  returnEntry,
+  settleRoyale,
+  takeEntry,
 } from "./royalePersistence.ts";
 import type { GameRoll } from "./types.ts";
 
@@ -49,13 +58,14 @@ const TURN_IDLE_MS = 2 * 60 * 1000;
 /** Timeout sting for a mid-game elimination (the final loser gets the
  * full 1v1 BASE_TIMEOUT instead). */
 const ELIMINATION_TIMEOUT_MS = 60 * 1000;
+/** The end reason of a collector this module stopped itself. */
+const STOPPED = "manually stopped";
 /** Max rolls shown in the live message (content must stay under 2000). */
 const ROLL_HISTORY_TAIL = 10;
 
 // ─── State ────────────────────────────────────────────────────────────
 
-export interface RoyalePlayer {
-  userId: string;
+export interface RoyalePlayer extends Stake {
   username: string;
   displayName: string;
 }
@@ -76,6 +86,8 @@ export interface RoyaleState {
   maxPlayers: number;
   phase: RoyalePhase;
   players: RoyalePlayer[];
+  /** Members whose wager is being taken: their seat is already theirs. */
+  joining: Set<string>;
   turnOrder: string[];
   eliminated: RoyaleElimination[];
   currentTurn: string | null;
@@ -122,6 +134,7 @@ export function createRoyaleState(options: {
     maxPlayers: options.maxPlayers,
     phase: "lobby",
     players: [options.host],
+    joining: new Set(),
     turnOrder: [],
     eliminated: [],
     currentTurn: null,
@@ -343,34 +356,43 @@ const activeRoyaleCollectors = new Map<
 function stopRoyaleCollector(gameId: string) {
   const collector = activeRoyaleCollectors.get(gameId);
   if (collector) {
-    collector.stop("manually stopped");
+    collector.stop(STOPPED);
     activeRoyaleCollectors.delete(gameId);
   }
 }
 
-function cleanupRoyale(gameId: string) {
+/** Takes a royale off the board: from here on every click finds it closed. */
+function closeRoyale(gameId: string, state: RoyaleState) {
+  state.phase = "done";
   activeRoyales.delete(gameId);
-  activeRoyaleCollectors.delete(gameId);
-  deleteRoyaleSnapshot(gameId);
+  stopRoyaleCollector(gameId);
 }
 
-async function refundAllWagers(state: RoyaleState, gameId: string) {
-  if (state.wager <= 0) return;
-  for (const player of state.players) {
-    await adjustGold(
-      state.guildId,
-      player.userId,
-      state.wager,
-      "royale_refund",
-      {
-        userInfo: {
-          username: player.username,
-          displayName: player.displayName,
-        },
-        meta: { gameId },
-      },
-    );
-  }
+/** Ends a royale nobody won: it closes at once and every wager goes back. */
+function voidRoyale(gameId: string, state: RoyaleState, cause: string) {
+  closeRoyale(gameId, state);
+  return refundRoyale(gameId, state, cause);
+}
+
+function refundNotice(state: RoyaleState, refunded: boolean) {
+  if (state.wager <= 0) return "";
+  return refunded
+    ? " All wagers refunded."
+    : " All wagers are on their way back.";
+}
+
+/** Voids a royale that can go no further and says so in one line. */
+async function callOffRoyale(
+  gameId: string,
+  state: RoyaleState,
+  cause: string,
+  channel: unknown,
+) {
+  const refunded = await voidRoyale(gameId, state, cause);
+  await postInChannel(channel, {
+    content: `⚔️ ${playerMention(state.hostId)}'s deathroll royale was called off.${refundNotice(state, refunded)}`,
+    allowedMentions: { users: [] },
+  });
 }
 
 // ─── Command Handler ──────────────────────────────────────────────────
@@ -406,36 +428,14 @@ export async function executeDeathrollRoyale(
     });
   }
 
-  const guildId = interaction.guild!.id;
-  const host: RoyalePlayer = {
+  const host = {
     userId: interaction.user.id,
+    stakeKey: interaction.id,
     username: interaction.user.username,
     displayName: member.displayName,
   };
-
-  // The host pays their wager up front, exactly like a joiner.
-  if (wager > 0) {
-    const debit = await adjustGold(
-      guildId,
-      host.userId,
-      -wager,
-      "royale_wager",
-      {
-        userInfo: { username: host.username, displayName: host.displayName },
-      },
-    );
-    if (!debit.ok) {
-      return interaction.editReply({
-        content:
-          debit.error === "insufficient"
-            ? `⚔️ You don't have ${formatGold(wager)} to wager! Check /gold balance.`
-            : "⚔️ Couldn't take your wager — please try again.",
-      });
-    }
-  }
-
   const state = createRoyaleState({
-    guildId,
+    guildId: interaction.guild!.id,
     channelId: interaction.channelId,
     host,
     startingNumber,
@@ -443,19 +443,34 @@ export async function executeDeathrollRoyale(
     maxPlayers,
     now: Date.now(),
   });
-
-  const expiresAtUnix = Math.floor((Date.now() + LOBBY_LIFETIME_MS) / 1000);
-  const reply = await interaction.editReply({
-    content: formatRoyaleLobby(state, expiresAtUnix),
-    components: buildRoyaleLobbyRow(interaction.id, wager),
-  });
-
   const gameId = `${interaction.channelId}_${interaction.id}`;
-  state.currentMessageId = reply.id;
-  activeRoyales.set(gameId, state);
-  persistRoyaleSnapshot(gameId, state);
 
-  createLobbyCollector(reply, gameId, expiresAtUnix);
+  // The host pays their wager up front, exactly like a joiner.
+  const entry = await takeEntry(state, host, gameId);
+  if (!entry.ok) {
+    return interaction.editReply({
+      content:
+        entry.error === "insufficient"
+          ? `⚔️ You don't have ${formatGold(wager)} to wager! Check /gold balance.`
+          : "⚔️ Couldn't take your wager — please try again.",
+    });
+  }
+
+  try {
+    const expiresAtUnix = Math.floor((Date.now() + LOBBY_LIFETIME_MS) / 1000);
+    const reply = await interaction.editReply({
+      content: formatRoyaleLobby(state, expiresAtUnix),
+      components: buildRoyaleLobbyRow(interaction.id, wager),
+    });
+    state.currentMessageId = reply.id;
+    activeRoyales.set(gameId, state);
+    void persistRoyaleSnapshot(gameId, state);
+    createLobbyCollector(reply, gameId, expiresAtUnix);
+  } catch (error: unknown) {
+    // Nobody can join a lobby that was not posted.
+    await voidRoyale(gameId, state, "lobby not posted");
+    throw error;
+  }
 }
 
 // ─── Lobby Collector ──────────────────────────────────────────────────
@@ -474,7 +489,7 @@ function createLobbyCollector(
     try {
       const customId = buttonInteraction.customId;
       if (customId.startsWith("droyale_join_")) {
-        await handleJoin(buttonInteraction, gameId, expiresAtUnix, collector);
+        await handleJoin(buttonInteraction, gameId, expiresAtUnix);
       } else if (customId.startsWith("droyale_leave_")) {
         await handleLeave(buttonInteraction, gameId, expiresAtUnix);
       } else if (customId.startsWith("droyale_start_")) {
@@ -483,7 +498,7 @@ function createLobbyCollector(
         await handleCancel(buttonInteraction, gameId);
       }
     } catch (error: unknown) {
-      console.error("Error in royale lobby collector:", error);
+      await callOffBroken(error, gameId, buttonInteraction.channel);
     }
   });
 
@@ -493,101 +508,108 @@ function createLobbyCollector(
       _collected: Collection<string, ButtonInteraction>,
       reason: string,
     ) => {
-      if (reason === "manually stopped") return;
       const state = activeRoyales.get(gameId);
-      if (!state || state.phase !== "lobby") return;
-
-      await refundAllWagers(state, gameId);
+      if (reason === STOPPED || !state || state.phase !== "lobby") return;
+      if (reason !== "time") {
+        const cause = `lobby lost (${reason})`;
+        await callOffRoyale(gameId, state, cause, message.channel);
+        return;
+      }
+      const refunded = await voidRoyale(gameId, state, "lobby expired");
       await message
         .edit({
           content:
             `⚔️ ${playerMention(state.hostId)}'s deathroll royale expired — not enough fighters showed up!` +
-            (state.wager > 0 ? " All wagers refunded." : ""),
+            refundNotice(state, refunded),
           components: [],
         })
         .catch(() => {});
-      cleanupRoyale(gameId);
     },
   );
+}
+
+/** A button handler broke: the royale is called off rather than stuck. */
+async function callOffBroken(error: unknown, gameId: string, channel: unknown) {
+  console.error("Error handling a royale button:", error);
+  const state = activeRoyales.get(gameId);
+  if (state) await callOffRoyale(gameId, state, "button handler failed", channel);
+}
+
+/** The royale while its lobby takes players; tells the clicker when not. */
+async function findOpenLobby(
+  buttonInteraction: ButtonInteraction,
+  gameId: string,
+) {
+  const state = activeRoyales.get(gameId);
+  if (state?.phase === "lobby") return state;
+  await replyPrivately(
+    buttonInteraction,
+    "⚔️ This royale is no longer open!",
+  );
+  return null;
+}
+
+/** Why this member cannot join, or null when they can. */
+function refuseJoin(state: RoyaleState, userId: string, member: GuildMember) {
+  if (state.players.some((p: RoyalePlayer) => p.userId === userId)) {
+    return "⚔️ You're already in! Waiting for the host to start.";
+  }
+  if (state.joining.has(userId)) return "⚔️ You're already being let in!";
+  if (state.players.length + state.joining.size >= state.maxPlayers) {
+    return "⚔️ This royale is full!";
+  }
+  return member?.moderatable
+    ? null
+    : "⚔️ You can't be timed out (higher permissions), so you can't join!";
 }
 
 async function handleJoin(
   buttonInteraction: ButtonInteraction,
   gameId: string,
   expiresAtUnix: number,
-  collector: { stop(reason?: string): void },
 ) {
-  const state = activeRoyales.get(gameId);
-  if (!state || state.phase !== "lobby") {
-    return buttonInteraction.reply({
-      content: "⚔️ This royale is no longer open!",
-      ephemeral: true,
-    });
-  }
-
+  const state = await findOpenLobby(buttonInteraction, gameId);
+  if (!state) return;
   const userId = buttonInteraction.user.id;
-  if (state.players.some((p: RoyalePlayer) => p.userId === userId)) {
-    return buttonInteraction.reply({
-      content: "⚔️ You're already in! Waiting for the host to start.",
-      ephemeral: true,
-    });
-  }
-  if (state.players.length >= state.maxPlayers) {
-    return buttonInteraction.reply({
-      content: "⚔️ This royale is full!",
-      ephemeral: true,
-    });
-  }
-
   const member = buttonInteraction.member as GuildMember;
-  if (!member || !member.moderatable) {
-    return buttonInteraction.reply({
-      content:
-        "⚔️ You can't be timed out (higher permissions), so you can't join!",
-      ephemeral: true,
-    });
-  }
+  const refusal = refuseJoin(state, userId, member);
+  if (refusal) return replyPrivately(buttonInteraction, refusal);
 
-  if (state.wager > 0) {
-    const debit = await adjustGold(
-      state.guildId,
-      userId,
-      -state.wager,
-      "royale_wager",
-      {
-        userInfo: {
-          username: buttonInteraction.user.username,
-          displayName: member.displayName,
-        },
-        meta: { gameId },
-      },
-    );
-    if (!debit.ok) {
-      return buttonInteraction.reply({
-        content:
-          debit.error === "insufficient"
-            ? `⚔️ You need ${formatGold(state.wager)} to enter! Check /gold balance.`
-            : "⚔️ Couldn't take your wager — please try again.",
-        ephemeral: true,
-      });
-    }
-  }
-
-  state.players.push({
+  const player = {
     userId,
+    stakeKey: buttonInteraction.id,
     username: buttonInteraction.user.username,
     displayName: member.displayName,
-  });
-  persistRoyaleSnapshot(gameId, state);
+  };
+  state.joining.add(userId);
+  const entry = await takeEntry(state, player, gameId);
+  state.joining.delete(userId);
+  if (!entry.ok) {
+    return replyPrivately(
+      buttonInteraction,
+      entry.error === "insufficient"
+        ? `⚔️ You need ${formatGold(state.wager)} to enter! Check /gold balance.`
+        : "⚔️ Couldn't take your wager — please try again.",
+    );
+  }
+  if (state.phase !== "lobby") {
+    const refunded = await returnEntry(state, player, gameId, "lobby closed");
+    const wagerNote = refunded
+      ? " Your wager was refunded."
+      : " Your wager is on its way back.";
+    return replyPrivately(
+      buttonInteraction,
+      `⚔️ The lobby closed before you got in!${state.wager > 0 ? wagerNote : ""}`,
+    );
+  }
 
+  state.players.push(player);
+  void persistRoyaleSnapshot(gameId, state);
   if (state.players.length >= state.maxPlayers) {
-    collector.stop("manually stopped");
-    activeRoyaleCollectors.delete(gameId);
     await beginRoyale(buttonInteraction, gameId, state);
     return;
   }
-
-  await buttonInteraction.update({
+  await updateClicked(buttonInteraction, {
     content: formatRoyaleLobby(state, expiresAtUnix),
   });
 }
@@ -597,41 +619,34 @@ async function handleLeave(
   gameId: string,
   expiresAtUnix: number,
 ) {
-  const state = activeRoyales.get(gameId);
-  if (!state || state.phase !== "lobby") {
-    return buttonInteraction.reply({
-      content: "⚔️ This royale is no longer open!",
-      ephemeral: true,
-    });
-  }
-
+  const state = await findOpenLobby(buttonInteraction, gameId);
+  if (!state) return;
   const userId = buttonInteraction.user.id;
   if (userId === state.hostId) {
-    return buttonInteraction.reply({
-      content: "⚔️ You're the host — use Cancel to call the whole thing off.",
-      ephemeral: true,
-    });
+    return replyPrivately(
+      buttonInteraction,
+      "⚔️ You're the host — use Cancel to call the whole thing off.",
+    );
   }
   const index = state.players.findIndex(
     (p: RoyalePlayer) => p.userId === userId,
   );
   if (index === -1) {
-    return buttonInteraction.reply({
-      content: "⚔️ You're not in this royale!",
-      ephemeral: true,
-    });
+    return replyPrivately(
+      buttonInteraction,
+      "⚔️ You're not in this royale!",
+    );
   }
 
   const [player] = state.players.splice(index, 1);
-  if (state.wager > 0) {
-    await adjustGold(state.guildId, userId, state.wager, "royale_refund", {
-      userInfo: { username: player.username, displayName: player.displayName },
-      meta: { gameId, left: true },
-    });
+  void persistRoyaleSnapshot(gameId, state);
+  await returnEntry(state, player, gameId, "left the lobby");
+  // The royale may have started or closed while the wager went back.
+  if (state.phase !== "lobby") {
+    await buttonInteraction.deferUpdate().catch(() => {});
+    return;
   }
-  persistRoyaleSnapshot(gameId, state);
-
-  await buttonInteraction.update({
+  await updateClicked(buttonInteraction, {
     content: formatRoyaleLobby(state, expiresAtUnix),
   });
 }
@@ -640,27 +655,20 @@ async function handleStart(
   buttonInteraction: ButtonInteraction,
   gameId: string,
 ) {
-  const state = activeRoyales.get(gameId);
-  if (!state || state.phase !== "lobby") {
-    return buttonInteraction.reply({
-      content: "⚔️ This royale is no longer open!",
-      ephemeral: true,
-    });
-  }
+  const state = await findOpenLobby(buttonInteraction, gameId);
+  if (!state) return;
   if (buttonInteraction.user.id !== state.hostId) {
-    return buttonInteraction.reply({
-      content: "⚔️ Only the host can start the royale!",
-      ephemeral: true,
-    });
+    return replyPrivately(
+      buttonInteraction,
+      "⚔️ Only the host can start the royale!",
+    );
   }
   if (state.players.length < MIN_ROYALE_PLAYERS) {
-    return buttonInteraction.reply({
-      content: `⚔️ You need at least ${MIN_ROYALE_PLAYERS} players to start!`,
-      ephemeral: true,
-    });
+    return replyPrivately(
+      buttonInteraction,
+      `⚔️ You need at least ${MIN_ROYALE_PLAYERS} players to start!`,
+    );
   }
-
-  stopRoyaleCollector(gameId);
   await beginRoyale(buttonInteraction, gameId, state);
 }
 
@@ -668,53 +676,71 @@ async function handleCancel(
   buttonInteraction: ButtonInteraction,
   gameId: string,
 ) {
-  const state = activeRoyales.get(gameId);
-  if (!state || state.phase !== "lobby") {
-    return buttonInteraction.reply({
-      content: "⚔️ This royale is no longer open!",
-      ephemeral: true,
-    });
-  }
+  const state = await findOpenLobby(buttonInteraction, gameId);
+  if (!state) return;
   if (buttonInteraction.user.id !== state.hostId) {
-    return buttonInteraction.reply({
-      content: "⚔️ Only the host can cancel the royale!",
-      ephemeral: true,
-    });
+    return replyPrivately(
+      buttonInteraction,
+      "⚔️ Only the host can cancel the royale!",
+    );
   }
 
-  stopRoyaleCollector(gameId);
-  await refundAllWagers(state, gameId);
-  await buttonInteraction.update({
+  const refunded = await voidRoyale(gameId, state, "cancelled");
+  await updateClicked(buttonInteraction, {
     content:
       `⚔️ ${playerMention(state.hostId)}'s deathroll royale was cancelled.` +
-      (state.wager > 0 ? " All wagers refunded." : ""),
+      refundNotice(state, refunded),
     components: [],
   });
-  cleanupRoyale(gameId);
 }
 
 // ─── Game Flow ────────────────────────────────────────────────────────
 
+/** Locks the lobby at once, then shows the first turn. */
 async function beginRoyale(
   buttonInteraction: ButtonInteraction,
   gameId: string,
   state: RoyaleState,
 ) {
+  stopRoyaleCollector(gameId);
   startRoyale(state, Date.now());
-  persistRoyaleSnapshot(gameId, state);
+  void persistRoyaleSnapshot(gameId, state);
 
   await buttonInteraction.deferUpdate().catch(() => {});
   await buttonInteraction.message.delete().catch(() => {});
 
   const banner = `🎲 **The royale begins!** ${state.players.length} fighters enter — turn order is shuffled.`;
-  const newMessage = await buttonInteraction.followUp({
+  await postRoyaleTurn(
+    (message) => postGameMessage(buttonInteraction, message),
+    buttonInteraction.channel,
+    buttonInteraction.guild!,
+    gameId,
+    state,
+    banner,
+  );
+}
+
+/** Shows whose turn it is, or calls the royale off when it cannot. */
+async function postRoyaleTurn(
+  post: PostMessage,
+  channel: unknown,
+  guild: Guild,
+  gameId: string,
+  state: RoyaleState,
+  banner: string | null,
+) {
+  const message = await post({
     content: formatRoyaleGame(state, banner),
     components: buildRoyaleRollRow(gameId, state.currentNumber),
+    allowedMentions: { users: [state.currentTurn as string] },
   });
-
-  state.currentMessageId = newMessage.id;
-  persistRoyaleSnapshot(gameId, state);
-  createRoyaleRollCollector(newMessage, gameId, buttonInteraction.guild!);
+  if (!message) {
+    await callOffRoyale(gameId, state, "turn not posted", channel);
+    return;
+  }
+  state.currentMessageId = message.id;
+  void persistRoyaleSnapshot(gameId, state);
+  createRoyaleRollCollector(message, gameId, guild);
 }
 
 function createRoyaleRollCollector(
@@ -731,7 +757,7 @@ function createRoyaleRollCollector(
     try {
       await handleRoyaleRoll(buttonInteraction, gameId, guild);
     } catch (error: unknown) {
-      console.error("Error in royale roll collector:", error);
+      await callOffBroken(error, gameId, buttonInteraction.channel);
     }
   });
 
@@ -741,37 +767,44 @@ function createRoyaleRollCollector(
       _collected: Collection<string, ButtonInteraction>,
       reason: string,
     ) => {
-      if (reason === "manually stopped") return;
       const state = activeRoyales.get(gameId);
-      if (!state || state.phase !== "active" || !state.currentTurn) return;
-
-      // Turn timer expired — the current player forfeits.
-      const afkPlayerId = state.currentTurn;
-      const event = eliminateRoyalePlayer(state, afkPlayerId, true);
-      activeRoyaleCollectors.delete(gameId);
-
-      await message.edit({ components: [] }).catch(() => {});
-
-      const channel = message.channel as GuildTextBasedChannel;
+      if (reason === STOPPED || state?.phase !== "active") return;
+      if (reason !== "idle") {
+        // The message was taken away (deleted, or its channel was): the
+        // player had no chance to roll, so nobody lost.
+        const cause = `game message lost (${reason})`;
+        await callOffRoyale(gameId, state, cause, message.channel);
+        return;
+      }
       try {
-        if (event.type === "winner") {
-          await finishRoyale(guild, channel, state, gameId, event, null);
-        } else {
-          await applyEliminationSting(guild, afkPlayerId, true, false);
-          const banner = `⏱️ ${playerMention(afkPlayerId)} took too long and forfeits! 💀 Number resets to **${state.startingNumber}**.`;
-          const newMessage = await channel.send({
-            content: formatRoyaleGame(state, banner),
-            components: buildRoyaleRollRow(gameId, state.currentNumber),
-          });
-          state.currentMessageId = newMessage.id;
-          persistRoyaleSnapshot(gameId, state);
-          createRoyaleRollCollector(newMessage, gameId, guild);
-        }
+        await forfeitTurn(message, gameId, guild, state);
       } catch (error: unknown) {
-        console.error("Error handling royale turn timeout:", error);
+        await callOffBroken(error, gameId, message.channel);
       }
     },
   );
+}
+
+/** Turn timer expired — the current player forfeits. */
+async function forfeitTurn(
+  message: Message,
+  gameId: string,
+  guild: Guild,
+  state: RoyaleState,
+) {
+  const afkPlayerId = state.currentTurn as string;
+  const event = eliminateRoyalePlayer(state, afkPlayerId, true);
+  activeRoyaleCollectors.delete(gameId);
+  await message.edit({ components: [] }).catch(() => {});
+
+  const post: PostMessage = (next) => postInChannel(message.channel, next);
+  if (event.type === "winner") {
+    await finishRoyale(guild, post, state, gameId, event);
+    return;
+  }
+  await applyEliminationSting(guild, afkPlayerId, true, false);
+  const banner = `⏱️ ${playerMention(afkPlayerId)} took too long and forfeits! 💀 Number resets to **${state.startingNumber}**.`;
+  await postRoyaleTurn(post, message.channel, guild, gameId, state, banner);
 }
 
 async function handleRoyaleRoll(
@@ -781,24 +814,21 @@ async function handleRoyaleRoll(
 ) {
   const state = activeRoyales.get(gameId);
   if (!state || state.phase !== "active") {
-    return buttonInteraction.reply({
-      content: "⚔️ This royale is no longer active!",
-      ephemeral: true,
-    });
+    return replyPrivately(
+      buttonInteraction,
+      "⚔️ This royale is no longer active!",
+    );
   }
 
   const userId = buttonInteraction.user.id;
   if (isEliminated(state, userId)) {
-    return buttonInteraction.reply({
-      content: "💀 You've been eliminated — spectate and cope!",
-      ephemeral: true,
-    });
+    return replyPrivately(
+      buttonInteraction,
+      "💀 You've been eliminated — spectate and cope!",
+    );
   }
   if (userId !== state.currentTurn) {
-    return buttonInteraction.reply({
-      content: "⚔️ It's not your turn!",
-      ephemeral: true,
-    });
+    return replyPrivately(buttonInteraction, "⚔️ It's not your turn!");
   }
 
   stopRoyaleCollector(gameId);
@@ -806,15 +836,16 @@ async function handleRoyaleRoll(
   const roll = Math.floor(Math.random() * (state.currentNumber + 1));
   const event = applyRoyaleRoll(state, roll);
 
-  await buttonInteraction.update({ components: [] });
   const oldMessage = buttonInteraction.message;
+  await updateClicked(buttonInteraction, { components: [] });
   setTimeout(() => {
     oldMessage.delete().catch(() => {});
   }, 500);
 
+  const post: PostMessage = (message) =>
+    postGameMessage(buttonInteraction, message);
   if (event.type === "winner") {
-    const channel = buttonInteraction.channel as GuildTextBasedChannel;
-    await finishRoyale(guild, channel, state, gameId, event, buttonInteraction);
+    await finishRoyale(guild, post, state, gameId, event);
     return;
   }
 
@@ -823,15 +854,14 @@ async function handleRoyaleRoll(
     await applyEliminationSting(guild, event.userId, false, false);
     banner = `💥 ${playerMention(event.userId)} rolled **0** and is ELIMINATED! (1min timeout) Number resets to **${state.startingNumber}**.`;
   }
-
-  const newMessage = await buttonInteraction.followUp({
-    content: formatRoyaleGame(state, banner),
-    components: buildRoyaleRollRow(gameId, state.currentNumber),
-  });
-
-  state.currentMessageId = newMessage.id;
-  persistRoyaleSnapshot(gameId, state);
-  createRoyaleRollCollector(newMessage, gameId, guild);
+  await postRoyaleTurn(
+    post,
+    buttonInteraction.channel,
+    guild,
+    gameId,
+    state,
+    banner,
+  );
 }
 
 /**
@@ -860,41 +890,18 @@ async function applyEliminationSting(
 
 async function finishRoyale(
   guild: Guild,
-  channel: GuildTextBasedChannel,
+  post: PostMessage,
   state: RoyaleState,
   gameId: string,
   event: Extract<RoyaleRollEvent, { type: "winner" }>,
-  buttonInteraction: ButtonInteraction | null,
 ) {
-  const pot = computeRoyalePot(state.wager, state.players.length);
-
-  await applyEliminationSting(
-    guild,
-    event.finalLoserId,
-    event.finalForfeit,
-    true,
-  );
-
-  const payout = await adjustGold(
-    state.guildId,
-    event.winnerId,
-    pot,
-    "royale_pot",
-    {
-      userInfo: {
-        username:
-          state.players.find((p: RoyalePlayer) => p.userId === event.winnerId)
-            ?.username ?? event.winnerId,
-        displayName:
-          state.players.find((p: RoyalePlayer) => p.userId === event.winnerId)
-            ?.displayName ?? event.winnerId,
-      },
-      meta: { gameId },
-    },
-  );
+  const { winnerId, finalLoserId, finalForfeit } = event;
+  closeRoyale(gameId, state);
+  const paid = await settleRoyale(gameId, state, winnerId);
+  await applyEliminationSting(guild, finalLoserId, finalForfeit, true);
 
   const placements = [
-    event.winnerId,
+    winnerId,
     ...state.eliminated.map((e: RoyaleElimination) => e.userId).reverse(),
   ];
   const medals = ["👑", "🥈", "🥉"];
@@ -905,34 +912,20 @@ async function finishRoyale(
     })
     .join("\n");
 
-  let content = formatRoyaleGame(
-    { ...state, currentTurn: event.winnerId },
-    null,
-  );
+  let content = formatRoyaleGame({ ...state, currentTurn: winnerId }, null);
   // Strip the "it's your turn" tail — the game is over.
   content = content.substring(0, content.lastIndexOf("\nCurrent number:"));
-  content += `\n\n💀 ${playerMention(event.finalLoserId)} ${event.finalForfeit ? "forfeited" : "rolled **0**"} and has been timed out for ${BASE_TIMEOUT_MINUTES} minutes!\n`;
+  content += `\n\n💀 ${playerMention(finalLoserId)} ${finalForfeit ? "forfeited" : "rolled **0**"} and has been timed out for ${BASE_TIMEOUT_MINUTES} minutes!\n`;
   content += `-# 💰 Feeling generous? /gold ransom can buy them out early.\n`;
-  content += `🏆 **${playerMention(event.winnerId)} WINS THE ROYALE** and takes the pot: **${formatGold(pot)}**!`;
-  if (payout.ok) {
-    content += `\n-# New balance: ${formatGold(payout.balance)}\n`;
-  } else {
-    content += `\n`;
-  }
+  content += `🏆 **${playerMention(winnerId)} WINS THE ROYALE** and takes the pot: **${formatGold(computeRoyalePot(state.wager, state.players.length))}**!\n`;
+  content += await describePayout(state.guildId, winnerId, paid);
   content += `\n**Final Standings:**\n${placementLines}`;
 
-  const send = async () => {
-    if (buttonInteraction) {
-      return buttonInteraction.followUp({ content });
-    }
-    return channel.send({ content });
-  };
-  await send().catch((error: unknown) =>
-    console.error("Error posting royale finish:", error),
-  );
+  await post({ content, allowedMentions: { users: [winnerId] } });
+}
 
-  await saveRoyaleResult(gameId, state, event.winnerId).catch(
-    (error: unknown) => console.error("Error saving royale result:", error),
-  );
-  cleanupRoyale(gameId);
+async function describePayout(guildId: string, winnerId: string, paid: boolean) {
+  if (!paid) return "-# The pot is still on its way to them.\n";
+  const wallet = await fetchWallet(guildId, winnerId).catch(() => null);
+  return wallet ? `-# New balance: ${formatGold(wallet.balance)}\n` : "";
 }

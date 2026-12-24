@@ -3,6 +3,11 @@
  * activeCollectors maps, state-transition helpers, the button collectors,
  * and the win/loss handlers. Every state change is mirrored to Mongo via
  * persistence.ts so a restart can reconcile interrupted games.
+ *
+ * Every way out of a game ends in settleResult (someone won: saved and
+ * paid) or voidGame (nobody did: the wagers go back). A game's seats and
+ * turns are claimed before the first await, so two clicks at once cannot
+ * both have them.
  */
 
 import type {
@@ -12,9 +17,8 @@ import type {
   Guild,
   GuildMember,
   Message,
-  TextChannel,
 } from "discord.js";
-import { tryTimeoutMember } from "../commandUtils.ts";
+import { isTimedOut, tryTimeoutMember } from "../commandUtils.ts";
 import {
   BASE_TIMEOUT,
   BASE_TIMEOUT_MINUTES,
@@ -24,31 +28,37 @@ import {
   buildEndGameData,
   fetchHeadToHead,
   fetchMidGameStats,
-  saveGameResult,
 } from "./repository.ts";
+import { saveGameResult } from "./gameResult.ts";
 import {
-  buildDoubleOrNothingAgreeRow,
   buildDoubleOrNothingRow,
-  buildEngageDeclineRow,
   buildRollRow,
   formatGameMessage,
 } from "./render.ts";
 import { deleteGameSnapshot, persistGameSnapshot } from "./persistence.ts";
-import { adjustGold } from "../gold/goldRepository.ts";
+import {
+  postGameMessage,
+  postInChannel,
+  replyPrivately,
+  updateClicked,
+} from "./posting.ts";
+import { returnStakes, takeStake } from "../gold/goldEscrow.ts";
 import { formatGold } from "../gold/goldMath.ts";
-import type {
-  GameState,
-  PendingGameData,
-  PendingTimeoutData,
-} from "./types.ts";
+import { settleGold } from "../gold/settlement.ts";
+import type { GameResult, GameRoll, GameState } from "./types.ts";
 
-/** How long the Double-or-Nothing offer can idle before expiring. */
-const DON_IDLE_TIMEOUT = 10 * 1000;
 /**
- * Hard cap on the DoN offer window: bystander clicks reset the idle timer,
- * so without this cap the loser's timeout could be postponed forever.
+ * How long both players have to agree to Double or Nothing. One deadline
+ * from the offer on: the message counts down to it, and the loser's
+ * timeout waits for it.
  */
-const DON_MAX_LIFETIME = 60 * 1000;
+const DON_WINDOW_MS = 10 * 1000;
+
+/** How long a challenge stays open, and a player has to roll. */
+const IDLE_MS = 5 * 60 * 1000;
+
+/** The end reason of a collector this module stopped itself. */
+const STOPPED = "manually stopped";
 
 // ─── Active Game State ────────────────────────────────────────────────
 
@@ -57,10 +67,6 @@ const activeGames = new Map<string, GameState>();
 // Store active collectors (only .stop is ever called on them; the exact
 // InteractionCollector generic varies with the message's cache type)
 const activeCollectors = new Map<string, { stop(reason?: string): void }>();
-
-export function getGame(gameId: string) {
-  return activeGames.get(gameId);
-}
 
 /**
  * Registers a new game in memory and snapshots it for crash recovery.
@@ -72,68 +78,314 @@ export function createGame(
   phase: "pending" | "active",
 ) {
   activeGames.set(gameId, game);
-  persistGameSnapshot(gameId, guildId, game, phase);
+  void persistGameSnapshot(gameId, guildId, game, phase);
 }
 
 /**
  * Stops (and forgets) the collector for a game, if one is active.
  * "manually stopped" tells the end-handler not to run its timeout logic.
  */
-export function stopCollector(gameId: string) {
+function stopCollector(gameId: string) {
   const collector = activeCollectors.get(gameId);
   if (collector) {
-    collector.stop("manually stopped");
+    collector.stop(STOPPED);
     activeCollectors.delete(gameId);
   }
 }
 
+function otherPlayer(game: GameState, userId: string) {
+  return userId === game.initiator ? (game.opponent as string) : game.initiator;
+}
+
 /**
- * Rolls 0..currentNumber and records it in the game's roll history.
+ * Rolls 0..currentNumber, records it, and hands the turn on (to nobody
+ * after a 0, which ends the game).
  */
-function rollAndRecord(
+function takeTurn(
   game: GameState,
   userId: string,
   username: string | null | undefined,
-): number {
+): GameRoll {
   const roll = Math.floor(Math.random() * (game.currentNumber + 1));
-  game.rolls.push({
-    userId,
-    username,
-    roll,
-    maxNumber: game.currentNumber,
-  });
-  return roll;
+  const record = { userId, username, roll, maxNumber: game.currentNumber };
+  game.rolls.push(record);
+  game.currentTurn = roll === 0 ? null : otherPlayer(game, userId);
+  if (roll > 0) game.currentNumber = roll;
+  return record;
 }
 
 /**
- * Advances the game to the next player's turn after a non-zero roll.
+ * Ends a game without a result: it closes at once, and everyone who staked
+ * gold gets it back. Resolves with whether the refund went through; when
+ * not, it is retried, and the snapshot stays until it has.
  */
-function advanceTurn(game: GameState, roll: number, nextPlayerId: string) {
-  game.currentNumber = roll;
-  game.currentTurn = nextPlayerId;
+export function voidGame(
+  gameId: string,
+  guildId: string,
+  game: GameState,
+  cause: string,
+): Promise<boolean> {
+  activeGames.delete(gameId);
+  stopCollector(gameId);
+  return settleGold(`voided deathroll ${gameId}`, async () => {
+    await returnStakes(
+      guildId,
+      game.stakes ?? [],
+      game.wager,
+      "deathroll_refund",
+      { gameId, cause },
+    );
+    await deleteGameSnapshot(gameId);
+  });
+}
+
+/** " (Xg wager refunded)" suffix for end-of-game notices, or "". */
+function refundNotice(game: GameState, refunded: boolean) {
+  if (game.wager <= 0) return "";
+  return refunded
+    ? ` (${formatGold(game.wager)} wager refunded)`
+    : ` (${formatGold(game.wager)} wager on its way back)`;
+}
+
+/** Voids a game that can go no further and says so in one line. */
+async function callOffGame(
+  gameId: string,
+  guildId: string,
+  game: GameState,
+  cause: string,
+  channel: unknown,
+) {
+  const refunded = await voidGame(gameId, guildId, game, cause);
+  const players = game.opponent
+    ? `The deathroll between <@${game.initiator}> and <@${game.opponent}>`
+    : `<@${game.initiator}>'s deathroll`;
+  await postInChannel(channel, {
+    content: `🎲 ${players} was called off.${refundNotice(game, refunded)}`,
+    allowedMentions: { users: [] },
+  });
+}
+
+// ─── Results ──────────────────────────────────────────────────────────
+
+/**
+ * Builds a game's outcome. Either player may have left the server
+ * mid-game — the result must still be saved, so their names degrade to ids.
+ */
+async function describeResult(
+  guild: Guild,
+  winnerId: string,
+  loserId: string,
+  endReason?: string,
+): Promise<GameResult> {
+  const describe = async (userId: string) => {
+    const member = await guild.members.fetch(userId).catch(() => null);
+    return {
+      username: member?.user.username ?? userId,
+      displayName: member?.displayName ?? userId,
+    };
+  };
+  const [winnerInfo, loserInfo] = await Promise.all([
+    describe(winnerId),
+    describe(loserId),
+  ]);
+  return {
+    winnerId,
+    loserId,
+    winnerInfo,
+    loserInfo,
+    ...(endReason ? { endReason } : {}),
+  };
+}
+
+/** Times the loser out. Resolves with whether they are now timed out. */
+async function timeOutLoser(
+  guild: Guild,
+  game: GameState,
+  loserId: string,
+  how: string,
+): Promise<boolean> {
+  const loser = await guild.members.fetch(loserId).catch(() => null);
+  if (!loser) {
+    console.warn(
+      `[deathroll] Loser ${loserId} left the server — timeout skipped`,
+    );
+    return false;
+  }
+  const duration = BASE_TIMEOUT * (game.timeoutMultiplier || 1);
+  const result = await tryTimeoutMember(
+    loser,
+    duration,
+    `Lost a deathroll game${how} (${duration / 60000}min)`,
+  );
+  if (!result.ok) {
+    console.warn(
+      `[deathroll] Could not time out loser ${loserId}: ${result.error}`,
+    );
+  }
+  return result.ok;
 }
 
 /**
- * Returns escrowed wagers when a game ends without a saved result
- * (declined, expired, initiator left). Refunds the initiator always and
- * the opponent when they had already paid in. Games that reach
- * saveGameResult pay the pot instead and must NOT be refunded.
+ * Saves a result and pays the winner. The outcome is written down before
+ * any gold moves: a restart in between then finishes the payment instead
+ * of returning wagers that were already paid out.
  */
-async function refundWagers(guildId: string, game: GameState, cause: string) {
-  if (!game.wager || game.wager <= 0) return;
-  await adjustGold(guildId, game.initiator, game.wager, "deathroll_refund", {
-    meta: { cause },
+function settleResult(
+  gameId: string,
+  guildId: string,
+  game: GameState,
+  result: GameResult,
+): Promise<boolean> {
+  activeGames.delete(gameId);
+  stopCollector(gameId);
+  return settleGold(`deathroll ${gameId}`, async () => {
+    // Without its message: there is nothing left on it to interrupt.
+    const written = await persistGameSnapshot(
+      gameId,
+      guildId,
+      { ...game, currentMessageId: null },
+      "don_pending",
+      { pendingResult: result },
+    );
+    if (!written) throw new Error("result not written down");
+    await saveGameResult(guildId, game, result);
+    await deleteGameSnapshot(gameId);
   });
-  if (game.opponent) {
-    await adjustGold(guildId, game.opponent, game.wager, "deathroll_refund", {
-      meta: { cause },
-    });
+}
+
+/** Said when a result stands but its gold has not been paid yet. */
+const PAYMENT_PENDING = "\n-# 🪙 The winner's gold is still on its way.";
+
+/**
+ * Concludes a finished game on its own message: the loser is timed out,
+ * the result saved, and the message says what became of both.
+ */
+async function concludeGame(
+  message: Message,
+  guild: Guild,
+  gameId: string,
+  game: GameState,
+  result: GameResult,
+  closing: (timedOut: boolean) => string,
+  how: string,
+) {
+  const timedOut = await timeOutLoser(guild, game, result.loserId, how);
+  const content = closing(timedOut);
+  await message.edit({ content, components: [] }).catch(() => {});
+  const paid = await settleResult(gameId, guild.id, game, result);
+  if (!paid) {
+    await message.edit({ content: content + PAYMENT_PENDING }).catch(() => {});
   }
 }
 
-/** "` Wagers refunded.`" suffix for end-of-game notices, or "". */
-function refundNotice(game: GameState) {
-  return game.wager > 0 ? ` (${formatGold(game.wager)} wager refunded)` : "";
+// ─── Showing Rolls ────────────────────────────────────────────────────
+
+/**
+ * Posts a roll with the next player's button, or the game's end after a 0.
+ * Resolves with false when the roll could not be posted anywhere: then
+ * nobody can go on, and the caller decides what becomes of the game.
+ */
+async function showRoll(
+  buttonInteraction: ButtonInteraction,
+  gameId: string,
+  game: GameState,
+  roll: GameRoll,
+): Promise<boolean> {
+  const guild = buttonInteraction.guild!;
+  if (roll.roll === 0) {
+    await showGameOver(buttonInteraction, gameId, game, roll);
+    return true;
+  }
+
+  const stats = await fetchMidGameStats(
+    guild.id,
+    game.initiator,
+    game.opponent as string,
+  );
+  const message = await postGameMessage(buttonInteraction, {
+    content: formatGameMessage(
+      game,
+      roll.roll,
+      roll.username,
+      roll.userId,
+      false,
+      stats,
+    ),
+    components: buildRollRow(gameId, roll.roll),
+    allowedMentions: { users: [game.currentTurn as string] },
+  });
+  if (!message) return false;
+
+  game.currentMessageId = message.id;
+  void persistGameSnapshot(gameId, guild.id, game, "active");
+  createRollCollector(message, gameId, guild);
+  return true;
+}
+
+/** Shows a roll, or calls the game off when it cannot be shown. */
+async function showRollOrCallOff(
+  buttonInteraction: ButtonInteraction,
+  gameId: string,
+  game: GameState,
+  roll: GameRoll,
+) {
+  if (await showRoll(buttonInteraction, gameId, game, roll)) return;
+  await callOffGame(
+    gameId,
+    buttonInteraction.guild!.id,
+    game,
+    "roll not posted",
+    buttonInteraction.channel,
+  );
+}
+
+/**
+ * Announces the winner and offers Double or Nothing. Without a message to
+ * put the offer on, the result stands.
+ */
+async function showGameOver(
+  buttonInteraction: ButtonInteraction,
+  gameId: string,
+  game: GameState,
+  roll: GameRoll,
+) {
+  const guild = buttonInteraction.guild!;
+  const loserId = roll.userId;
+  const winnerId = otherPlayer(game, loserId);
+  const [result, endGameData] = await Promise.all([
+    describeResult(guild, winnerId, loserId),
+    buildEndGameData(guild.id, game, winnerId, loserId),
+  ]);
+  const message = await postGameMessage(buttonInteraction, {
+    content: formatGameMessage(
+      game,
+      roll.roll,
+      roll.username,
+      loserId,
+      true,
+      endGameData,
+    ),
+    components: buildDoubleOrNothingRow(game, winnerId, loserId),
+    allowedMentions: { users: [winnerId] },
+  });
+  if (!message) {
+    await timeOutLoser(guild, game, loserId, "");
+    await settleResult(gameId, guild.id, game, result);
+    return;
+  }
+
+  activeGames.delete(gameId);
+  // Snapshot the determined-but-unsaved outcome so a restart can apply the
+  // timeout and record the result.
+  game.currentMessageId = message.id;
+  void persistGameSnapshot(gameId, guild.id, game, "don_pending", {
+    pendingTimeout: {
+      loserId,
+      timeoutDuration: BASE_TIMEOUT * (game.timeoutMultiplier || 1),
+    },
+    pendingResult: result,
+  });
+  createDoubleOrNothingCollector(message, guild, gameId, game, result);
 }
 
 // ─── Double or Nothing ────────────────────────────────────────────────
@@ -142,467 +394,240 @@ export function createDoubleOrNothingCollector(
   message: Message,
   guild: Guild,
   gameId: string,
-  winnerId: string,
-  loserId: string,
-  startingNumber: number,
-  timeoutMultiplier: number,
-  pendingTimeoutData: PendingTimeoutData | null,
-  pendingGameData: PendingGameData | null,
+  game: GameState,
+  result: GameResult,
 ) {
+  const { winnerId, loserId } = result;
   const collector = message.createMessageComponentCollector({
-    idle: DON_IDLE_TIMEOUT,
-    time: DON_MAX_LIFETIME,
+    time: DON_WINDOW_MS,
   });
 
   const agreed = new Set<string>();
   const baseContent = message.content;
-  const nextMultiplier = (timeoutMultiplier || 1) * 2;
-  const multiplierName = getMultiplierName(nextMultiplier);
+  const multiplierName = getMultiplierName((game.timeoutMultiplier || 1) * 2);
 
   // Single edit with Discord's relative timestamp markup — the client
   // renders a live countdown, so no per-second edits (rate-limit safe).
-  const expiresAtUnix = Math.floor((Date.now() + DON_IDLE_TIMEOUT) / 1000);
+  const expiresAtUnix = Math.floor((Date.now() + DON_WINDOW_MS) / 1000);
   const countdownLine = `\n-# ⏱️ Expires <t:${expiresAtUnix}:R> — both players must agree...`;
   void message.edit({ content: baseContent + countdownLine }).catch(() => {});
 
+  /** The rematch did not happen: this result is final. */
+  const conclude = (reason: string, how: string) =>
+    concludeGame(
+      message,
+      guild,
+      gameId,
+      game,
+      result,
+      (timedOut) =>
+        `${baseContent}\n-# ${reason} ` +
+        (timedOut
+          ? `<@${loserId}> has been timed out for ${(game.timeoutMultiplier || 1) * BASE_TIMEOUT_MINUTES} minutes.`
+          : "The result stands."),
+      how,
+    );
+
   collector.on("collect", async (buttonInteraction: ButtonInteraction) => {
-    try {
-      const userId = buttonInteraction.user.id;
-
-      if (!buttonInteraction.customId.startsWith("deathroll_don_agree_"))
-        return;
-
-      if (userId !== winnerId && userId !== loserId) {
-        return buttonInteraction.reply({
-          content: "🎲 Only the two players can agree to Double or Nothing!",
-          ephemeral: true,
-        });
-      }
-
-      if (agreed.has(userId)) {
-        return buttonInteraction.reply({
-          content: "🎲 You already agreed! Waiting for the other player.",
-          ephemeral: true,
-        });
-      }
-
-      agreed.add(userId);
-
-      // If only one player has agreed, update the message and wait
-      if (agreed.size < 2) {
-        const otherId = userId === winnerId ? loserId : winnerId;
-        await buttonInteraction.update({
-          content:
-            baseContent +
-            `\n\n🎰 <@${userId}> wants **${multiplierName} or Nothing**! <@${otherId}>, click the button to agree.` +
-            countdownLine,
-        });
-        return;
-      }
-
-      // Both players agreed — start DoN!
-      collector.stop("manually stopped");
-
-      const challengerMember = await guild.members
-        .fetch(loserId)
-        .catch(() => null);
-      const opponentMember = await guild.members
-        .fetch(winnerId)
-        .catch(() => null);
-
-      if (!challengerMember?.moderatable || !opponentMember?.moderatable) {
-        await buttonInteraction.update({ components: [] });
-        return buttonInteraction.followUp({
-          content: "🎲 One of the players can't be timed out anymore!",
-          ephemeral: true,
-        });
-      }
-
-      await removePendingTimeout(guild, loserId);
-
-      // The previous game's outcome is voided — DoN supersedes it.
-      deleteGameSnapshot(gameId);
-
-      const h2h = await fetchHeadToHead(guild.id, loserId, winnerId);
-
-      const newGameId = `${buttonInteraction.channelId}_${buttonInteraction.id}`;
-      const now = Date.now();
-
-      const newGame: GameState = {
-        initiator: loserId,
-        initiatorName: challengerMember.user.username,
-        opponent: winnerId,
-        opponentName: opponentMember.user.username,
-        targetUserId: winnerId,
-        currentNumber: startingNumber,
-        currentTurn: winnerId,
-        messageId: buttonInteraction.message.id,
-        channelId: buttonInteraction.channelId,
-        startingNumber: startingNumber,
-        rolls: [],
-        startedAt: now,
-        currentMessageId: null,
-        timeoutMultiplier: nextMultiplier,
-        // The escrowed wagers ride the DoN chain: the original result was
-        // voided unsaved, so the pot pays out on this game's result instead.
-        wager: pendingGameData?.game.wager ?? 0,
-        h2h: h2h,
-      };
-      activeGames.set(newGameId, newGame);
-
-      const roll = rollAndRecord(
-        newGame,
-        winnerId,
-        opponentMember.user.username,
+    const userId = buttonInteraction.user.id;
+    if (userId !== winnerId && userId !== loserId) {
+      return replyPrivately(
+        buttonInteraction,
+        "🎲 Only the two players can agree to Double or Nothing!",
       );
+    }
+    if (agreed.has(userId)) {
+      return replyPrivately(
+        buttonInteraction,
+        "🎲 You already agreed! Waiting for the other player.",
+      );
+    }
+    agreed.add(userId);
 
-      await buttonInteraction.update({
+    // If only one player has agreed, update the message and wait
+    if (agreed.size < 2) {
+      const otherId = userId === winnerId ? loserId : winnerId;
+      return updateClicked(buttonInteraction, {
         content:
           baseContent +
-          `\n\n✅ Both players agreed to **${multiplierName} or Nothing**! 🎰`,
-        components: [],
+          `\n\n🎰 <@${userId}> wants **${multiplierName} or Nothing**! <@${otherId}>, click the button to agree.` +
+          countdownLine,
       });
+    }
 
-      if (roll === 0) {
-        const game = activeGames.get(newGameId);
-        if (!game) return;
-        const endGameData = await buildEndGameData(
-          guild.id,
-          game,
-          loserId,
-          winnerId,
-        );
-        const gameOverMsg = await buttonInteraction.followUp({
-          content: formatGameMessage(
-            game,
-            roll,
-            opponentMember.user.username,
-            winnerId,
-            true,
-            endGameData,
-          ),
-          components: buildDoubleOrNothingRow(game, loserId, winnerId),
-        });
-        await handleLoss(
-          buttonInteraction,
-          game,
-          newGameId,
-          winnerId,
-          roll,
-          gameOverMsg,
-        );
-        activeGames.delete(newGameId);
-        return;
-      }
-
-      const game = activeGames.get(newGameId);
-      if (!game) return;
-      advanceTurn(game, roll, loserId);
-      persistGameSnapshot(newGameId, guild.id, game, "active");
-
-      const midGameStats = await fetchMidGameStats(guild.id, loserId, winnerId);
-
-      const newMessage = await buttonInteraction.followUp({
-        content: formatGameMessage(
-          game,
-          roll,
-          opponentMember.user.username,
-          winnerId,
-          false,
-          midGameStats,
-        ),
-        components: buildRollRow(newGameId, roll),
-      });
-
-      game.currentMessageId = newMessage.id;
-      persistGameSnapshot(newGameId, guild.id, game, "active");
-      createRollCollector(newMessage, newGameId, guild);
-    } catch (error: unknown) {
-      console.error("Error in Double or Nothing agreement collector:", error);
-      try {
-        const channel = buttonInteraction.channel as TextChannel | null;
-        if (channel) {
-          const recoveryMultiplierName = getMultiplierName(nextMultiplier);
-          const recoveryMsg = await channel.send({
-            content: `⚠️ Something went wrong! <@${winnerId}> / <@${loserId}>, click below to agree to ${recoveryMultiplierName} or Nothing.`,
-            components: buildDoubleOrNothingAgreeRow(
-              winnerId,
-              loserId,
-              startingNumber,
-              nextMultiplier,
-            ),
-          });
-          createDoubleOrNothingCollector(
-            recoveryMsg,
-            guild,
-            gameId,
-            winnerId,
-            loserId,
-            startingNumber,
-            timeoutMultiplier,
-            pendingTimeoutData,
-            pendingGameData,
-          );
-        }
-      } catch (recoveryError: unknown) {
-        console.error(
-          "Failed to recover from DoN agreement error:",
-          recoveryError,
-        );
-      }
+    // Both players agreed — start DoN!
+    collector.stop(STOPPED);
+    const started = await startDoubleOrNothing(
+      buttonInteraction,
+      gameId,
+      game,
+      result,
+      `${baseContent}\n\n✅ Both players agreed to **${multiplierName} or Nothing**! 🎰`,
+    ).catch((error: unknown) => {
+      console.error("Error starting Double or Nothing:", error);
+      return false;
+    });
+    if (!started) {
+      activeGames.delete(gameId);
+      stopCollector(gameId);
+      await conclude(`🎲 ${multiplierName} or Nothing can't be played.`, "");
     }
   });
 
   collector.on(
     "end",
-    async (
-      collected: Collection<string, ButtonInteraction>,
-      reason: string,
-    ) => {
-      if (reason !== "manually stopped") {
-        const timeoutMinutes =
-          (pendingTimeoutData?.timeoutDuration || BASE_TIMEOUT) / 60000;
-        await message
-          .edit({
-            content:
-              baseContent +
-              `\n-# ⏱️ Time's up! <@${loserId}> has been timed out for ${timeoutMinutes} minutes.`,
-            components: [],
-          })
-          .catch(() => {});
-        if (pendingTimeoutData) {
-          await applyPendingTimeout(guild, pendingTimeoutData);
-        }
-        // DoN not agreed — save the final game result now
-        if (pendingGameData) {
-          await saveGameResult(
-            guild.id,
-            pendingGameData.game,
-            pendingGameData.winnerId,
-            pendingGameData.loserId,
-            pendingGameData.winnerInfo,
-            pendingGameData.loserInfo,
-            null,
-          );
-        }
-        // Result saved and timeout applied — the game is fully resolved.
-        deleteGameSnapshot(gameId);
-      }
+    async (_collected: Collection<string, ButtonInteraction>, reason: string) => {
+      if (reason === STOPPED) return;
+      await conclude("⏱️ Time's up!", " — Double or Nothing expired");
     },
   );
 }
 
-async function applyPendingTimeout(
-  guild: Guild,
-  pendingTimeoutData: PendingTimeoutData,
-) {
-  if (!pendingTimeoutData) return;
-  const { loserId, timeoutDuration } = pendingTimeoutData;
-  try {
-    const loser = await guild.members.fetch(loserId).catch(() => null);
-    if (loser) {
-      const timeoutMinutes = timeoutDuration / 60000;
-      const result = await tryTimeoutMember(
-        loser,
-        timeoutDuration,
-        `Lost a deathroll game (${timeoutMinutes}min) — Double or Nothing expired`,
-      );
-      if (!result.ok) {
-        console.warn(
-          `[deathroll] Could not apply pending timeout to ${loserId}: ${result.error}`,
-        );
-      }
-    }
-  } catch (error: unknown) {
-    console.error("Error applying pending timeout:", error);
-  }
+/** A player can be made to serve the timeout they are about to play for. */
+function canBeTimedOut(member: GuildMember | null): member is GuildMember {
+  return member !== null && member.moderatable && !isTimedOut(member);
 }
 
-async function removePendingTimeout(guild: Guild, userId: string) {
-  try {
-    const member = await guild.members.fetch(userId).catch(() => null);
-    if (member && member.communicationDisabledUntil) {
-      await member.timeout(
-        null,
-        "Double or Nothing accepted — timeout cancelled",
-      );
-    }
-  } catch (error: unknown) {
-    console.error("Error removing pending timeout:", error);
+/**
+ * Starts the rematch in place of the first result: same game, same stakes,
+ * doubled timeout, the winner rolling first. Resolves with false when it
+ * cannot be played. The snapshot keeps the first result until the rematch
+ * is on the board, and replaces it in one write.
+ */
+async function startDoubleOrNothing(
+  buttonInteraction: ButtonInteraction,
+  gameId: string,
+  game: GameState,
+  { winnerId, loserId }: GameResult,
+  agreement: string,
+): Promise<boolean> {
+  const guild = buttonInteraction.guild!;
+  const [loser, winner] = await Promise.all(
+    [loserId, winnerId].map((userId) =>
+      guild.members.fetch(userId).catch(() => null),
+    ),
+  );
+  if (!canBeTimedOut(loser) || !canBeTimedOut(winner)) {
+    await replyPrivately(
+      buttonInteraction,
+      "🎲 One of the players can't be timed out anymore!",
+    );
+    return false;
   }
+
+  const rematch: GameState = {
+    initiator: loserId,
+    initiatorName: loser.user.username,
+    opponent: winnerId,
+    opponentName: winner.user.username,
+    targetUserId: winnerId,
+    currentNumber: game.startingNumber,
+    currentTurn: winnerId,
+    messageId: buttonInteraction.message.id,
+    channelId: buttonInteraction.channelId,
+    startingNumber: game.startingNumber,
+    rolls: [],
+    startedAt: Date.now(),
+    currentMessageId: null,
+    timeoutMultiplier: (game.timeoutMultiplier || 1) * 2,
+    // The wagers ride the DoN chain: the first result was never saved, so
+    // the pot pays out on this game's result instead.
+    wager: game.wager,
+    stakes: game.stakes,
+    h2h: await fetchHeadToHead(guild.id, loserId, winnerId),
+  };
+  activeGames.set(gameId, rematch);
+  const roll = takeTurn(rematch, winnerId, winner.user.username);
+
+  await updateClicked(buttonInteraction, { content: agreement, components: [] });
+  return showRoll(buttonInteraction, gameId, rematch, roll);
 }
 
 // ─── Collectors ───────────────────────────────────────────────────────
+
+/** Runs a click's handler; a handler that breaks calls the game off. */
+async function runOrCallOff(
+  buttonInteraction: ButtonInteraction,
+  gameId: string,
+  handle: (
+    buttonInteraction: ButtonInteraction,
+    gameId: string,
+  ) => Promise<unknown>,
+) {
+  try {
+    await handle(buttonInteraction, gameId);
+  } catch (error: unknown) {
+    console.error("Error handling a deathroll button:", error);
+    const game = activeGames.get(gameId);
+    if (!game) return;
+    await callOffGame(
+      gameId,
+      buttonInteraction.guild!.id,
+      game,
+      "button handler failed",
+      buttonInteraction.channel,
+    );
+  }
+}
 
 export function createRollCollector(
   message: Message,
   gameId: string,
   guild: Guild,
 ) {
-  const collector = message.createMessageComponentCollector({
-    idle: 5 * 60 * 1000,
-  });
-
+  const collector = message.createMessageComponentCollector({ idle: IDLE_MS });
   activeCollectors.set(gameId, collector);
 
-  collector.on("collect", async (buttonInteraction: ButtonInteraction) => {
-    try {
-      await handleRollButton(buttonInteraction, gameId);
-    } catch (error: unknown) {
-      console.error("Error in roll collector:", error);
-      try {
-        const game = activeGames.get(gameId);
-        if (!game) return;
-
-        const channel = buttonInteraction.channel as TextChannel | null;
-        if (channel) {
-          const lastRoll =
-            game.rolls.length > 0 ? game.rolls[game.rolls.length - 1] : null;
-          const rollWasGenerated =
-            lastRoll && lastRoll.userId === buttonInteraction.user.id;
-
-          if (!rollWasGenerated) {
-            // Error before roll — re-post the existing roll button
-            const newMessage = await channel.send({
-              content: `⚠️ Something went wrong! <@${game.currentTurn}>, click below to roll again.`,
-              components: buildRollRow(gameId, game.currentNumber),
-            });
-            game.currentMessageId = newMessage.id;
-            persistGameSnapshot(gameId, guild.id, game, "active");
-            createRollCollector(newMessage, gameId, guild);
-          } else if (lastRoll.roll === 0) {
-            // Roll was 0 (game over) but display failed — recover via channel
-            const winnerId =
-              lastRoll.userId === game.initiator
-                ? (game.opponent as string)
-                : game.initiator;
-            const endGameData = await buildEndGameData(
-              guild.id,
-              game,
-              winnerId,
-              lastRoll.userId,
-            );
-            const gameOverMsg = await channel.send({
-              content: formatGameMessage(
-                game,
-                lastRoll.roll,
-                lastRoll.username,
-                lastRoll.userId,
-                true,
-                endGameData,
-              ),
-              components: buildDoubleOrNothingRow(
-                game,
-                winnerId,
-                lastRoll.userId,
-              ),
-            });
-            await handleLoss(
-              buttonInteraction,
-              game,
-              gameId,
-              lastRoll.userId,
-              lastRoll.roll,
-              gameOverMsg,
-            );
-            activeGames.delete(gameId);
-            activeCollectors.delete(gameId);
-          } else {
-            // Roll was generated but display failed — update state and re-post
-            advanceTurn(
-              game,
-              lastRoll.roll,
-              lastRoll.userId === game.initiator
-                ? (game.opponent as string)
-                : game.initiator,
-            );
-
-            const midGameStats = await fetchMidGameStats(
-              guild.id,
-              game.initiator,
-              game.opponent as string,
-            );
-            const newMessage = await channel.send({
-              content: formatGameMessage(
-                game,
-                lastRoll.roll,
-                lastRoll.username,
-                lastRoll.userId,
-                false,
-                midGameStats,
-              ),
-              components: buildRollRow(gameId, lastRoll.roll),
-            });
-            game.currentMessageId = newMessage.id;
-            persistGameSnapshot(gameId, guild.id, game, "active");
-            createRollCollector(newMessage, gameId, guild);
-          }
-        }
-      } catch (recoveryError: unknown) {
-        console.error("Failed to recover from roll error:", recoveryError);
-      }
-    }
-  });
+  collector.on("collect", (buttonInteraction: ButtonInteraction) =>
+    runOrCallOff(buttonInteraction, gameId, handleRollButton),
+  );
 
   collector.on(
     "end",
-    async (
-      collected: Collection<string, ButtonInteraction>,
-      reason: string,
-    ) => {
-      if (reason !== "manually stopped" && activeGames.has(gameId)) {
-        const game = activeGames.get(gameId);
-
-        if (!game) return;
-
-        if ((game.opponent as string) && game.currentTurn) {
-          const loserId = game.currentTurn;
-          const winnerId =
-            loserId === game.initiator
-              ? (game.opponent as string)
-              : game.initiator;
-
-          try {
-            await handleTimeoutLoss(guild, game, winnerId, loserId);
-            const timeoutMinutes =
-              (game.timeoutMultiplier || 1) * BASE_TIMEOUT_MINUTES;
-            await message
-              .edit({
-                content:
-                  message.content +
-                  `\n\n⏱️ Game timed out! <@${loserId}> took too long to roll.\n💀 <@${loserId}> loses and has been timed out for ${timeoutMinutes} minutes!\n🎉 <@${winnerId}> wins!`,
-                components: [],
-              })
-              .catch(() => {});
-          } catch (error: unknown) {
-            console.error("Error handling timeout loss:", error);
-            await message
-              .edit({
-                content:
-                  message.content + "\n\n⏱️ Game timed out due to inactivity.",
-                components: [],
-              })
-              .catch(() => {});
-          }
-        } else {
-          // Defensive: no opponent/turn recorded — no result will ever be
-          // saved, so return the escrowed wagers.
-          await refundWagers(guild.id, game, "inactive game voided");
-          await message
-            .edit({
-              content:
-                message.content +
-                `\n\n⏱️ Game timed out due to inactivity.${refundNotice(game)}`,
-              components: [],
-            })
-            .catch(() => {});
-        }
-
-        activeGames.delete(gameId);
-        activeCollectors.delete(gameId);
-        deleteGameSnapshot(gameId);
+    async (_collected: Collection<string, ButtonInteraction>, reason: string) => {
+      const game = activeGames.get(gameId);
+      if (reason === STOPPED || !game) return;
+      if (reason === "idle" && game.opponent && game.currentTurn) {
+        await forfeitGame(message, guild, gameId, game, game.currentTurn);
+        return;
       }
+      // The message was taken away (deleted, or its channel was): nobody
+      // had the chance to roll, so nobody lost.
+      await callOffGame(
+        gameId,
+        guild.id,
+        game,
+        `game message lost (${reason})`,
+        message.channel,
+      );
     },
+  );
+}
+
+/** The player whose turn it is did not roll in time and loses. */
+async function forfeitGame(
+  message: Message,
+  guild: Guild,
+  gameId: string,
+  game: GameState,
+  loserId: string,
+) {
+  activeGames.delete(gameId);
+  activeCollectors.delete(gameId);
+  const winnerId = otherPlayer(game, loserId);
+  const minutes = (game.timeoutMultiplier || 1) * BASE_TIMEOUT_MINUTES;
+  await concludeGame(
+    message,
+    guild,
+    gameId,
+    game,
+    await describeResult(guild, winnerId, loserId, "timeout"),
+    (timedOut) =>
+      message.content +
+      `\n\n⏱️ Game timed out! <@${loserId}> took too long to roll.\n` +
+      `💀 <@${loserId}> loses${timedOut ? ` and has been timed out for ${minutes} minutes` : ""}!\n` +
+      `🎉 <@${winnerId}> wins!`,
+    " on timeout",
   );
 }
 
@@ -615,243 +640,91 @@ export function createEngageCollector(
   gameId: string,
   interaction: ChatInputCommandInteraction,
 ) {
-  const collector = reply.createMessageComponentCollector({
-    idle: 5 * 60 * 1000,
-  });
+  const collector = reply.createMessageComponentCollector({ idle: IDLE_MS });
   activeCollectors.set(gameId, collector);
 
-  collector.on("collect", async (buttonInteraction: ButtonInteraction) => {
-    try {
-      if (buttonInteraction.customId.startsWith("deathroll_engage_")) {
-        await handleEngageButton(buttonInteraction, gameId);
-      } else if (buttonInteraction.customId.startsWith("deathroll_decline_")) {
-        await handleDeclineButton(buttonInteraction, gameId);
-      }
-    } catch (error: unknown) {
-      console.error("Error in deathroll engage/decline collector:", error);
-      try {
-        const game = activeGames.get(gameId);
-        if (!game) return;
-
-        const channel = buttonInteraction.channel as TextChannel | null;
-        if (!channel) return;
-        const lastRoll =
-          game.rolls.length > 0 ? game.rolls[game.rolls.length - 1] : null;
-
-        if ((game.opponent as string) && lastRoll) {
-          // Engage happened, roll was generated but display failed — recover via channel
-          if (lastRoll.roll === 0) {
-            const winnerId = game.initiator;
-            const endGameData = await buildEndGameData(
-              buttonInteraction.guild!.id,
-              game,
-              winnerId,
-              lastRoll.userId,
-            );
-            const gameOverMsg = await channel.send({
-              content: formatGameMessage(
-                game,
-                lastRoll.roll,
-                lastRoll.username,
-                lastRoll.userId,
-                true,
-                endGameData,
-              ),
-              components: buildDoubleOrNothingRow(
-                game,
-                winnerId,
-                lastRoll.userId,
-              ),
-            });
-            await handleLoss(
-              buttonInteraction,
-              game,
-              gameId,
-              lastRoll.userId,
-              lastRoll.roll,
-              gameOverMsg,
-            );
-            activeGames.delete(gameId);
-          } else {
-            advanceTurn(game, lastRoll.roll, game.initiator);
-
-            const midGameStats = await fetchMidGameStats(
-              buttonInteraction.guild!.id,
-              game.initiator,
-              game.opponent as string,
-            );
-            const newMessage = await channel.send({
-              content: formatGameMessage(
-                game,
-                lastRoll.roll,
-                lastRoll.username,
-                lastRoll.userId,
-                false,
-                midGameStats,
-              ),
-              components: buildRollRow(gameId, lastRoll.roll),
-            });
-            game.currentMessageId = newMessage.id;
-            persistGameSnapshot(
-              gameId,
-              buttonInteraction.guild!.id,
-              game,
-              "active",
-            );
-            createRollCollector(newMessage, gameId, buttonInteraction.guild!);
-          }
-        } else {
-          // Error before game started — re-post engage/decline buttons
-          const buttonLabel = `Accept Deathroll (0-${game.startingNumber})`;
-          const recoveryChannel = buttonInteraction.channel;
-          if (!recoveryChannel || !("send" in recoveryChannel)) return;
-          const recoveryMsg = await recoveryChannel.send({
-            content: `⚠️ Something went wrong! Click below to accept or decline the deathroll challenge from <@${game.initiator}>.`,
-            components: buildEngageDeclineRow(
-              gameId.split("_")[1],
-              buttonLabel,
-            ),
-          });
-          game.currentMessageId = recoveryMsg.id;
-          if (buttonInteraction.guild) {
-            persistGameSnapshot(
-              gameId,
-              buttonInteraction.guild.id,
-              game,
-              "pending",
-            );
-          }
-          const newCollector = recoveryMsg.createMessageComponentCollector({
-            idle: 5 * 60 * 1000,
-          });
-          activeCollectors.set(gameId, newCollector);
-          newCollector.on("collect", async (bi: ButtonInteraction) => {
-            try {
-              if (bi.customId.startsWith("deathroll_engage_")) {
-                await handleEngageButton(bi, gameId);
-              } else if (bi.customId.startsWith("deathroll_decline_")) {
-                await handleDeclineButton(bi, gameId);
-              }
-            } catch (error: unknown) {
-              console.error(
-                "Error in recovery engage/decline collector:",
-                error,
-              );
-            }
-          });
-          newCollector.on(
-            "end",
-            async (
-              _collected: Collection<string, ButtonInteraction>,
-              reason: string,
-            ) => {
-              if (reason !== "manually stopped" && activeGames.has(gameId)) {
-                const game = activeGames.get(gameId);
-                if (!game) return;
-                if (!game.opponent) {
-                  if (buttonInteraction.guild) {
-                    await refundWagers(
-                      buttonInteraction.guild.id,
-                      game,
-                      "challenge expired",
-                    );
-                  }
-                  recoveryMsg
-                    .edit({
-                      content: `🎲 <@${game.initiator}>'s deathroll expired - no one engaged!${refundNotice(game)}`,
-                      components: [],
-                    })
-                    .catch(() => {});
-                }
-                activeGames.delete(gameId);
-                activeCollectors.delete(gameId);
-                deleteGameSnapshot(gameId);
-              }
-            },
-          );
-        }
-      } catch (recoveryError: unknown) {
-        console.error(
-          "Failed to recover from engage/decline error:",
-          recoveryError,
-        );
-      }
-    }
-  });
+  collector.on("collect", (buttonInteraction: ButtonInteraction) =>
+    runOrCallOff(
+      buttonInteraction,
+      gameId,
+      buttonInteraction.customId.startsWith("deathroll_decline_")
+        ? handleDeclineButton
+        : handleEngageButton,
+    ),
+  );
 
   collector.on(
     "end",
-    async (
-      _collected: Collection<string, ButtonInteraction>,
-      reason: string,
-    ) => {
-      if (reason !== "manually stopped") {
-        if (activeGames.has(gameId)) {
-          const game = activeGames.get(gameId);
-          if (!game) return;
-          if (!(game.opponent as string)) {
-            await refundWagers(
-              interaction.guild!.id,
-              game,
-              "challenge expired",
-            );
-            interaction
-              .editReply({
-                content: `🎲 <@${game.initiator}>'s deathroll expired - no one engaged!${refundNotice(game)}`,
-                components: [],
-              })
-              .catch(() => {});
-          }
-          activeGames.delete(gameId);
-          deleteGameSnapshot(gameId);
-        }
-        activeCollectors.delete(gameId);
+    async (_collected: Collection<string, ButtonInteraction>, reason: string) => {
+      const game = activeGames.get(gameId);
+      if (reason === STOPPED || !game) return;
+      // Someone accepted at the last moment: if they get in, the game is on.
+      if ((await game.acceptance) || !activeGames.has(gameId)) return;
+
+      const guildId = interaction.guild!.id;
+      if (reason !== "idle") {
+        await callOffGame(
+          gameId,
+          guildId,
+          game,
+          `challenge lost (${reason})`,
+          interaction.channel,
+        );
+        return;
       }
+      const refunded = await voidGame(
+        gameId,
+        guildId,
+        game,
+        "challenge expired",
+      );
+      const expired = {
+        content: `🎲 <@${game.initiator}>'s deathroll expired - no one engaged!${refundNotice(game, refunded)}`,
+        components: [],
+      };
+      await interaction
+        .editReply(expired)
+        .catch(() => reply.edit(expired))
+        .catch(() => {});
     },
   );
 }
 
 // ─── Button Handlers ──────────────────────────────────────────────────
 
+const NO_LONGER_ACTIVE = "🎲 This game is no longer active!";
+
+/** Why this member cannot answer the challenge, or null when they can. */
+function refuseAnswer(game: GameState, userId: string) {
+  if (game.targetUserId && userId !== game.targetUserId) {
+    return "🎲 This challenge is not for you!";
+  }
+  if (game.opponent) return "🎲 This game is already in progress!";
+  if (game.acceptance) {
+    return "🎲 Someone is already accepting this challenge!";
+  }
+  return null;
+}
+
 async function handleDeclineButton(
   buttonInteraction: ButtonInteraction,
   gameId: string,
 ) {
   const game = activeGames.get(gameId);
-  if (!game) {
-    return buttonInteraction.reply({
-      content: "🎲 This game is no longer active!",
-      ephemeral: true,
-    });
-  }
+  if (!game) return replyPrivately(buttonInteraction, NO_LONGER_ACTIVE);
+  const refusal = refuseAnswer(game, buttonInteraction.user.id);
+  if (refusal) return replyPrivately(buttonInteraction, refusal);
 
-  const userId = buttonInteraction.user.id;
-
-  if (game.targetUserId && userId !== game.targetUserId) {
-    return buttonInteraction.reply({
-      content: "🎲 This challenge is not for you!",
-      ephemeral: true,
-    });
-  }
-
-  if (game.opponent as string) {
-    return buttonInteraction.reply({
-      content: "🎲 This game is already in progress!",
-      ephemeral: true,
-    });
-  }
-
-  stopCollector(gameId);
-
-  await refundWagers(buttonInteraction.guild!.id, game, "declined");
-
-  await buttonInteraction.update({
-    content: `🎲 <@${game.initiator}>'s deathroll from **${game.startingNumber}** was denied by <@${buttonInteraction.user.id}>!${refundNotice(game)}`,
+  const refunded = await voidGame(
+    gameId,
+    buttonInteraction.guild!.id,
+    game,
+    "declined",
+  );
+  await updateClicked(buttonInteraction, {
+    content: `🎲 <@${game.initiator}>'s deathroll from **${game.startingNumber}** was denied by <@${buttonInteraction.user.id}>!${refundNotice(game, refunded)}`,
     components: [],
   });
-
-  activeGames.delete(gameId);
-  deleteGameSnapshot(gameId);
 }
 
 async function handleEngageButton(
@@ -859,164 +732,102 @@ async function handleEngageButton(
   gameId: string,
 ) {
   const game = activeGames.get(gameId);
-  if (!game) {
-    return buttonInteraction.reply({
-      content: "🎲 This game is no longer active!",
-      ephemeral: true,
-    });
+  if (!game) return replyPrivately(buttonInteraction, NO_LONGER_ACTIVE);
+  const { id: userId, username } = buttonInteraction.user;
+  const refusal =
+    userId === game.initiator
+      ? "🎲 You can't play against yourself!"
+      : refuseAnswer(game, userId);
+  if (refusal) return replyPrivately(buttonInteraction, refusal);
+
+  game.acceptance = admitOpponent(buttonInteraction, gameId, game);
+  const admitted = await game.acceptance;
+  if (!admitted) {
+    game.acceptance = null;
+    return;
   }
 
-  const userId = buttonInteraction.user.id;
+  stopCollector(gameId);
+  game.opponent = userId;
+  game.opponentName = username;
+  game.currentTurn = userId;
+  game.h2h = await fetchHeadToHead(
+    buttonInteraction.guild!.id,
+    game.initiator,
+    userId,
+  );
+  const roll = takeTurn(game, userId, username);
 
-  if (userId === game.initiator) {
-    return buttonInteraction.reply({
-      content: "🎲 You can't play against yourself!",
-      ephemeral: true,
-    });
-  }
+  await buttonInteraction.deferUpdate().catch(() => {});
+  await buttonInteraction.message.delete().catch(() => {});
+  await showRollOrCallOff(buttonInteraction, gameId, game, roll);
+}
 
-  if (game.targetUserId && userId !== game.targetUserId) {
-    return buttonInteraction.reply({
-      content: "🎲 This challenge is not for you!",
-      ephemeral: true,
-    });
-  }
-
-  if (game.opponent as string) {
-    return buttonInteraction.reply({
-      content: "🎲 This game is already in progress!",
-      ephemeral: true,
-    });
-  }
-
+/**
+ * Checks both players and takes the acceptor's stake. Resolves with
+ * whether they are in; when not, the challenge stays open for someone else
+ * (unless its initiator is gone). Never rejects.
+ */
+async function admitOpponent(
+  buttonInteraction: ButtonInteraction,
+  gameId: string,
+  game: GameState,
+): Promise<boolean> {
   const guild = buttonInteraction.guild!;
   const initiatorMember = await guild.members
     .fetch(game.initiator)
     .catch(() => null);
-
   if (!initiatorMember) {
-    await refundWagers(guild.id, game, "initiator left");
-    await buttonInteraction.update({
-      content: `🎲 <@${game.initiator}>'s deathroll has ended - they left the server!${refundNotice(game)}`,
+    const refunded = await voidGame(gameId, guild.id, game, "initiator left");
+    await updateClicked(buttonInteraction, {
+      content: `🎲 <@${game.initiator}>'s deathroll has ended - they left the server!${refundNotice(game, refunded)}`,
       components: [],
     });
-    activeGames.delete(gameId);
-    deleteGameSnapshot(gameId);
-    return;
+    return false;
   }
 
-  const opponentMember = buttonInteraction.member as GuildMember;
-
-  if (!opponentMember) return;
-
-  if (!initiatorMember.moderatable) {
-    return buttonInteraction.reply({
-      content: `🎲 The game initiator can't be timed out (they have higher permissions)!`,
-    });
+  const opponentMember = buttonInteraction.member as GuildMember | null;
+  const unfit = !initiatorMember.moderatable
+    ? `🎲 The game initiator can't be timed out (they have higher permissions)!`
+    : !opponentMember?.moderatable
+      ? `🎲 You can't deathroll (you have higher permissions)!`
+      : null;
+  if (unfit) {
+    await buttonInteraction.reply({ content: unfit }).catch(() => {});
+    return false;
   }
+  if (game.wager <= 0) return true;
 
-  if (!opponentMember.moderatable) {
-    return buttonInteraction.reply({
-      content: `🎲 You can't deathroll (you have higher permissions)!`,
-    });
-  }
-
-  // Escrow the acceptor's stake before locking the game in. On failure
-  // the challenge stays open for someone who can afford it.
-  if (game.wager > 0) {
-    const debit = await adjustGold(
-      guild.id,
-      userId,
-      -game.wager,
-      "deathroll_wager",
-      {
-        userInfo: {
-          username: buttonInteraction.user.username,
-          displayName: opponentMember.displayName,
-        },
-        meta: { gameId },
-      },
-    );
-    if (!debit.ok) {
-      return buttonInteraction.reply({
-        content:
-          debit.error === "insufficient"
-            ? `🎲 You need ${formatGold(game.wager)} to accept this deathroll! Check /gold balance.`
-            : "🎲 Couldn't take your wager — please try again.",
-        ephemeral: true,
-      });
-    }
-  }
-
-  stopCollector(gameId);
-
-  game.opponent = userId;
-  game.opponentName = buttonInteraction.user.username;
-  game.currentTurn = userId;
-
-  const h2h = await fetchHeadToHead(guild.id, game.initiator, userId);
-  game.h2h = h2h;
-
-  const roll = rollAndRecord(game, userId, buttonInteraction.user.username);
-
-  await buttonInteraction.deferUpdate();
-  await buttonInteraction.message.delete().catch(() => {});
-
-  if (roll === 0) {
-    const winnerId = game.initiator;
-    const endGameData = await buildEndGameData(
-      guild.id,
-      game,
-      winnerId,
-      userId,
-    );
-    const gameOverMsg = await buttonInteraction.followUp({
-      content: formatGameMessage(
-        game,
-        roll,
-        buttonInteraction.user.username,
-        userId,
-        true,
-        endGameData,
-      ),
-      components: buildDoubleOrNothingRow(game, winnerId, userId),
-    });
-    await handleLoss(
-      buttonInteraction,
-      game,
-      gameId,
-      userId,
-      roll,
-      gameOverMsg,
-    );
-    activeGames.delete(gameId);
-    return;
-  }
-
-  advanceTurn(game, roll, game.initiator);
-  persistGameSnapshot(gameId, guild.id, game, "active");
-
-  const midGameStats = await fetchMidGameStats(
+  const stake = {
+    userId: buttonInteraction.user.id,
+    stakeKey: buttonInteraction.id,
+    amount: game.wager,
+  };
+  const debit = await takeStake(
     guild.id,
-    game.initiator,
-    game.opponent as string,
+    stake,
+    "deathroll_wager",
+    "deathroll_refund",
+    {
+      userInfo: {
+        username: buttonInteraction.user.username,
+        displayName: opponentMember!.displayName,
+      },
+      meta: { gameId },
+    },
   );
-
-  const newMessage = await buttonInteraction.followUp({
-    content: formatGameMessage(
-      game,
-      roll,
-      buttonInteraction.user.username,
-      userId,
-      false,
-      midGameStats,
-    ),
-    components: buildRollRow(gameId, roll),
-  });
-
-  game.currentMessageId = newMessage.id;
-  persistGameSnapshot(gameId, guild.id, game, "active");
-  createRollCollector(newMessage, gameId, guild);
+  if (!debit.ok) {
+    await replyPrivately(
+      buttonInteraction,
+      debit.error === "insufficient"
+        ? `🎲 You need ${formatGold(game.wager)} to accept this deathroll! Check /gold balance.`
+        : "🎲 Couldn't take your wager — please try again.",
+    );
+    return false;
+  }
+  const { userId, stakeKey } = stake;
+  game.stakes = [...(game.stakes ?? []), { userId, stakeKey }];
+  return true;
 }
 
 async function handleRollButton(
@@ -1024,241 +835,20 @@ async function handleRollButton(
   gameId: string,
 ) {
   const game = activeGames.get(gameId);
-  if (!game) {
-    return buttonInteraction.reply({
-      content: "🎲 This game is no longer active!",
-      ephemeral: true,
-    });
-  }
-
-  const guild = buttonInteraction.guild!;
-  const userId = buttonInteraction.user.id;
-
+  if (!game) return replyPrivately(buttonInteraction, NO_LONGER_ACTIVE);
+  const { id: userId, username } = buttonInteraction.user;
   if (userId !== game.currentTurn) {
-    return buttonInteraction.reply({
-      content: "🎲 It's not your turn!",
-      ephemeral: true,
-    });
+    return replyPrivately(buttonInteraction, "🎲 It's not your turn!");
   }
 
   stopCollector(gameId);
-
-  const roll = rollAndRecord(game, userId, buttonInteraction.user.username);
-
-  await buttonInteraction.update({ components: [] });
+  const roll = takeTurn(game, userId, username);
 
   const oldMessage = buttonInteraction.message;
+  await updateClicked(buttonInteraction, { components: [] });
   setTimeout(() => {
     oldMessage.delete().catch(() => {});
   }, 500);
 
-  if (roll === 0) {
-    const winnerId =
-      userId === game.initiator ? (game.opponent as string) : game.initiator;
-    const endGameData = await buildEndGameData(
-      guild.id,
-      game,
-      winnerId,
-      userId,
-    );
-    const gameOverMsg = await buttonInteraction.followUp({
-      content: formatGameMessage(
-        game,
-        roll,
-        buttonInteraction.user.username,
-        userId,
-        true,
-        endGameData,
-      ),
-      components: buildDoubleOrNothingRow(game, winnerId, userId),
-    });
-    await handleLoss(
-      buttonInteraction,
-      game,
-      gameId,
-      userId,
-      roll,
-      gameOverMsg,
-    );
-    activeGames.delete(gameId);
-    activeCollectors.delete(gameId);
-    return;
-  }
-
-  const nextPlayer =
-    userId === game.initiator ? (game.opponent as string) : game.initiator;
-  advanceTurn(game, roll, nextPlayer);
-  persistGameSnapshot(gameId, guild.id, game, "active");
-
-  const midGameStats = await fetchMidGameStats(
-    guild.id,
-    game.initiator,
-    game.opponent as string,
-  );
-
-  const newMessage = await buttonInteraction.followUp({
-    content: formatGameMessage(
-      game,
-      roll,
-      buttonInteraction.user.username,
-      userId,
-      false,
-      midGameStats,
-    ),
-    components: buildRollRow(gameId, roll),
-  });
-
-  game.currentMessageId = newMessage.id;
-  persistGameSnapshot(gameId, guild.id, game, "active");
-  createRollCollector(newMessage, gameId, guild);
-}
-
-// ─── Game End Handlers ────────────────────────────────────────────────
-
-async function handleLoss(
-  buttonInteraction: ButtonInteraction,
-  game: GameState,
-  gameId: string,
-  loserId: string,
-  roll: number,
-  gameOverMessage: Message | null,
-) {
-  const guild = buttonInteraction.guild!;
-  const timeoutDuration = BASE_TIMEOUT * (game.timeoutMultiplier || 1);
-  const winnerId =
-    loserId === game.initiator ? (game.opponent as string) : game.initiator;
-  // Either player may have left the server mid-game — the result must
-  // still be saved, so degrade to id-based info instead of throwing.
-  const loser = await guild.members.fetch(loserId).catch(() => null);
-  const winnerMember = await guild.members.fetch(winnerId).catch(() => null);
-
-  try {
-    // Build pending game data — save is deferred until DoN chain resolves
-    const pendingGameData = {
-      game,
-      winnerId,
-      loserId,
-      winnerInfo: {
-        username: winnerMember?.user.username ?? winnerId,
-        displayName: winnerMember?.displayName ?? winnerId,
-      },
-      loserInfo: {
-        username: loser?.user.username ?? loserId,
-        displayName: loser?.displayName ?? loserId,
-      },
-    };
-
-    if (gameOverMessage) {
-      const pendingTimeoutData = { loserId, timeoutDuration };
-      // Snapshot the determined-but-unsaved outcome so a restart can
-      // apply the timeout and record the result.
-      game.currentMessageId = gameOverMessage.id;
-      persistGameSnapshot(gameId, guild.id, game, "don_pending", {
-        pendingTimeout: pendingTimeoutData,
-        pendingResult: {
-          winnerId,
-          loserId,
-          winnerInfo: pendingGameData.winnerInfo,
-          loserInfo: pendingGameData.loserInfo,
-        },
-      });
-      createDoubleOrNothingCollector(
-        gameOverMessage,
-        guild,
-        gameId,
-        winnerId,
-        loserId,
-        game.startingNumber,
-        game.timeoutMultiplier || 1,
-        pendingTimeoutData,
-        pendingGameData,
-      );
-    } else {
-      // No DoN button (e.g. can't timeout) — save immediately
-      await saveGameResult(
-        guild.id,
-        game,
-        winnerId,
-        loserId,
-        pendingGameData.winnerInfo,
-        pendingGameData.loserInfo,
-        null,
-      );
-      deleteGameSnapshot(gameId);
-      try {
-        const timeoutMinutes = timeoutDuration / 60000;
-        if (loser) {
-          const result = await tryTimeoutMember(
-            loser,
-            timeoutDuration,
-            `Lost a deathroll game (${timeoutMinutes}min)`,
-          );
-          if (!result.ok) {
-            console.warn(
-              `[deathroll] Could not time out loser ${loserId}: ${result.error}`,
-            );
-          }
-        } else {
-          console.warn(
-            `[deathroll] Loser ${loserId} left the server — timeout skipped`,
-          );
-        }
-      } catch (error: unknown) {
-        console.error("Error timing out user:", error);
-      }
-    }
-  } catch (error: unknown) {
-    console.error("Error in handleLoss:", error);
-  }
-}
-
-async function handleTimeoutLoss(
-  guild: Guild,
-  game: GameState,
-  winnerId: string,
-  loserId: string,
-) {
-  // Either player may have left the server mid-game — the result must
-  // still be saved, so degrade to id-based info instead of throwing.
-  const loser = await guild.members.fetch(loserId).catch(() => null);
-  const winnerMember = await guild.members.fetch(winnerId).catch(() => null);
-  const timeoutDuration = BASE_TIMEOUT * (game.timeoutMultiplier || 1);
-
-  try {
-    const timeoutMinutes = timeoutDuration / 60000;
-    if (loser) {
-      const result = await tryTimeoutMember(
-        loser,
-        timeoutDuration,
-        `Lost a deathroll game on timeout (${timeoutMinutes}min)`,
-      );
-      if (!result.ok) {
-        console.warn(
-          `[deathroll] Could not time out loser ${loserId}: ${result.error}`,
-        );
-      }
-    } else {
-      console.warn(
-        `[deathroll] Loser ${loserId} left the server — timeout skipped`,
-      );
-    }
-  } catch (error: unknown) {
-    console.error("Error timing out user on timeout:", error);
-  }
-
-  await saveGameResult(
-    guild.id,
-    game,
-    winnerId,
-    loserId,
-    {
-      username: winnerMember?.user.username ?? winnerId,
-      displayName: winnerMember?.displayName ?? winnerId,
-    },
-    {
-      username: loser?.user.username ?? loserId,
-      displayName: loser?.displayName ?? loserId,
-    },
-    "timeout",
-  );
+  await showRollOrCallOff(buttonInteraction, gameId, game, roll);
 }
