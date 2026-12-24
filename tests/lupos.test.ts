@@ -133,6 +133,35 @@ describe("a start that fails", () => {
   });
 });
 
+describe("a login that never settles", () => {
+  const never = () => new Promise(() => {});
+  // The import and startProcess need a clock that runs.
+  beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }));
+  afterEach(() => vi.useRealTimers());
+
+  it("ends a one-off mode with exit code 1", async () => {
+    calls.oneOff.mockImplementationOnce(never);
+    await startProcess("mode=rescrape:channels");
+    expect(calls.shutDown).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(calls.shutDown).toHaveBeenCalledTimes(1);
+    expect(calls.shutDown.mock.calls[0][1]).toBe(1);
+  });
+
+  it("does not end the live bot", async () => {
+    calls.initializeBotLupos.mockImplementationOnce(never);
+    await startProcess();
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+    expect(calls.shutDown).not.toHaveBeenCalled();
+  });
+
+  it("no longer matters once a one-off mode has started", async () => {
+    await startProcess("mode=rescrape:channels");
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+    expect(calls.shutDown).not.toHaveBeenCalled();
+  });
+});
+
 describe("a stopped process", () => {
   it.each([
     ["the live bot", [], 0],

@@ -173,23 +173,10 @@ function retryDelayMs(error: unknown, attempt: number): number {
 }
 
 /**
- * How long a one-off task tries to log in: long enough for a hiccup, and
- * short enough for whoever waits for its exit code.
+ * Log in, trying again for as long as it takes. Throws only when Discord
+ * refused the token or the intents.
  */
-export const TASK_LOGIN_PATIENCE_MS = 2 * 60_000;
-
-/**
- * Log in, trying again until the next attempt would come later than
- * `patienceMs` from now. Throws then, and at once when Discord refused the
- * token or the intents.
- */
-async function loginWithRetry(
-  client: Client,
-  token: string,
-  name: string,
-  patienceMs: number,
-) {
-  const deadlineMs = Date.now() + patienceMs;
+async function loginWithRetry(client: Client, token: string, name: string) {
   for (let attempt = 0; ; attempt++) {
     try {
       await applyGrantedIntents(client, token, name);
@@ -205,9 +192,6 @@ async function loginWithRetry(
         );
       }
       const delay = retryDelayMs(error, attempt);
-      if (Date.now() + delay > deadlineMs) {
-        throw new Error(`No login for "${name}" in time: ${reason}`, { cause: error });
-      }
       console.error(
         `⚠️ [DiscordWrapper] Login attempt ${attempt + 1} failed for "${name}": ` +
         `${reason}. Retrying in ${Math.ceil(delay / 1000)}s...`,
@@ -352,14 +336,17 @@ const DiscordWrapper = {
    */
   login(name: string, token: string): void {
     const client = DiscordWrapper.getClient(name);
-    loginWithRetry(client, token, name, Infinity).catch((error: Error) =>
+    loginWithRetry(client, token, name).catch((error: Error) =>
       console.error(`❌ [DiscordWrapper] ${error.message}`),
     );
   },
-  /** Log a one-off task in, or throw: somebody waits for how it ends. */
+  /**
+   * Log a one-off task in, or throw when Discord refuses. How long it may
+   * take is up to the deadline of its whole start (lupos.ts).
+   */
   loginOrThrow(name: string, token: string): Promise<void> {
     const client = DiscordWrapper.getClient(name);
-    return loginWithRetry(client, token, name, TASK_LOGIN_PATIENCE_MS);
+    return loginWithRetry(client, token, name);
   },
   getClient(name: string): Client {
     const entry = clients.find((c) => c.name === name);

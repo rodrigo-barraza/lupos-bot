@@ -74,6 +74,13 @@ function onStartFailed(error: unknown) {
   void shutDown("Failed start", 1, httpServer);
 }
 
+/**
+ * How long a one-off mode may take to reach the database and Discord: long
+ * enough for a hiccup, short enough for whoever waits for its exit code. An
+ * attempt that hangs never fails by itself.
+ */
+const TASK_START_LIMIT_MS = 2 * 60_000;
+
 /** What can only run once the mode has connected to Mongo. */
 function onStarted() {
   const mongo = MongoService.getClient("local");
@@ -126,6 +133,10 @@ async function main() {
       console.log("📦 MinIO not configured — media archival disabled");
     }
 
+    const deadline = setTimeout(
+      () => onStartFailed(new Error("Not connected in time")),
+      TASK_START_LIMIT_MS,
+    );
     // Mode initializers run concurrently with the API server below (some run
     // for hours and are monitored via the status routes), but their rejections
     // must be contained — an escaped rejection would kill the process.
@@ -149,11 +160,15 @@ async function main() {
       } else if (mode === "reports") {
         await DiscordService.initializeBotLuposReports();
       } else {
+        // The live bot waits for as long as an outage lasts.
+        clearTimeout(deadline);
         await DiscordService.initializeBotLupos();
         syncCommandsWhenReady();
       }
     };
-    runMode().then(onStarted, onStartFailed);
+    runMode()
+      .finally(() => clearTimeout(deadline))
+      .then(onStarted, onStartFailed);
 
     // API SERVER
     app.use(express.json());
