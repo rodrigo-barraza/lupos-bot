@@ -240,6 +240,7 @@ export interface LeaderboardEmbedOptions<T> {
   /**
    * When set and there are more entries than `topN`, also renders the last
    * `bottomN` entries (worst first), each formatted with its original index.
+   * An entry already in the top section is not repeated.
    */
   bottomN?: number;
   /** Bold header line above the top section. */
@@ -288,7 +289,8 @@ export function buildLeaderboardEmbed<T>(
   }
 
   if (bottomN && entries.length > topCount) {
-    const bottomEntries = entries.slice(-bottomN).reverse();
+    const bottomStart = Math.max(topCount, entries.length - bottomN);
+    const bottomEntries = entries.slice(bottomStart).reverse();
     const bottomLines = bottomEntries.map((entry: T) => {
       const index = entries.indexOf(entry);
       return formatLine(entry, index, getMedal(index), "bottom");
@@ -340,7 +342,7 @@ function getGameTimeoutsCollection() {
 export interface GameTimeoutRecord {
   userId: string;
   guildId: string;
-  /** Epoch ms when the timeout ends. */
+  /** Epoch ms when the timeout ends, exactly as Discord has it. */
   until: number;
   reason: string;
   at: number;
@@ -369,13 +371,49 @@ export function clearGameTimeoutRecord(guildId: string, userId: string) {
     );
 }
 
+/** Whether the member is serving a timeout, whoever issued it. */
+export function isTimedOut(member: GuildMember, now = Date.now()): boolean {
+  return (member.communicationDisabledUntilTimestamp ?? 0) > now;
+}
+
+/**
+ * Whether a game issued the timeout the member is serving. One that ends
+ * at any other moment than the recorded one was set by a moderator since.
+ */
+export async function isGameTimeout(member: GuildMember): Promise<boolean> {
+  const record = await fetchGameTimeout(member.guild.id, member.id);
+  return (
+    record !== null &&
+    record.until === member.communicationDisabledUntilTimestamp
+  );
+}
+
+/** Fire-and-forget: the ransom bookkeeping must never fail a game. */
+function recordGameTimeout(member: GuildMember, until: number, reason: string) {
+  try {
+    getGameTimeoutsCollection()
+      .updateOne(
+        { userId: member.id, guildId: member.guild.id },
+        { $set: { until, reason, at: Date.now() } },
+        { upsert: true },
+      )
+      .catch((err: unknown) =>
+        console.error("[gameTimeouts] Failed to record timeout:", err),
+      );
+  } catch (err: unknown) {
+    console.error("[gameTimeouts] Failed to record timeout:", err);
+  }
+}
+
 /**
  * Times out a guild member for losing/being hit by a game, clamping the
  * duration to Discord's 28-day maximum. Every successful timeout is
  * recorded in GameTimeouts so /gold ransom can tell game timeouts apart
- * from moderator ones. Never throws: returns `{ ok: false, error }` when
- * the member isn't moderatable or the API call fails ("missing
- * permissions" for Discord error 50013).
+ * from moderator ones. A game never touches a moderator's timeout, however
+ * short, and never shortens one from another game. Never throws: returns
+ * `{ ok: false, error }` when the member isn't moderatable, a moderator
+ * has timed them out, or the API call fails ("missing permissions" for
+ * Discord error 50013).
  */
 export async function tryTimeoutMember(
   member: GuildMember,
@@ -389,28 +427,18 @@ export async function tryTimeoutMember(
   const clampedDuration = Math.min(durationMs, MAX_TIMEOUT_DURATION_MS);
 
   try {
-    await member.timeout(clampedDuration, reason);
-    const now = Date.now();
-    // Fire-and-forget: the ransom bookkeeping must never fail a game.
-    try {
-      getGameTimeoutsCollection()
-        .updateOne(
-          { userId: member.id, guildId: member.guild.id },
-          {
-            $set: {
-              until: now + clampedDuration,
-              reason,
-              at: now,
-            },
-          },
-          { upsert: true },
-        )
-        .catch((err: unknown) =>
-          console.error("[gameTimeouts] Failed to record timeout:", err),
-        );
-    } catch (err: unknown) {
-      console.error("[gameTimeouts] Failed to record timeout:", err);
+    if (isTimedOut(member)) {
+      if (!(await isGameTimeout(member).catch(() => false))) {
+        return { ok: false, error: "already timed out by a moderator" };
+      }
+      const servedUntil = member.communicationDisabledUntilTimestamp!;
+      if (servedUntil >= Date.now() + clampedDuration) return { ok: true };
     }
+    const { communicationDisabledUntilTimestamp: until } = await member.timeout(
+      clampedDuration,
+      reason,
+    );
+    if (until) recordGameTimeout(member, until, reason);
     return { ok: true };
   } catch (error: unknown) {
     if ((error as { code?: number }).code === 50013) {

@@ -94,8 +94,7 @@ export function formatGameMessage(
         : "";
 
       content += `💀 ${loserRank} <@${lastRollerId}>${loserMmrChange} loses!${loserStreakStr}\n`;
-      content += `🎉 ${winnerRank} <@${winnerId}>${winnerMmrChange} wins!${winnerStreakStr}${winnerGoldStr}${winnerPotStr}\n`;
-      content += `-# 💰 /gold ransom can buy the loser out of their timeout`;
+      content += `🎉 ${winnerRank} <@${winnerId}>${winnerMmrChange} wins!${winnerStreakStr}${winnerGoldStr}${winnerPotStr}`;
     } else {
       content += `💀 <@${lastRollerId}> loses!\n`;
       content += `🎉 <@${winnerId}> wins!`;

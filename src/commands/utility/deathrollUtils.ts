@@ -17,7 +17,7 @@ export type {
   GameRoll,
   GameState,
   H2HStats,
-  PendingGameData,
+  GameResult,
   PendingTimeoutData,
   PlayerProfile,
   UserStats,

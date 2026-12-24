@@ -1,6 +1,12 @@
 /**
- * Shared types for the deathroll game modules.
+ * Shared types and names for the deathroll game modules.
  */
+
+import type { Stake } from "../gold/goldEscrow.ts";
+import type { UserInfo } from "../gold/goldRepository.ts";
+
+/** The finished royales, also read when lifetime gold is recomputed. */
+export const ROYALE_HISTORY_COLLECTION = "DeathRollRoyaleHistory";
 
 export interface GameRoll {
   userId: string;
@@ -30,8 +36,15 @@ export interface GameState {
   currentMessageId: string | null;
   timeoutMultiplier: number;
   /** Gold each player staked (0 = timeout-only game). Escrowed up front;
-   * paid out (minus rake) by saveGameResult, refunded if no result. */
+   * paid out (minus rake) to the winner, refunded if there is none. */
   wager: number;
+  /** The holds on the players' wallets behind the wager. */
+  stakes?: Stake[];
+  /** Someone's attempt to accept the challenge, until it is decided:
+   * resolves with whether they are in. */
+  acceptance?: Promise<boolean> | null;
+  /** The challenge's message was taken away: nobody gets in any more. */
+  withdrawn?: boolean;
   h2h?: H2HStats | null;
 }
 
@@ -40,12 +53,15 @@ export interface PendingTimeoutData {
   timeoutDuration: number;
 }
 
-export interface PendingGameData {
-  game: GameState;
+/** A determined outcome, saved and paid once no rematch can replace it. */
+export interface GameResult {
+  /** When the game ended, however much later it is saved. */
+  endedAt: number;
   winnerId: string;
   loserId: string;
-  winnerInfo: { username: string; displayName: string };
-  loserInfo: { username: string; displayName: string };
+  winnerInfo: UserInfo;
+  loserInfo: UserInfo;
+  endReason?: string;
 }
 
 export interface UserStats {
@@ -119,16 +135,13 @@ export interface DeathrollGameSnapshot {
   startingNumber: number;
   timeoutMultiplier: number;
   wager: number;
+  /** Missing on a snapshot written before stakes were held on the wallet. */
+  stakes?: Stake[];
   phase: GamePhase;
   rolls: GameRoll[];
   startedAt: number;
   pendingTimeout?: PendingTimeoutData;
   /** Set in the don_pending phase: outcome already determined, save on reconcile. */
-  pendingResult?: {
-    winnerId: string;
-    loserId: string;
-    winnerInfo: { username: string; displayName: string };
-    loserInfo: { username: string; displayName: string };
-  };
+  pendingResult?: GameResult;
   updatedAt: number;
 }

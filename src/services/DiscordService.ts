@@ -54,10 +54,8 @@ import RandomTagJob from "#root/jobs/scheduled/RandomTagJob.ts";
 import ServerIconJob from "#root/jobs/scheduled/ServerIconJob.ts";
 import CountdownIconJob from "#root/jobs/scheduled/CountdownIconJob.ts";
 import EventReactJob from "#root/jobs/event-driven/ReactJob.ts";
-import { reconcileInterruptedGames } from "#root/commands/utility/deathroll/persistence.ts";
 import ActivityGold from "#root/commands/utility/gold/activityGold.ts";
-import { reconcileInterruptedRoyales } from "#root/commands/utility/deathroll/royalePersistence.ts";
-import { reconcileInterruptedHeists } from "#root/commands/utility/heist/heistPersistence.ts";
+import { startGoldRecovery } from "#root/commands/utility/gold/recovery.ts";
 
 import utilities from "#root/utilities.ts";
 import type { TransformedPrismResponse } from "#root/types/prism.ts";
@@ -133,7 +131,6 @@ import { luposOnChannelCreate } from "#root/services/discord/OnboardingDefaults.
 // Importing RolePicker also registers its "pick-role-" button handler
 // with ButtonRouter at module load.
 import { generateRolesEmbedMessage } from "#root/services/discord/RolePicker.ts";
-import BoundedMap from "#root/utilities/BoundedMap.ts";
 import { traceIdOf } from "#root/utilities/traceIds.ts";
 import { commandFor, isMessageCommand } from "#root/commands/types.ts";
 import type { RegisteredCommand } from "#root/commands/types.ts";
@@ -149,6 +146,7 @@ import {
   withLentContent,
 } from "#root/services/discord/LentMessages.ts";
 
+import { startCooldown } from "#root/services/discord/CommandCooldowns.ts";
 import LogFormatter from "#root/formatters/LogFormatter.ts";
 
 import {
@@ -166,9 +164,7 @@ import {
   kickIfTooNew,
   kickIfForbiddenCombo,
 } from "#root/services/AccountGuardService.ts";
-
-const args = process.argv.slice(2);
-const mode = args.find((arg: string) => arg.startsWith("mode="))?.split("=")[1];
+import { mode } from "#root/botMode.ts";
 
 /**
  * Session bookkeeping after the bot's reply lands in Discord: mark the
@@ -728,6 +724,10 @@ async function luposOnReady(
     ensureBotIndexes(mongo.db(MONGO_DB_NAME)),
   );
 
+  // Every process that answers clicks finishes what the last one left, also
+  // under maintenance: the games stay open then.
+  if (mode !== "messages") startGoldRecovery(client);
+
   // Warm up the Discord REST connection pool — the first REST call after
   // gateway connect can stall on DNS/TLS in Docker (Synology bridge network).
   // Issuing a lightweight call here primes the pool so sendTyping() doesn't hang.
@@ -761,36 +761,8 @@ async function luposOnReady(
     APRIL_FOOLS_MODE ? `:3` : `Don't @ me...`,
   );
 
-  if (mode === "services" || !mode) {
-    // Reconcile deathroll games interrupted by the previous shutdown/restart
-    try {
-      await reconcileInterruptedGames(client);
-    } catch (error: unknown) {
-      console.error(
-        "⚠️ [DiscordService] Failed to reconcile interrupted deathroll games:",
-        error,
-      );
-    }
-
-    // Same sweep for interrupted royales (marks the message, refunds wagers)
-    try {
-      await reconcileInterruptedRoyales(client);
-    } catch (error: unknown) {
-      console.error(
-        "⚠️ [DiscordService] Failed to reconcile interrupted royales:",
-        error,
-      );
-    }
-
-    // And for interrupted heists (voids the job, refunds all stakes)
-    try {
-      await reconcileInterruptedHeists(client);
-    } catch (error: unknown) {
-      console.error(
-        "⚠️ [DiscordService] Failed to reconcile interrupted heists:",
-        error,
-      );
-    }
+  if (mode !== "messages") {
+    // ─── What one process does for all: role picker, sweeps, jobs ──
 
     startIndependently("Archive catch-up", () =>
       ArchiveCatchUp.start(client, mongo),
@@ -1731,9 +1703,6 @@ for (const youtubeButtonId of Object.keys(YOUTUBE_BUTTON_ACTIONS)) {
 
 // ─── Slash-command dispatch ──────────────────────────────────────
 
-// Per-user command cooldowns: "commandName:userId" → true while cooling down.
-const commandCooldowns = new BoundedMap<string, boolean>(5000, 60 * 60 * 1000);
-
 async function dispatchCommand(
   client: Client,
   interaction:
@@ -1780,19 +1749,14 @@ async function dispatchCommand(
   }
 
   if (command.cooldownSeconds) {
-    const cooldownKey = `${interaction.commandName}:${interaction.user.id}`;
-    if (commandCooldowns.has(cooldownKey)) {
+    const readyMs = startCooldown(interaction, command.cooldownSeconds);
+    if (readyMs !== null) {
       await interaction.reply({
-        content: `⏳ Slow down — you can use ${interaction.isChatInputCommand() ? `/${interaction.commandName}` : `"${interaction.commandName}"`} again shortly.`,
+        content: `⏳ Slow down — you can use ${interaction.isChatInputCommand() ? `/${interaction.commandName}` : `"${interaction.commandName}"`} again <t:${Math.ceil(readyMs / 1000)}:R>.`,
         ephemeral: true,
       });
       return;
     }
-    commandCooldowns.set(cooldownKey, true);
-    setTimeout(
-      () => commandCooldowns.delete(cooldownKey),
-      command.cooldownSeconds * 1000,
-    );
   }
 
   try {

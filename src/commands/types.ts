@@ -19,7 +19,10 @@ interface CommandGuards {
   guildOnly?: boolean;
   /** Bot permissions required in the guild (PermissionFlagsBits values). */
   botPermissions?: bigint[];
-  /** Per-user cooldown in seconds, enforced in memory. */
+  /**
+   * Per-user cooldown in seconds, enforced in memory. A command that did
+   * nothing for the member hands it back with giveBackCooldown.
+   */
   cooldownSeconds?: number;
   /**
    * Restrict Discord registration to these guild IDs (deploy-commands

@@ -6,21 +6,23 @@
  * All accrual is SILENT by design: never post to chat about it. Earnings
  * surface only through /gold balance and the wolf's balance tool.
  *
- * Every earn path is guarded by an atomic per-user-per-day document in
- * GoldActivityDaily (unique guildId+userId+day), so the doubled
- * messageCreate listeners in default mode, restarts, and races can never
- * double-pay. Amounts and caps live in goldMath.ts.
+ * Every earn path is one transaction with its own receipt: the member's
+ * counters of the day and the gold change together, so doubled listeners,
+ * restarts and races never pay twice, and nothing unpaid is counted.
+ * Amounts and caps live in goldMath.ts.
  */
 
 import type { Client, Guild, GuildMember, Message, User } from "discord.js";
-import type { Collection, Document } from "mongodb";
+import type { ClientSession, Document } from "mongodb";
 import { getMongoDb } from "../commandUtils.ts";
 import utilities from "#root/utilities.ts";
 import {
-  adjustGold,
   GOLD_ACTIVITY_DAILY_COLLECTION,
+  creditGold,
+  userInfoFromMember,
 } from "./goldRepository.ts";
-import type { UserInfo } from "./goldRepository.ts";
+import type { GoldMovement } from "./goldRepository.ts";
+import { settleOnce } from "./goldTransaction.ts";
 import {
   CHAT_ATTACHMENT_BONUS_GOLD,
   CHAT_GOLD_COOLDOWN_MS,
@@ -36,61 +38,21 @@ import {
   utcDay,
 } from "./goldMath.ts";
 
-/** Unique-reactor credits per message; TTL'd — a reactor who returns
- * after expiry could in theory re-credit, but the daily cap bounds it. */
-const REACTION_CREDITS_COLLECTION = "GoldReactionCredits";
-const REACTION_CREDITS_TTL_SECONDS = 7 * 24 * 60 * 60;
-
 export const VOICE_SWEEP_INTERVAL_MS = 60_000;
 
-// ─── Collections & Indexes ────────────────────────────────────────────
+// ─── The Day's Counters ───────────────────────────────────────────────
 
-let activityIndexesEnsured = false;
-
-function getActivityCollections() {
-  const db = getMongoDb();
-  const collections = {
-    activityCollection: db.collection(GOLD_ACTIVITY_DAILY_COLLECTION),
-    reactionCreditsCollection: db.collection(REACTION_CREDITS_COLLECTION),
-  };
-  if (!activityIndexesEnsured) {
-    activityIndexesEnsured = true;
-    ensureActivityIndexes(collections).catch((err: unknown) =>
-      console.error(
-        "Failed to ensure activity gold indexes:",
-        utilities.errorMessage(err),
-      ),
-    );
-  }
-  return collections;
+interface Day {
+  guildId: string;
+  userId: string;
+  day: string;
 }
 
-async function ensureActivityIndexes({
-  activityCollection,
-  reactionCreditsCollection,
-}: {
-  activityCollection: Collection;
-  reactionCreditsCollection: Collection;
-}) {
-  await Promise.all([
-    activityCollection.createIndex(
-      { guildId: 1, userId: 1, day: 1 },
-      { unique: true },
-    ),
-    reactionCreditsCollection.createIndex(
-      { messageId: 1, reactorId: 1 },
-      { unique: true },
-    ),
-    reactionCreditsCollection.createIndex(
-      { createdAt: 1 },
-      { expireAfterSeconds: REACTION_CREDITS_TTL_SECONDS },
-    ),
-  ]);
-  console.log("🪙 Activity gold indexes ensured");
-}
+const activityCollection = () =>
+  getMongoDb().collection<Document>(GOLD_ACTIVITY_DAILY_COLLECTION);
 
 /** Zeroed counter fields for $setOnInsert, minus any being $inc'd. */
-function insertDefaults(now: number, exclude: string[] = []) {
+function insertDefaults(now: number, exclude: string[]) {
   const defaults: Record<string, number> = {
     createdAt: now,
     countedMessages: 0,
@@ -105,151 +67,114 @@ function insertDefaults(now: number, exclude: string[] = []) {
   return defaults;
 }
 
-/**
- * Atomically increments a capped daily counter, upserting the day doc.
- * Returns false when the cap is already spent. Same E11000-disambiguation
- * pattern as LuposGoldDailyActions.
- */
-async function tryIncrementCapped(
-  guildId: string,
-  userId: string,
+/** Adds to a member's counters of the day, creating them on first touch. */
+async function addToDay(
+  session: ClientSession,
+  day: Day,
   increments: Record<string, number>,
-  capField: string,
-  cap: number,
-): Promise<boolean> {
-  const { activityCollection } = getActivityCollections();
+  fields: Record<string, number> = {},
+) {
   const now = Date.now();
-  const day = utcDay(now);
-  const filter = {
-    guildId,
-    userId,
+  await activityCollection().updateOne(
     day,
-    [capField]: { $not: { $gte: cap } },
-  };
-  const update = {
-    $inc: increments,
-    $set: { updatedAt: now },
-    $setOnInsert: insertDefaults(now, Object.keys(increments)),
-  };
-  try {
-    const doc = await activityCollection.findOneAndUpdate(filter, update, {
-      upsert: true,
-      returnDocument: "after",
-    });
-    return doc !== null;
-  } catch (error: unknown) {
-    if ((error as { code?: number }).code === 11000) {
-      // Doc exists but the filter rejected it (cap hit), or we lost an
-      // upsert race — retry once without upsert to disambiguate.
-      const doc = await activityCollection.findOneAndUpdate(filter, update, {
-        returnDocument: "after",
-      });
-      return doc !== null;
-    }
-    throw error;
-  }
+    {
+      $inc: increments,
+      $set: { updatedAt: now, ...fields },
+      $setOnInsert: insertDefaults(now, Object.keys(increments)),
+    },
+    { session, upsert: true },
+  );
 }
 
-function userInfoFromMember(member: GuildMember | null, user: User): UserInfo {
-  return {
-    username: user.username,
-    displayName: member?.displayName ?? user.username,
-  };
+/**
+ * Pays for one activity, once per `key`, unless the member has earned the
+ * day's `cap` of its counter already.
+ */
+function earnCapped(
+  key: string,
+  guildId: string,
+  earned: GoldMovement,
+  counter: "reactionEarned" | "voiceEarned",
+  cap: number,
+  alsoCounted: Record<string, number> = {},
+) {
+  const { userId, amount } = earned;
+  const day = { guildId, userId, day: utcDay() };
+  return settleOnce(key, async (session) => {
+    const today = await activityCollection().findOne(day, { session });
+    if ((today?.[counter] ?? 0) >= cap) return;
+    await addToDay(session, day, { [counter]: amount, ...alsoCounted });
+    await creditGold(session, guildId, earned);
+  });
+}
+
+function logFailure(what: string) {
+  return (error: unknown) =>
+    console.error(
+      `[activityGold] ${what} failed:`,
+      utilities.errorMessage(error),
+    );
 }
 
 // ─── Chat Earn ────────────────────────────────────────────────────────
 
-/**
- * Handles one guild message: consumes the 60s cooldown atomically, then
- * pays base + bonuses per goldMath.computeChatEarn. Called from the
- * messageCreate listener — silent, never replies.
- */
-async function handleChatMessage(message: Message) {
-  try {
-    if (!message.guildId || message.author.bot || message.system) return;
+const isCoolingDown = (today: Document | null, now: number) =>
+  (today?.lastCountedAt ?? 0) > now - CHAT_GOLD_COOLDOWN_MS;
 
-    const { activityCollection } = getActivityCollections();
-    const guildId = message.guildId;
-    const userId = message.author.id;
-    const now = Date.now();
-    const day = utcDay(now);
-
-    // Atomic cooldown consume: only one caller (of the two default-mode
-    // listeners, or two rapid messages) passes the lastCountedAt filter.
-    const filter = {
-      guildId,
-      userId,
-      day,
-      $or: [
-        { lastCountedAt: { $exists: false } },
-        { lastCountedAt: { $lte: now - CHAT_GOLD_COOLDOWN_MS } },
-      ],
-    };
-    const update = {
-      $inc: { countedMessages: 1 },
-      $set: { lastCountedAt: now, updatedAt: now },
-      $setOnInsert: insertDefaults(now, ["countedMessages"]),
-    };
-    let prior: Document | null;
-    try {
-      prior = await activityCollection.findOneAndUpdate(filter, update, {
-        upsert: true,
-        returnDocument: "before",
-      });
-      // Fresh insert returns null "before" — that IS a counted message.
-    } catch (error: unknown) {
-      if ((error as { code?: number }).code !== 11000) throw error;
-      // Doc exists but cooldown active, or lost an upsert race — retry
-      // once without upsert; null now means "not counted".
-      const retried = await activityCollection.findOneAndUpdate(
-        filter,
-        update,
-        { returnDocument: "before" },
-      );
-      if (retried === null) return;
-      prior = retried;
-    }
-
-    const earn = computeChatEarn(
+/** Counts one message and pays base + bonuses per computeChatEarn. */
+function earnFromChat(message: Message, day: Day, now: number) {
+  return settleOnce(`chat:${message.id}`, async (session) => {
+    const today = await activityCollection().findOne(day, { session });
+    // Another message of theirs was counted a moment ago.
+    if (isCoolingDown(today, now)) return;
+    const { total, base, attach, link, firstHowl } = computeChatEarn(
       {
-        chatEarned: (prior?.chatEarned as number) ?? 0,
-        attachBonuses: (prior?.attachBonuses as number) ?? 0,
-        linkBonuses: (prior?.linkBonuses as number) ?? 0,
-        firstHowlPaid: Boolean(prior?.firstHowlAt),
+        chatEarned: today?.chatEarned ?? 0,
+        attachBonuses: today?.attachBonuses ?? 0,
+        linkBonuses: today?.linkBonuses ?? 0,
+        firstHowlPaid: Boolean(today?.firstHowlAt),
       },
       (message.cleanContent ?? message.content ?? "").length,
       message.attachments.size > 0 || message.stickers.size > 0,
       /https?:\/\//i.test(message.content ?? ""),
     );
-    if (earn.total <= 0) return;
-
-    // Only the cooldown winner reaches this — no race on the counters.
-    await activityCollection.updateOne(
-      { guildId, userId, day },
+    await addToDay(
+      session,
+      day,
       {
-        $inc: {
-          chatEarned: earn.base,
-          ...(earn.attach > 0 ? { attachBonuses: 1 } : {}),
-          ...(earn.link > 0 ? { linkBonuses: 1 } : {}),
-        },
-        ...(earn.firstHowl > 0 ? { $set: { firstHowlAt: now } } : {}),
+        countedMessages: 1,
+        chatEarned: base,
+        attachBonuses: attach > 0 ? 1 : 0,
+        linkBonuses: link > 0 ? 1 : 0,
       },
+      { lastCountedAt: now, ...(firstHowl > 0 ? { firstHowlAt: now } : {}) },
     );
-
-    await adjustGold(guildId, userId, earn.total, "chat_activity", {
+    if (total <= 0) return;
+    await creditGold(session, day.guildId, {
+      userId: day.userId,
+      amount: total,
+      reason: "chat_activity",
       userInfo: userInfoFromMember(message.member, message.author),
-      meta: {
-        base: earn.base,
-        attach: earn.attach,
-        link: earn.link,
-        firstHowl: earn.firstHowl,
-      },
+      meta: { base, attach, link, firstHowl },
     });
+  });
+}
+
+/**
+ * Handles one guild message: at most one a minute is counted per member.
+ * Called from the messageCreate listener — silent, never replies.
+ */
+async function handleChatMessage(message: Message) {
+  const { guildId, author } = message;
+  if (!guildId || author.bot || message.system) return;
+  const now = Date.now();
+  const day = { guildId, userId: author.id, day: utcDay(now) };
+  try {
+    // Most messages come within the cooldown: they need no transaction.
+    if (isCoolingDown(await activityCollection().findOne(day), now)) return;
+    await earnFromChat(message, day, now);
   } catch (error: unknown) {
-    console.error(
-      "[activityGold] Chat earn failed:",
-      utilities.errorMessage(error),
-    );
+    logFailure("Chat earn")(error);
   }
 }
 
@@ -264,79 +189,48 @@ async function handleReactionReceived(reaction: {
   message: Message;
   reactor: User;
 }) {
+  const { message, reactor } = reaction;
+  const { guildId, author } = message;
+  if (!guildId || !author || author.bot) return;
+  if (reactor.bot || reactor.id === author.id) return;
+  const pair = { messageId: message.id, reactorId: reactor.id };
   try {
-    const { message, reactor } = reaction;
-    const guildId = message.guildId;
-    const author = message.author;
-    if (!guildId || !author || author.bot) return;
-    if (reactor.bot || reactor.id === author.id) return;
-
-    const { reactionCreditsCollection } = getActivityCollections();
-    const credit = await reactionCreditsCollection.updateOne(
-      { messageId: message.id, reactorId: reactor.id },
-      {
-        $setOnInsert: {
-          guildId,
-          authorId: author.id,
-          createdAt: new Date(),
-        },
-      },
-      { upsert: true },
-    );
-    if (credit.upsertedCount === 0) return; // this reactor already counted
-
-    const allowed = await tryIncrementCapped(
+    // Reactions paid without a receipt are in here for their first week.
+    const credits = getMongoDb().collection("GoldReactionCredits");
+    if (await credits.findOne(pair)) return;
+    await earnCapped(
+      `reaction:${message.id}:${reactor.id}`,
       guildId,
-      author.id,
-      { reactionEarned: REACTION_RECEIVED_GOLD },
+      {
+        userId: author.id,
+        amount: REACTION_RECEIVED_GOLD,
+        reason: "reaction_received",
+        userInfo: userInfoFromMember(message.member, author),
+        meta: pair,
+      },
       "reactionEarned",
       REACTION_RECEIVED_DAILY_CAP,
     );
-    if (!allowed) return;
-
-    await adjustGold(
-      guildId,
-      author.id,
-      REACTION_RECEIVED_GOLD,
-      "reaction_received",
-      {
-        userInfo: userInfoFromMember(message.member, author),
-        meta: { messageId: message.id, reactorId: reactor.id },
-      },
-    );
   } catch (error: unknown) {
-    // Duplicate-key from a concurrent identical reaction event is a
-    // benign "already counted".
-    if ((error as { code?: number }).code === 11000) return;
-    console.error(
-      "[activityGold] Reaction earn failed:",
-      utilities.errorMessage(error),
-    );
+    logFailure("Reaction earn")(error);
   }
 }
 
 // ─── Highlight Bonus ──────────────────────────────────────────────────
 
-/**
- * One-time bonus when a message first reaches #highlights. Idempotency
- * comes from the caller: ReactionHighlights only posts a highlight once
- * per source message (Mongo-backed dedup).
- */
+/** One-time bonus when a message first reaches #highlights. */
 async function grantHighlightBonus(message: Message) {
-  try {
-    const guildId = message.guildId;
-    const author = message.author;
-    if (!guildId || !author || author.bot) return;
-    await adjustGold(guildId, author.id, HIGHLIGHT_BONUS_GOLD, "highlight_bonus", {
+  const { guildId, author } = message;
+  if (!guildId || !author || author.bot) return;
+  await settleOnce(`highlight:${message.id}`, async (session) => {
+    await creditGold(session, guildId, {
+      userId: author.id,
+      amount: HIGHLIGHT_BONUS_GOLD,
+      reason: "highlight_bonus",
       userInfo: userInfoFromMember(message.member, author),
       meta: { messageId: message.id },
     });
-  } catch (error: unknown) {
-    console.error(
-      "[activityGold] Highlight bonus failed:",
-      utilities.errorMessage(error),
-    );
-  }
+  }).catch(logFailure("Highlight bonus"));
 }
 
 // ─── Voice Earn ───────────────────────────────────────────────────────
@@ -358,33 +252,36 @@ function eligibleVoiceMembersByChannel(guild: Guild) {
   return byChannel;
 }
 
+/** Pays one member for one minute in voice. */
+async function earnFromVoice(guildId: string, member: GuildMember) {
+  const day = { guildId, userId: member.id, day: utcDay() };
+  const today = await activityCollection().findOne(day);
+  // The cap is reached in minutes and the evening in voice goes on.
+  if ((today?.voiceEarned ?? 0) >= VOICE_GOLD_DAILY_CAP) return;
+  const minute = Math.floor(Date.now() / VOICE_SWEEP_INTERVAL_MS);
+  await earnCapped(
+    `voice:${minute}:${guildId}:${member.id}`,
+    guildId,
+    {
+      userId: member.id,
+      amount: VOICE_GOLD_PER_MINUTE,
+      reason: "voice_activity",
+      userInfo: userInfoFromMember(member, member.user),
+    },
+    "voiceEarned",
+    VOICE_GOLD_DAILY_CAP,
+    { voiceMinutes: 1 },
+  );
+}
+
 async function sweepVoiceGold(client: Client) {
   for (const guild of client.guilds.cache.values()) {
     for (const members of eligibleVoiceMembersByChannel(guild).values()) {
       if (members.length < VOICE_MIN_HUMANS) continue;
       await Promise.all(
-        members.map(async (member) => {
-          const allowed = await tryIncrementCapped(
-            guild.id,
-            member.id,
-            { voiceEarned: VOICE_GOLD_PER_MINUTE, voiceMinutes: 1 },
-            "voiceEarned",
-            VOICE_GOLD_DAILY_CAP,
-          );
-          if (!allowed) return;
-          await adjustGold(
-            guild.id,
-            member.id,
-            VOICE_GOLD_PER_MINUTE,
-            "voice_activity",
-            {
-              userInfo: {
-                username: member.user.username,
-                displayName: member.displayName,
-              },
-            },
-          );
-        }),
+        members.map((member) =>
+          earnFromVoice(guild.id, member).catch(logFailure("Voice earn")),
+        ),
       );
     }
   }
@@ -401,12 +298,7 @@ function startVoiceGoldSweep(client: Client) {
   if (voiceSweepStarted) return;
   voiceSweepStarted = true;
   setInterval(() => {
-    sweepVoiceGold(client).catch((error: unknown) =>
-      console.error(
-        "[activityGold] Voice sweep failed:",
-        utilities.errorMessage(error),
-      ),
-    );
+    sweepVoiceGold(client).catch(logFailure("Voice sweep"));
   }, VOICE_SWEEP_INTERVAL_MS);
   console.log("🪙 Voice gold sweep started (1g/min, ≥2 humans, 3g/day cap)");
 }
@@ -429,12 +321,8 @@ async function fetchTodayActivity(
   guildId: string,
   userId: string,
 ): Promise<TodayActivity> {
-  const { activityCollection } = getActivityCollections();
-  const doc = await activityCollection.findOne({
-    guildId,
-    userId,
-    day: utcDay(),
-  });
+  const day = { guildId, userId, day: utcDay() };
+  const doc = await activityCollection().findOne(day);
   const chatEarned = (doc?.chatEarned as number) ?? 0;
   const attachBonuses = (doc?.attachBonuses as number) ?? 0;
   const linkBonuses = (doc?.linkBonuses as number) ?? 0;
