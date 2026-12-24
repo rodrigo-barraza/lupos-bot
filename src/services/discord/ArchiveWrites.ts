@@ -10,8 +10,8 @@
 //    is marked deleted again.
 // 3. Nothing is dropped on a stall: a write Mongo could not take is kept,
 //    with everything behind it, and tried again until it lands. Deletions
-//    are kept apart, without a bound: a lost save can be read again from
-//    Discord, a lost deletion cannot.
+//    are kept apart, without a bound and even when Mongo refused them: a
+//    lost save can be read again from Discord, a lost deletion cannot.
 // ============================================================
 
 import { MongoError, MongoServerError } from "mongodb";
@@ -54,6 +54,8 @@ const kept: KeptWrite[] = [];
 /** Message id → when its deletion was heard. */
 const deletions = new Map<string, number>();
 const pendingDeletions = new Set<string>();
+/** Taken from the pending ones while a retry writes them. */
+let deletionsBeingRetried = 0;
 /** Where the pending deletions go: the process has one archive. */
 let deletionsMongo: MongoClient | null = null;
 let stalledSinceMs: number | null = null;
@@ -170,33 +172,54 @@ async function landOldestWrite(): Promise<boolean> {
   return true;
 }
 
-async function landPendingDeletions(): Promise<boolean> {
-  const ids = [...pendingDeletions].slice(0, DELETION_BATCH);
+/**
+ * Returns false when Mongo still cannot be reached. What it refuses goes
+ * back to the pending ones, and into `refused` for this round.
+ */
+async function landDeletions(
+  ids: string[],
+  refused: Set<string>,
+): Promise<boolean> {
   // Taken out first: one asked for again meanwhile has to be marked again.
   for (const id of ids) pendingDeletions.delete(id);
-  const landed = await attemptKept({
-    label: `Deletion of ${ids.length} message(s)`,
-    write: () => setDeleted(deletionsMongo as MongoClient, ids),
-  });
-  if (!landed) for (const id of ids) pendingDeletions.add(id);
-  return landed;
+  deletionsBeingRetried = ids.length;
+  try {
+    await setDeleted(deletionsMongo as MongoClient, ids);
+  } catch (error: unknown) {
+    for (const id of ids) pendingDeletions.add(id);
+    if (isUnreachable(error)) return false;
+    for (const id of ids) refused.add(id);
+    console.error(
+      `❌ [ArchiveWrites] Deletion of ${ids.length} message(s) refused by Mongo, trying again later: ${errorMessage(error)}`,
+    );
+  } finally {
+    deletionsBeingRetried = 0;
+  }
+  return true;
 }
 
 async function drain(): Promise<void> {
-  while (keptWriteCount() > 0) {
+  // Refused deletions wait for the next round, and hold no write up.
+  const refused = new Set<string>();
+  for (;;) {
+    const deletionIds = [...pendingDeletions]
+      .filter((id) => !refused.has(id))
+      .slice(0, DELETION_BATCH);
+    if (deletionIds.length === 0 && kept.length === 0) break;
     const landed =
-      pendingDeletions.size > 0
-        ? await landPendingDeletions()
+      deletionIds.length > 0
+        ? await landDeletions(deletionIds, refused)
         : await landOldestWrite();
     if (!landed) return;
   }
   stalledSinceMs = null;
+  if (refused.size > 0) return;
   console.log("🗄️ [ArchiveWrites] Every kept archive write has landed");
 }
 
 /** Try the kept writes now, in order, up to the first that still fails. */
 export function retryKeptWrites(): Promise<void> {
-  if (keptWriteCount() === 0) return Promise.resolve();
+  if (!draining && keptWriteCount() === 0) return Promise.resolve();
   draining ??= drain().finally(() => {
     draining = null;
     scheduleRetry();
@@ -242,23 +265,36 @@ async function setDeleted(
   return result.modifiedCount;
 }
 
-/** Mark now, or hold the ids until Mongo can be reached again. */
+function holdDeletions(mongo: MongoClient, messageIds: string[]): void {
+  deletionsMongo = mongo;
+  for (const id of messageIds) pendingDeletions.add(id);
+  scheduleRetry();
+}
+
+/**
+ * Mark now, or hold the ids and try again until Mongo takes them. A refusal
+ * throws as well: it says nothing of the writes that follow.
+ */
 async function markOrHold(
   mongo: MongoClient,
   messageIds: string[],
 ): Promise<number> {
   if (stalledSinceMs === null) {
     try {
-      return await setDeleted(mongo, messageIds);
+      const marked = await setDeleted(mongo, messageIds);
+      for (const id of messageIds) pendingDeletions.delete(id);
+      return marked;
     } catch (error: unknown) {
-      if (!isUnreachable(error)) throw error;
+      if (!isUnreachable(error)) {
+        holdDeletions(mongo, messageIds);
+        throw error;
+      }
       console.warn(
         `⚠️ [ArchiveWrites] Deletion of ${messageIds.length} message(s) not written (${errorMessage(error)}), keeping it to try again`,
       );
     }
   }
-  deletionsMongo = mongo;
-  for (const id of messageIds) pendingDeletions.add(id);
+  holdDeletions(mongo, messageIds);
   stall();
   return 0;
 }
@@ -289,13 +325,36 @@ export function markMessagesDeleted(
   return track(markOrHold(mongo, messageIds));
 }
 
-/** After writing these messages: mark again the ones deleted meanwhile. */
+/**
+ * After writing these messages: mark again the ones deleted meanwhile.
+ * Returns how many are not marked yet; those are tried again.
+ */
 export async function remarkDeleted(
   mongo: MongoClient,
   messageIds: string[],
-): Promise<void> {
+): Promise<number> {
   const deleted = messageIds.filter((id) => deletions.has(id));
-  if (deleted.length > 0) await markOrHold(mongo, deleted);
+  if (deleted.length === 0) return 0;
+  try {
+    await markOrHold(mongo, deleted);
+  } catch (error: unknown) {
+    console.error(
+      `❌ [ArchiveWrites] ${deleted.length} deleted message(s) not marked yet: ${errorMessage(error)}`,
+    );
+  }
+  return deleted.filter((id) => pendingDeletions.has(id)).length;
+}
+
+/**
+ * Mark messages a scan found to be gone from Discord. Returns how many are
+ * not marked yet; those are tried again.
+ */
+export function markMissing(
+  mongo: MongoClient,
+  messageIds: string[],
+): Promise<number> {
+  rememberDeletions(messageIds);
+  return track(remarkDeleted(mongo, messageIds));
 }
 
 /** When writes started to be kept, or null while they all land. */
@@ -304,7 +363,7 @@ export function archiveStalledSinceMs(): number | null {
 }
 
 export function keptWriteCount(): number {
-  return kept.length + pendingDeletions.size;
+  return kept.length + pendingDeletions.size + deletionsBeingRetried;
 }
 
 /** When the longest running write was asked for, or null with none. */
@@ -323,5 +382,6 @@ export function takeLostWriteCount(): number {
 /** Wait for the writes under way, then try the kept ones once more. */
 export async function settleArchiveWrites(): Promise<void> {
   await Promise.allSettled([...running].map(({ work }) => work));
+  await draining;
   await retryKeptWrites();
 }

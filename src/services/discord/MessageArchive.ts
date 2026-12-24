@@ -40,6 +40,7 @@ import {
 import {
   besideLiveWrites,
   inMessageOrder,
+  markMissing,
   noteLiveReactions,
   noteLiveSave,
   remarkDeleted,
@@ -273,12 +274,15 @@ async function archivedThreads(
 
 /** Write one live message, in order with the other writes about it. */
 async function writeLiveMessage(
-  message: Message,
+  live: Message | PartialMessage,
   mongo: import("mongodb").MongoClient,
   collectionName: string,
   options: { replaceAll?: boolean } = {},
 ): Promise<void> {
-  await inMessageOrder([message.id], async () => {
+  await inMessageOrder([live.id], async () => {
+    // An uncached edit arrives partial: archive the whole message or nothing.
+    const message = live.partial ? await live.fetch().catch(() => null) : live;
+    if (!message) return;
     const document = await archiveDocument(message);
     const update = archiveUpdate(message, document, options);
     await writeOrKeep(`Message ${message.id}`, async () => {
@@ -709,13 +713,10 @@ const MessageArchive = {
       // must be limited to the window actually scanned this run: when a
       // dateLimit or resume checkpoint restricted the scan, messages outside
       // the window were never fetched and must not be treated as orphans.
-      const needsLowerBound = !reachedHistoryStart;
       // Always bounded above: a message posted after the newest page was
       // fetched is in the archive but was never seen on this scan.
-      const needsUpperBound = true;
-      const scannedNothing =
-        newestScannedTimestamp === null || oldestScannedTimestamp === null;
-      if ((needsLowerBound || needsUpperBound) && scannedNothing) {
+      const needsLowerBound = !reachedHistoryStart;
+      if (newestScannedTimestamp === null || oldestScannedTimestamp === null) {
         // The scanned window is empty or unknowable (e.g. checkpoint already
         // at history start, or the very first fetch failed) — orphans cannot
         // be detected safely, so skip cleanup for this channel.
@@ -725,7 +726,7 @@ const MessageArchive = {
       } else if (discordUserMessageIds.size > 0 || !limitDate) {
         try {
           const createdTimestampRange: Record<string, number> = {};
-          if (needsLowerBound && oldestScannedTimestamp !== null) {
+          if (needsLowerBound) {
             createdTimestampRange.$gte = oldestScannedTimestamp;
           }
           // Nothing before the date limit was written, so nothing before it
@@ -736,9 +737,7 @@ const MessageArchive = {
               limitDate.getTime(),
             );
           }
-          if (needsUpperBound && newestScannedTimestamp !== null) {
-            createdTimestampRange.$lte = newestScannedTimestamp;
-          }
+          createdTimestampRange.$lte = newestScannedTimestamp;
 
           const mongoUserMessages = await collection
             .find(
@@ -746,9 +745,7 @@ const MessageArchive = {
                 ...EXCLUDE_SOFT_DELETED,
                 channelId: channel.id,
                 "author.id": { $in: CLEANUP_USER_IDS },
-                ...(Object.keys(createdTimestampRange).length > 0
-                  ? { createdTimestamp: createdTimestampRange }
-                  : {}),
+                createdTimestamp: createdTimestampRange,
               },
               { projection: { id: 1 } },
             )
@@ -762,18 +759,17 @@ const MessageArchive = {
             .map((document: import("mongodb").Document) => document.id);
 
           if (orphanIds.length > 0) {
-            const softDeleteResult = await collection.updateMany(
-              { id: { $in: orphanIds } },
-              { $set: { isDeleted: true, deletedAt: new Date() } },
-            );
+            const unmarked = await markMissing(mongo, orphanIds);
+            if (unmarked > 0) throw new Error(`${unmarked} not marked yet`);
             console.log(
-              `  [CLEANUP] #${channel.name}: Soft-deleted ${softDeleteResult.modifiedCount} orphaned message(s) from tracked users`,
+              `  [CLEANUP] #${channel.name}: Soft-deleted ${orphanIds.length} orphaned message(s) from tracked users`,
             );
           }
         } catch (cleanupErr: unknown) {
           console.warn(
             `  [CLEANUP] #${channel.name}: cleanup failed: ${errorMessage(cleanupErr)}`,
           );
+          countBatch(lostPage(cleanupErr));
         }
       }
 
@@ -943,13 +939,12 @@ const MessageArchive = {
       }
 
       if (orphanIds.length > 0) {
-        const softDeleteResult = await collection.updateMany(
-          { id: { $in: orphanIds } },
-          { $set: { isDeleted: true, deletedAt: new Date() } },
-        );
-        totalDeleted += softDeleteResult.modifiedCount;
+        const unmarked = await markMissing(mongo, orphanIds);
+        const marked = orphanIds.length - unmarked;
+        totalDeleted += marked;
+        totalErrors += unmarked;
         console.log(
-          `  [CLEANUP] #${channel.name}: Soft-deleted ${softDeleteResult.modifiedCount} message(s)`,
+          `  [CLEANUP] #${channel.name}: Soft-deleted ${marked} message(s)`,
         );
       } else {
         console.log(
@@ -1120,13 +1115,8 @@ const MessageArchive = {
     mongo: import("mongodb").MongoClient,
     collectionName: string = "Messages",
   ) {
-    // An uncached edit arrives partial: archive the whole message or nothing.
-    const message = edited.partial
-      ? await edited.fetch().catch(() => null)
-      : edited;
-    if (!message) return;
     // An edit whose create was missed is archived whole.
-    await writeLiveMessage(message, mongo, collectionName, {
+    await writeLiveMessage(edited, mongo, collectionName, {
       replaceAll: true,
     });
   },

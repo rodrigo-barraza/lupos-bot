@@ -229,4 +229,45 @@ describe("markMessagesDeleted", () => {
     finish();
     await settling;
   });
+
+  it("is waited for by a shutdown also when a retry already took the last one", async () => {
+    const archive = fakeArchive();
+    archive.docs("Messages").push({ id: "purged" });
+    archive.state.down = true;
+    await markMessagesDeleted(archive.mongo, ["purged"]);
+    archive.state.down = false;
+    let finish = () => {};
+    archive.collection("Messages").updateMany.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({ modifiedCount: 1 });
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(RETRY_DELAY_MS);
+    expect(keptWriteCount()).toBe(1);
+    let settled = false;
+    const settling = settleArchiveWrites().then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(settled).toBe(false);
+    finish();
+    await settling;
+    expect(keptWriteCount()).toBe(0);
+  });
+
+  it("is tried again after a refusal, and holds no other write up", async () => {
+    const archive = fakeArchive();
+    archive.docs("Messages").push({ id: "gone" });
+    const refused = new MongoServerError({ message: "not now" });
+    const { updateMany } = archive.collection("Messages");
+    updateMany.mockRejectedValueOnce(refused).mockRejectedValueOnce(refused);
+    await expect(markMessagesDeleted(archive.mongo, ["gone"])).rejects.toBe(
+      refused,
+    );
+    expect(archiveStalledSinceMs()).toBeNull();
+    expect(await save(archive, "other")).toBe(true);
+    await vi.advanceTimersByTimeAsync(RETRY_DELAY_MS);
+    expect(keptWriteCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(RETRY_DELAY_MS);
+    expect(archive.docs("Messages")[0]).toHaveProperty("isDeleted", true);
+    expect(keptWriteCount()).toBe(0);
+  });
 });

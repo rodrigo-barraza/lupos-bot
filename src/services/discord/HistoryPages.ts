@@ -27,7 +27,7 @@ const DUPLICATE_KEY_ERROR = 11000;
 export interface PageResult {
   saved: number;
   duplicates: number;
-  /** Messages that did not reach the archive... */
+  /** Messages that did not reach the archive, or still look undeleted... */
   errors: number;
   /** ...of which another try could save these. The others fail each time. */
   retryable: number;
@@ -152,14 +152,12 @@ export async function saveHistoryPage(
     }
     const written = await writeEntries(current, target);
     // Also after a failure: the rest of the page may have landed.
-    try {
-      await remarkDeleted(target.mongo, messageIds);
-    } catch (error: unknown) {
-      console.error(
-        `  [ERROR] Deleted messages of a page not marked: ${errorMessage(error)}`,
-      );
-    }
-    return written;
+    const unmarked = await remarkDeleted(target.mongo, messageIds);
+    return {
+      ...written,
+      errors: written.errors + unmarked,
+      retryable: written.retryable + unmarked,
+    };
   });
   return {
     ...result,

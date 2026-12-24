@@ -3,7 +3,12 @@
 // message cannot overtake each other.
 
 import { ChannelType, Collection, PermissionFlagsBits } from "discord.js";
-import { MongoBulkWriteError, MongoNetworkError } from "mongodb";
+import {
+  MongoBulkWriteError,
+  MongoNetworkError,
+  MongoServerError,
+} from "mongodb";
+import { DISCORD_USERS } from "@rodrigo-barraza/utilities-library/taxonomy";
 import { fakeArchive } from "#root/services/__tests__/support/fakeArchive.ts";
 
 const media = vi.hoisted(() => ({
@@ -40,8 +45,12 @@ vi.mock("#root/services/discord/transformers.ts", () => ({
 }));
 
 const { default: MessageArchive } = await import("../MessageArchive.ts");
-const { keptWriteCount, markMessagesDeleted, retryKeptWrites } =
-  await import("../ArchiveWrites.ts");
+const {
+  keptWriteCount,
+  markMessagesDeleted,
+  retryKeptWrites,
+  settleArchiveWrites,
+} = await import("../ArchiveWrites.ts");
 
 const PAGE = 2;
 
@@ -74,11 +83,12 @@ describe("a backfill", () => {
 
   /** Two pages, newest first. */
   function backfill({ closed = false } = {}) {
-    const pages = [[message(4), message(3)], [message(2)]];
-    let fetched = 0;
-    const fetch = vi.fn(async (_options: unknown) => {
+    const history = closed ? [] : [message(4), message(3), message(2)];
+    const fetch = vi.fn(async (options: { limit: number; before?: string }) => {
       // Without the permission Discord answers with an empty history.
-      const page = closed ? [] : pages[fetched++];
+      const page = history
+        .filter(({ id }) => !options.before || id < options.before)
+        .slice(0, options.limit);
       return new Collection(page.map((entry) => [entry.id, entry]));
     });
     const channel = {
@@ -264,6 +274,51 @@ describe("a backfill", () => {
       isDeleted: true,
     });
   });
+
+  it("is not over while a message deleted meanwhile could not be marked", async () => {
+    const { archive, run, checkpoint } = backfill();
+    const finishCopy = holdNextCopy();
+    const running = run();
+    await vi.waitFor(() => expect(media.copy).toHaveBeenCalledTimes(1));
+    await markMessagesDeleted(archive.mongo, ["4"]);
+    const { updateMany } = archive.collection("Messages");
+    updateMany.mockRejectedValueOnce(
+      new MongoServerError({ message: "refused" }),
+    );
+    finishCopy();
+    expect(await running).toMatchObject({ totalErrors: 1, retryableErrors: 1 });
+    expect(checkpoint()).toBeUndefined();
+    expect(archive.docs("Messages")[0]).not.toHaveProperty("isDeleted");
+    // The deletion itself waits for the next try.
+    expect(keptWriteCount()).toBe(1);
+    await retryKeptWrites();
+    expect(archive.docs("Messages")[0]).toHaveProperty("isDeleted", true);
+  });
+
+  it("is not over while what Discord no longer has could not be marked", async () => {
+    const { archive, run, checkpoint } = backfill();
+    archive.docs("Messages").push({
+      id: "orphan",
+      channelId: "general",
+      author: { id: DISCORD_USERS.owner },
+      createdTimestamp: 3000,
+    });
+    const { updateMany } = archive.collection("Messages");
+    const mark = updateMany.getMockImplementation() as typeof updateMany;
+    updateMany.mockImplementation(async (filter, update) => {
+      const { $in: ids } = filter.id as { $in: string[] };
+      if (ids.includes("orphan")) {
+        throw new MongoServerError({ message: "refused" });
+      }
+      return mark(filter, update);
+    });
+    expect(await run()).toMatchObject({ totalErrors: 1, retryableErrors: 1 });
+    expect(checkpoint()).toMatchObject({ completed: false });
+    expect(archive.docs("Messages")[0]).not.toHaveProperty("isDeleted");
+    updateMany.mockImplementation(mark);
+    await retryKeptWrites();
+    expect(archive.docs("Messages")[0]).toHaveProperty("isDeleted", true);
+  });
 });
 
 describe("a media backfill", () => {
@@ -342,6 +397,23 @@ describe("a live message", () => {
     expect(archive.docs("Messages")).toMatchObject([
       { content: "gone", isDeleted: true },
     ]);
+  });
+
+  it("is waited for by a shutdown while its edit is still being fetched", async () => {
+    const archive = fakeArchive();
+    let finishFetch = () => {};
+    const whole = { id: "live-3", content: "edited" };
+    const partial = {
+      id: "live-3",
+      partial: true,
+      fetch: () =>
+        new Promise((resolve) => (finishFetch = () => resolve(whole))),
+    };
+    void MessageArchive.updateMessageInMongo(partial as never, archive.mongo);
+    const settling = settleArchiveWrites();
+    finishFetch();
+    await settling;
+    expect(archive.docs("Messages")).toMatchObject([{ content: "edited" }]);
   });
 
   it("is archived after a stall of the database", async () => {
