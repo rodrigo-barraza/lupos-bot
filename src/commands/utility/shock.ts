@@ -4,6 +4,7 @@ import type {
   GuildMember,
   Message,
 } from "discord.js";
+import { giveBackCooldown } from "#root/services/discord/CommandCooldowns.ts";
 import { getMongoDb, tryTimeoutMember } from "./commandUtils.ts";
 import { adjustGold, fetchWallet } from "./gold/goldRepository.ts";
 import type { UserInfo } from "./gold/goldRepository.ts";
@@ -227,6 +228,7 @@ export default {
     await interaction.deferReply();
 
     if (!interaction.channel) {
+      giveBackCooldown(interaction);
       return interaction.editReply({
         content: "⚡ This command can only be used in a text channel!",
       });
@@ -269,6 +271,7 @@ export default {
     }
 
     if (uniqueUsers.size === 0) {
+      giveBackCooldown(interaction);
       return interaction.editReply({
         content: "⚡ No eligible users found in the last 25 messages to shock!",
       });
@@ -344,6 +347,7 @@ export default {
     );
 
     if (!timeoutResult.ok) {
+      giveBackCooldown(interaction);
       return interaction.editReply({
         content:
           timeoutResult.error === "missing permissions"

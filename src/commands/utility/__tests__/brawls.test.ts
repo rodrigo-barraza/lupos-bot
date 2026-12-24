@@ -21,6 +21,8 @@ vi.mock(
 
 const { default: beatup } = await import("../beatup.ts");
 const { default: shock } = await import("../shock.ts");
+const { startCooldown } =
+  await import("#root/services/discord/CommandCooldowns.ts");
 const { BEATUP_VICTIM_DROP_GOLD } = await import("../gold/goldMath.ts");
 
 let guild: FakeGuild;
@@ -94,7 +96,7 @@ describe("/shock", () => {
   /** The second move of the list hits at 85 or less. */
   const FALLIBLE_MOVE = 0.04;
 
-  const run = () => runCommand(shock.execute, alice);
+  const run = () => runCommand(shock.execute, alice, { name: "shock" });
 
   it("scatters all that a miss drops, even when a credit fails", async () => {
     guild.channel.talkers = [bob, carol];
@@ -138,6 +140,19 @@ describe("/shock", () => {
     expect(content).toContain("nobody was around");
     expect(balance("11")).toBeLessThan(100);
     expect(wallet(BOT_ID)).toBeUndefined();
+  });
+
+  it("costs no cooldown when there was nobody to shock", async () => {
+    const use = { commandName: "shock", user: alice.user };
+    startCooldown(use, 300);
+    guild.channel.talkers = [bob];
+    rigRandom(NOBODY_ELSE, FIRST_MOVE, HIT, NOT_CRITICAL);
+    await run();
+    expect(startCooldown(use, 300)).not.toBeNull();
+
+    guild.channel.talkers = [];
+    expect((await run()).content).toContain("No eligible users");
+    expect(startCooldown(use, 300)).toBeNull();
   });
 
   it("does not claim a shock Discord refused", async () => {

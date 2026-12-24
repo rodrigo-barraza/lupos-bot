@@ -127,7 +127,6 @@ import { luposOnChannelCreate } from "#root/services/discord/OnboardingDefaults.
 // Importing RolePicker also registers its "pick-role-" button handler
 // with ButtonRouter at module load.
 import { generateRolesEmbedMessage } from "#root/services/discord/RolePicker.ts";
-import BoundedMap from "#root/utilities/BoundedMap.ts";
 import { commandFor, isMessageCommand } from "#root/commands/types.ts";
 import type { RegisteredCommand } from "#root/commands/types.ts";
 import ReactionHighlights from "#root/services/discord/ReactionHighlights.ts";
@@ -141,6 +140,10 @@ import {
   withLentContent,
 } from "#root/services/discord/LentMessages.ts";
 
+import {
+  giveBackCooldown,
+  startCooldown,
+} from "#root/services/discord/CommandCooldowns.ts";
 import LogFormatter from "#root/formatters/LogFormatter.ts";
 
 import {
@@ -1980,9 +1983,6 @@ for (const youtubeButtonId of Object.keys(YOUTUBE_BUTTON_ACTIONS)) {
 
 // ─── Slash-command dispatch ──────────────────────────────────────
 
-// Per-user command cooldowns: "commandName:userId" → true while cooling down.
-const commandCooldowns = new BoundedMap<string, boolean>(5000, 60 * 60 * 1000);
-
 async function dispatchCommand(
   client: Client,
   interaction:
@@ -2029,19 +2029,14 @@ async function dispatchCommand(
   }
 
   if (command.cooldownSeconds) {
-    const cooldownKey = `${interaction.commandName}:${interaction.user.id}`;
-    if (commandCooldowns.has(cooldownKey)) {
+    const readyMs = startCooldown(interaction, command.cooldownSeconds);
+    if (readyMs !== null) {
       await interaction.reply({
-        content: `⏳ Slow down — you can use ${interaction.isChatInputCommand() ? `/${interaction.commandName}` : `"${interaction.commandName}"`} again shortly.`,
+        content: `⏳ Slow down — you can use ${interaction.isChatInputCommand() ? `/${interaction.commandName}` : `"${interaction.commandName}"`} again <t:${Math.ceil(readyMs / 1000)}:R>.`,
         ephemeral: true,
       });
       return;
     }
-    commandCooldowns.set(cooldownKey, true);
-    setTimeout(
-      () => commandCooldowns.delete(cooldownKey),
-      command.cooldownSeconds * 1000,
-    );
   }
 
   try {
@@ -2053,6 +2048,7 @@ async function dispatchCommand(
       await command.execute(interaction as ChatInputCommandInteraction);
     }
   } catch (error: unknown) {
+    giveBackCooldown(interaction);
     // Always log — a command failure must never be silent.
     console.log(
       ...LogFormatter.commandError(functionName, interaction, error as Error),

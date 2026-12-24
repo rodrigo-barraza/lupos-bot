@@ -299,6 +299,8 @@ export class FakeGuild {
 // ─── Commands and Clicks ──────────────────────────────────────────────
 
 interface CommandOptions {
+  /** The command's own name, for what is kept by it. */
+  name?: string;
   integers?: Record<string, number>;
   users?: Record<string, FakeMember>;
   subcommand?: string;
@@ -323,6 +325,7 @@ export async function runCommand(
   };
   const command = {
     id: newId(),
+    commandName: options.name,
     guild,
     guildId: guild.id,
     channelId: guild.channel.id,
