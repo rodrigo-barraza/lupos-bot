@@ -5,7 +5,11 @@
 
 import config from "#root/config.ts";
 import type { ClientSession, Document } from "mongodb";
-import { computeLossStatsUpdate, computeWinStatsUpdate } from "./mmr.ts";
+import {
+  computeLossStatsUpdate,
+  computeWinStatsUpdate,
+  nextStreak,
+} from "./mmr.ts";
 import {
   computeDeathrollWinGold,
   getDeathrollCollections,
@@ -77,9 +81,35 @@ async function payWinner(
 }
 
 /**
- * Updates MMR, RD, streaks & metadata of both players. A game that is saved
- * after a newer one of theirs counts for the rating alone: their streak and
- * their last game are the newer one's.
+ * A player's streaks by the history, in the order in which the games ended.
+ * The best one may be older than the history.
+ */
+async function recountStreaks(
+  session: ClientSession,
+  guildId: string,
+  userId: string,
+  storedBest = 0,
+) {
+  const games = await getDeathrollCollections()
+    .gamesCollection.find(
+      { guildId, $or: [{ winnerId: userId }, { loserId: userId }] },
+      { session, projection: { winnerId: 1 } },
+    )
+    .sort({ endedAt: 1 })
+    .toArray();
+  let currentStreak = 0;
+  let bestStreak = storedBest;
+  for (const { winnerId } of games) {
+    currentStreak = nextStreak(currentStreak, winnerId === userId);
+    bestStreak = Math.max(bestStreak, currentStreak);
+  }
+  return { currentStreak, bestStreak };
+}
+
+/**
+ * Updates MMR, RD, streaks & metadata of both players, once the game is in
+ * the history. When a newer one of theirs was saved before it, that one
+ * stays their last game, and their streaks are counted anew.
  */
 async function updateBothStats(
   session: ClientSession,
@@ -95,58 +125,45 @@ async function updateBothStats(
     userId: string,
     computeStats: typeof computeWinStatsUpdate | typeof computeLossStatsUpdate,
     names: Document,
-    onInsert: Document,
   ) => {
     const player = { userId, guildId };
     const current = (await statsCollection.findOne(player, {
       session,
     })) as Partial<UserStats> | null;
-    const { mmr, rd, ...streaks } = computeStats(current, multiplier);
+    const stats = computeStats(current, multiplier, endedAt);
+    const isLate = endedAt < (current?.lastPlayedAt ?? 0);
     const $set = {
       mmrSeason: config.DEATHROLL_SEASON,
-      mmr,
-      rd,
-      ...(endedAt >= (current?.lastPlayedAt ?? 0)
-        ? {
+      ...stats,
+      ...(isLate
+        ? await recountStreaks(session, guildId, userId, current?.bestStreak)
+        : {
             lastPlayedAt: endedAt,
             lastStartingNumber: game.startingNumber,
-            ...streaks,
             ...names,
-          }
-        : {}),
+          }),
     };
-    const $setOnInsert = { createdAt: endedAt, ...onInsert };
     await statsCollection.updateOne(
       player,
-      { $set, $setOnInsert },
+      { $set, $setOnInsert: { createdAt: endedAt } },
       { session, upsert: true },
     );
   };
 
-  await update(
-    loserId,
-    computeLossStatsUpdate,
-    {
-      username: loserInfo.username,
-      displayName: loserInfo.displayName,
-      lastOpponentId: winnerId,
-      lastOpponentName: winnerInfo.username,
-      lastGameResult: "loss",
-    },
-    { bestStreak: 0 },
-  );
-  await update(
-    winnerId,
-    computeWinStatsUpdate,
-    {
-      username: winnerInfo.username,
-      displayName: winnerInfo.displayName,
-      lastOpponentId: loserId,
-      lastOpponentName: loserInfo.username,
-      lastGameResult: "win",
-    },
-    {},
-  );
+  await update(loserId, computeLossStatsUpdate, {
+    username: loserInfo.username,
+    displayName: loserInfo.displayName,
+    lastOpponentId: winnerId,
+    lastOpponentName: winnerInfo.username,
+    lastGameResult: "loss",
+  });
+  await update(winnerId, computeWinStatsUpdate, {
+    username: winnerInfo.username,
+    displayName: winnerInfo.displayName,
+    lastOpponentId: loserId,
+    lastOpponentName: loserInfo.username,
+    lastGameResult: "win",
+  });
 }
 
 /**
