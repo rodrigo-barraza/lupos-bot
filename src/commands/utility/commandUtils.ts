@@ -456,12 +456,10 @@ export async function renderHtmlToPng(
     width,
     height,
     drawnSelector,
-    omitBackground = false,
   }: {
     width: number;
     height: number;
     drawnSelector: string;
-    omitBackground?: boolean;
   },
 ): Promise<Buffer> {
   const browser = await chromium.launch(getPlaywrightOptions());
@@ -478,11 +476,7 @@ export async function renderHtmlToPng(
     }
     await page.waitForSelector(drawnSelector, { state: "attached" });
 
-    return await page.screenshot({
-      type: "png",
-      fullPage: false,
-      omitBackground,
-    });
+    return await page.screenshot({ type: "png" });
   } finally {
     await browser.close();
   }

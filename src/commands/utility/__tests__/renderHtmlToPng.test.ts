@@ -41,8 +41,9 @@ beforeEach(() => {
 });
 
 describe("renderHtmlToPng", () => {
-  it("takes the picture once something is drawn", async () => {
+  it("takes the picture, its background too, once something is drawn", async () => {
     expect(await renderHtmlToPng("<p>", size)).toEqual(Buffer.from("png"));
+    expect(screenshot).toHaveBeenCalledWith({ type: "png" });
     expect(waitForSelector.mock.calls[0][0]).toBe("text");
     expect(close).toHaveBeenCalledTimes(1);
   });
