@@ -2,7 +2,9 @@ import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 import utilities from "#root/utilities.ts";
 import { RoleHolders } from "#root/jobs/guildRoles.ts";
 import { runEvery } from "#root/jobs/schedule.ts";
-import { Events, RESTJSONErrorCodes } from "discord.js";
+import { MONGO_DB_NAME } from "#root/constants.ts";
+import { DISCORD_PAGE_SIZE } from "#root/constants/DiscordActionConstants.ts";
+import { Events, ReactionType, RESTJSONErrorCodes } from "discord.js";
 import type {
   Client,
   Guild,
@@ -16,7 +18,7 @@ const { consoleLog } = utilities;
 
 interface ActivityRoleJobConfig {
   client: Client;
-  mongo?: MongoClient;
+  mongo: MongoClient;
   primaryChannelId: string;
   roleIdYapper: string;
   roleIdReactor: string;
@@ -24,7 +26,6 @@ interface ActivityRoleJobConfig {
   intervalMinutes?: number;
 }
 
-const MESSAGES_PER_PAGE = 100;
 /** Far above the busiest hour; keeps a raid from paging without end. */
 const MAX_PAGES = 10;
 
@@ -71,7 +72,7 @@ async function fetchMessagesSince(
   let before: string | undefined;
   for (let page = 0; page < MAX_PAGES; page++) {
     const batch = await channel.messages.fetch({
-      limit: MESSAGES_PER_PAGE,
+      limit: DISCORD_PAGE_SIZE,
       ...(before ? { before } : {}),
     });
     const recent = [...batch.values()].filter(
@@ -79,17 +80,36 @@ async function fetchMessagesSince(
     );
     messages.push(...recent);
     // An older message on the page means everything after it is older too.
-    if (batch.size < MESSAGES_PER_PAGE || recent.length < batch.size) break;
+    if (batch.size < DISCORD_PAGE_SIZE || recent.length < batch.size) break;
     before = recent[recent.length - 1].id;
   }
   return messages;
 }
 
-/** The people (not bots) behind one reaction. */
+/**
+ * The people (not bots) behind one reaction, each once: someone can put the
+ * same emoji there as a normal and as a super reaction.
+ */
 async function readReactors(reaction: MessageReaction): Promise<string[]> {
+  const types = [ReactionType.Normal];
+  if (reaction.countDetails.burst > 0) types.push(ReactionType.Burst);
+  const userIds = new Set<string>();
   try {
-    const users = await reaction.users.fetch();
-    return [...users.values()].filter((user) => !user.bot).map((user) => user.id);
+    for (const type of types) {
+      let after: string | undefined;
+      do {
+        const page = await reaction.users.fetch({
+          type,
+          limit: DISCORD_PAGE_SIZE,
+          after,
+        });
+        for (const user of page.values()) {
+          if (!user.bot) userIds.add(user.id);
+        }
+        after = page.size < DISCORD_PAGE_SIZE ? undefined : page.lastKey();
+      } while (after);
+    }
+    return [...userIds];
   } catch (error: unknown) {
     if (GONE_REACTION_CODES.has((error as { code?: unknown })?.code)) return [];
     throw error;
@@ -140,14 +160,39 @@ export function pickTop(
   return tied.find((userId) => currentHolders.has(userId)) ?? tied[0];
 }
 
+/** Add to the history of who got an activity role, and when. */
+async function recordHandover(
+  mongo: MongoClient,
+  userId: string,
+  roleId: string,
+): Promise<void> {
+  try {
+    await mongo
+      .db(MONGO_DB_NAME)
+      .collection("ActivityRoles")
+      .insertOne({ userId, roleId, timestamp: new Date() });
+  } catch (error: unknown) {
+    console.error(
+      "❌ [ActivityRoleAssignmentJob] Could not record a handover:",
+      error,
+    );
+  }
+}
+
 /** Give the role to the top person and take it from everyone else. */
-async function passRole(guild: Guild, roleId: string, userIds: string[]) {
+async function passRole(
+  guild: Guild,
+  mongo: MongoClient,
+  roleId: string,
+  userIds: string[],
+) {
   const holders = holdersOf(roleId);
   const current = await holders.current(guild);
   const top = pickTop(userIds, current);
   if (!top) return;
 
-  if (!current.has(top)) {
+  const isHandover = !current.has(top);
+  if (isHandover) {
     // Not reachable, or no longer in the server: the role stays put.
     if ((await holders.add(guild, top)) !== "done") return;
     const user = guild.client.users.cache.get(top);
@@ -162,10 +207,12 @@ async function passRole(guild: Guild, roleId: string, userIds: string[]) {
   for (const userId of current) {
     if (userId !== top) await holders.remove(guild, userId);
   }
+  if (isHandover) await recordHandover(mongo, top, roleId);
 }
 
 export async function assignActivityRoles({
   client,
+  mongo,
   primaryChannelId,
   roleIdYapper,
   roleIdReactor,
@@ -195,8 +242,8 @@ export async function assignActivityRoles({
     .map((message) => message.author.id);
   if (authorIds.length === 0) return;
 
-  await passRole(guild, roleIdYapper, authorIds);
-  await passRole(guild, roleIdReactor, await collectReactors(messages));
+  await passRole(guild, mongo, roleIdYapper, authorIds);
+  await passRole(guild, mongo, roleIdReactor, await collectReactors(messages));
 }
 
 const ActivityRoleAssignmentJob = {

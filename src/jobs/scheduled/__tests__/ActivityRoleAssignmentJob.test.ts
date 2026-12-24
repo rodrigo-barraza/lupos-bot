@@ -3,23 +3,28 @@
 // ============================================================
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { Collection } from "discord.js";
+import { Collection, Events, ReactionType } from "discord.js";
+import type { MongoClient } from "mongodb";
 import {
   makeFakeGuild,
   networkError,
 } from "#root/jobs/__tests__/support/fakeGuild.ts";
 import type { Person } from "#root/jobs/__tests__/support/fakeGuild.ts";
+import { createFakeDb } from "#root/services/__tests__/support/fakeMongo.ts";
 
 const YAPPER = "11";
 const REACTOR = "22";
 const CHANNEL_ID = "33";
 const NOW = Date.parse("2026-12-24T10:00:00Z");
 const MINUTE = 60_000;
+const db = createFakeDb();
+const mongo = { db: () => db } as unknown as MongoClient;
 
 let job: typeof import("#root/jobs/scheduled/ActivityRoleAssignmentJob.ts");
 
 beforeEach(async () => {
   vi.resetModules(); // who holds what is remembered per process
+  db.reset();
   vi.useFakeTimers({ now: NOW });
   vi.spyOn(console, "log").mockImplementation(() => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
@@ -31,21 +36,44 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** A message as minutes ago and author, with the people behind each emoji. */
+/**
+ * A message as minutes ago and author, with the people behind each emoji:
+ * those who reacted, and those who used a super reaction.
+ */
 function makeMessage(
   id: number,
   minutesAgo: number,
   authorId: string,
   reactions: Record<string, string[]> = {},
+  superReactions: Record<string, string[]> = {},
 ) {
-  const byEmoji = Object.entries(reactions).map(([emoji, userIds]) => {
+  const emojis = new Set([
+    ...Object.keys(reactions),
+    ...Object.keys(superReactions),
+  ]);
+  const byEmoji = [...emojis].map((emoji) => {
+    const normal = reactions[emoji] ?? [];
+    const burst = superReactions[emoji] ?? [];
     const reaction = {
       emoji: { identifier: emoji },
-      count: userIds.length,
+      count: normal.length + burst.length,
+      countDetails: { normal: normal.length, burst: burst.length },
       users: {
+        // One page of one kind of reaction, lowest id first, like Discord.
         fetch: vi.fn(
-          async () =>
-            new Map(userIds.map((userId) => [userId, { id: userId }])),
+          async ({
+            type = ReactionType.Normal,
+            limit = 100,
+            after = "0",
+          }: { type?: number; limit?: number; after?: string } = {}) => {
+            const page = (type === ReactionType.Burst ? burst : normal)
+              .filter((userId) => Number(userId) > Number(after))
+              .sort((a, b) => Number(a) - Number(b))
+              .slice(0, limit);
+            return new Collection(
+              page.map((userId) => [userId, { id: userId }]),
+            );
+          },
         ),
       },
     };
@@ -84,6 +112,7 @@ function makeScene(messages: FakeMessage[], people: Person[]) {
   const run = () =>
     job.assignActivityRoles({
       client: scene.client,
+      mongo,
       primaryChannelId: CHANNEL_ID,
       roleIdYapper: YAPPER,
       roleIdReactor: REACTOR,
@@ -171,6 +200,85 @@ describe("assignActivityRoles", () => {
     await scene.run();
     expect(scene.holders(YAPPER)).toEqual(["9"]);
   });
+
+  it("gives the role again to a winner who left and came back without it", async () => {
+    const scene = makeScene(
+      [makeMessage(1, 5, "1"), makeMessage(2, 4, "1")],
+      [{ id: "1" }, { id: "2" }],
+    );
+    await scene.run();
+    scene.leave("1");
+    scene.comeBack("1");
+    expect(scene.holders(YAPPER)).toEqual([]);
+    await scene.run();
+    expect(scene.holders(YAPPER)).toEqual(["1"]);
+  });
+
+  it("records each handover once, and nothing for a winner who stays", async () => {
+    const scene = makeScene(
+      [makeMessage(1, 5, "1", { fire: ["2"] })],
+      [{ id: "1" }, { id: "2" }, { id: "9", roleIds: [YAPPER] }],
+    );
+    await scene.run();
+    await scene.run();
+    expect(db.collection("ActivityRoles").documents).toEqual([
+      { userId: "1", roleId: YAPPER, timestamp: new Date(NOW) },
+      { userId: "2", roleId: REACTOR, timestamp: new Date(NOW) },
+    ]);
+  });
+
+  it("passes both roles on when the handover cannot be recorded", async () => {
+    const scene = makeScene(
+      [makeMessage(1, 5, "1", { fire: ["2"] })],
+      [{ id: "1" }, { id: "2" }, { id: "9", roleIds: [YAPPER, REACTOR] }],
+    );
+    vi.spyOn(db.collection("ActivityRoles"), "insertOne").mockRejectedValue(
+      new Error("mongo down"),
+    );
+    await scene.run();
+    expect(scene.holders(YAPPER)).toEqual(["1"]);
+    expect(scene.holders(REACTOR)).toEqual(["2"]);
+  });
+
+  it("counts reactors past the first hundred, and super reactions", async () => {
+    const hundred = Array.from({ length: 100 }, (_, i) => String(1000 + i));
+    const scene = makeScene(
+      [
+        makeMessage(1, 5, "1", { fire: [...hundred, "5000"] }),
+        makeMessage(2, 4, "1", { wolf: ["1000"] }, { moon: ["5000"] }),
+        makeMessage(3, 3, "1", {}, { moon: ["5000"] }),
+      ],
+      [{ id: "1" }, { id: "1000" }, { id: "5000" }],
+    );
+    await scene.run();
+    expect(scene.holders(REACTOR)).toEqual(["5000"]);
+  });
+
+  it("counts someone once for a normal and a super reaction of one emoji", async () => {
+    const scene = makeScene(
+      [
+        makeMessage(1, 5, "1", { fire: ["3", "2"] }, { fire: ["2"] }),
+        makeMessage(2, 4, "1", { fire: ["3"] }),
+        makeMessage(3, 3, "1", { wolf: ["2"], moon: ["3"] }),
+      ],
+      [{ id: "1" }, { id: "2" }, { id: "3" }],
+    );
+    await scene.run();
+    expect(scene.holders(REACTOR)).toEqual(["3"]);
+  });
+
+  it("does not keep the first page when the second could not be read", async () => {
+    const reactors = Array.from({ length: 150 }, (_, i) => String(1000 + i));
+    const message = makeMessage(1, 5, "1", { fire: reactors });
+    const { fetch } = message.reactions.cache.get("fire")!.users;
+    const readPage = fetch.getMockImplementation()!;
+    fetch.mockImplementationOnce(readPage);
+    fetch.mockRejectedValueOnce(networkError());
+    const scene = makeScene([message], [{ id: "1" }, { id: "1000" }]);
+    await expect(scene.run()).rejects.toThrow();
+    await scene.run();
+    expect(fetch).toHaveBeenCalledTimes(4);
+  });
 });
 
 describe("startJob", () => {
@@ -179,6 +287,7 @@ describe("startJob", () => {
     scene.channel.messages.fetch.mockRejectedValueOnce(networkError());
     await job.default.startJob({
       client: scene.client,
+      mongo,
       primaryChannelId: CHANNEL_ID,
       roleIdYapper: YAPPER,
       roleIdReactor: REACTOR,
@@ -195,17 +304,15 @@ describe("startJob", () => {
     const scene = makeScene([message], [{ id: "1" }, { id: "2" }]);
     await job.default.startJob({
       client: scene.client,
+      mongo,
       primaryChannelId: CHANNEL_ID,
       roleIdYapper: YAPPER,
       roleIdReactor: REACTOR,
       periodMinutes: 60,
     });
     await vi.advanceTimersByTimeAsync(0);
-    const listeners = new Map(vi.mocked(scene.client.on).mock.calls as never);
     // One person swapped for another: the count stays the same.
-    (listeners.get("messageReactionRemove") as (reaction: object) => void)({
-      message: { id: "1" },
-    });
+    scene.emit(Events.MessageReactionRemove, { message: { id: "1" } });
     await vi.advanceTimersByTimeAsync(MINUTE);
     expect(
       message.reactions.cache.get("fire")!.users.fetch,
