@@ -12,6 +12,7 @@ import type {
   GuildBasedChannel,
   GuildTextBasedChannel,
 } from "discord.js";
+import { holdsMessages } from "#root/services/discord/ChannelVisibility.ts";
 import { errorMessage } from "#root/services/discord/errors.ts";
 
 /** Parents whose threads hold messages: text, announcement, forum, media. */
@@ -22,7 +23,7 @@ const THREAD_PARENT_TYPES = new Set([
   ChannelType.GuildMedia,
 ]);
 
-/** Whether Discord refused access; asking again gets the same answer. */
+/** Whether Discord refused access; asking again at once gets the same answer. */
 export function isAccessRefused(error: unknown): boolean {
   return (error as { status?: number } | null)?.status === 403;
 }
@@ -60,12 +61,7 @@ export function canReadHistory(channel: GuildBasedChannel): boolean {
  */
 export function closedChannelIds(guild: Guild): string[] {
   return [...guild.channels.cache.values()]
-    .filter(
-      (channel) =>
-        !channel.isThread() &&
-        (channel.isTextBased() || THREAD_PARENT_TYPES.has(channel.type)) &&
-        !canReadHistory(channel),
-    )
+    .filter((channel) => holdsMessages(channel) && !canReadHistory(channel))
     .map(({ id }) => id);
 }
 
