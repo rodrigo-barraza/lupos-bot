@@ -29,6 +29,25 @@ describe("extractWords", () => {
     ).toEqual(["look", "pizza"]);
   });
 
+  it.each([
+    "github.dev",
+    "example.co.uk",
+    "loja.com.br",
+    "tienda.com.br/ofertas",
+    "maps.app",
+    "ridewithgps.me/route",
+    "claude.ai",
+    "cbc.ca",
+    "spiegel.de",
+    "lemonde.fr",
+  ])("a link typed without https:// gives no words: %s", (link) => {
+    expect(extractWords(`visit ${link}, pizza`)).toEqual(["visit", "pizza"]);
+  });
+
+  it("two sentences without a space between them are no link", () => {
+    expect(extractWords("wait.what happened")).toEqual(["wait", "happened"]);
+  });
+
   it("drops quotes and hyphens around a word, not inside it", () => {
     expect(extractWords("'hello' --pizza-- well-known")).toEqual([
       "hello",
@@ -61,7 +80,8 @@ describe("WordCounter", () => {
 
   it("says how many messages the words came from", () => {
     const counter = new WordCounter(BOT_ID);
-    for (const content of ["pizza", "pizza time", "", null, "!play pizza"]) {
+    const wordless = ["", null, "!play pizza", "https://a.test/pizza", "<@1>"];
+    for (const content of ["pizza", "pizza oven", "ok", ...wordless]) {
       counter.add(content);
     }
     expect(counter.messages).toBe(2);

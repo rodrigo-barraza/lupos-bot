@@ -45,7 +45,9 @@ const db = {
   collection: (collection: string) => ({
     aggregate: (pipeline: Row[]) => {
       queries.push({ collection, match: pipeline[0].$match as Row });
-      return { toArray: async () => rows[collection] ?? [] };
+      const since = rows[collection]?.[0]?.startsSince;
+      const found = since ? [{ since }] : (rows[collection] ?? []);
+      return { toArray: async () => found };
     },
     find: (match: Row) => {
       queries.push({ collection, match });
@@ -122,6 +124,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -277,6 +280,8 @@ it("/guild/emojis lists the emojis", async () => {
   ]);
 });
 
+const WORDS = `/guild/word-frequencies?${GUILD_QUERY}&userId=7`;
+
 describe("the period and limit in the query", () => {
   const since = (index = 0) =>
     (queries[index].match.createdTimestamp as { $gte: number }).$gte;
@@ -300,9 +305,8 @@ describe("the period and limit in the query", () => {
 
   it("a bad limit is the default, not a cut from the end", async () => {
     rows.Messages = [{ content: "apple banana cherry" }];
-    const path = `/guild/word-frequencies?${GUILD_QUERY}&userId=7`;
-    expect((await get(`${path}&limit=-1`)).body.words).toHaveLength(3);
-    expect((await get(`${path}&limit=2`)).body.words).toHaveLength(2);
+    expect((await get(`${WORDS}&limit=-1`)).body.words).toHaveLength(3);
+    expect((await get(`${WORDS}&limit=2`)).body.words).toHaveLength(2);
   });
 
   it("positiveWholeNumber caps what it accepts", () => {
@@ -315,6 +319,25 @@ describe("the period and limit in the query", () => {
 });
 
 describe("the stats routes", () => {
+  it("/guild/word-frequencies counts the messages that gave a word", async () => {
+    const contents = ["pizza", "https://a.test/pizza", "<@1>", "!play pizza"];
+    rows.Messages = contents.map((content) => ({ content }));
+    expect((await get(WORDS)).body).toMatchObject({
+      totalMessages: 1,
+      words: [{ text: "pizza", value: 1 }],
+    });
+  });
+
+  it("/guild/leaderboard totals what the ranked people wrote", async () => {
+    rows.Messages = [
+      { _id: "2", username: "ben", count: 9 },
+      { _id: "3", username: "cat", count: 1 },
+    ];
+    const { body } = await get(`/guild/leaderboard?${GUILD_QUERY}&days=7`);
+    expect(queries[0].match["author.bot"]).toEqual({ $in: [false, null] });
+    expect(body).toMatchObject({ totalMessages: 10, activeUsers: 2 });
+  });
+
   it("/guild/heatmap counts what the member wrote, not Discord's notices", async () => {
     rows.Messages = [
       {
@@ -333,7 +356,6 @@ describe("the stats routes", () => {
     expect(queries[0].match).toMatchObject({
       system: { $ne: true },
       isDeleted: { $ne: true },
-      "author.bot": { $in: [false, null] },
     });
     expect(body).toMatchObject({
       totalMessages: 24,
@@ -378,10 +400,12 @@ describe("/bot/stats", () => {
   });
 
   it("says presence is withheld instead of showing old games", async () => {
-    rows.GameActivity = [{ name: "Warcraft", count: 9 }];
+    const startsSince = new Date("2026-06-03T10:00:00Z");
+    rows.GameActivity = [{ name: "Warcraft", starts: 9, startsSince }];
     expect((await get("/bot/stats")).body).toMatchObject({
       presenceAvailable: false,
       topGames: [],
+      topGamesSince: null,
       activeStreamers: [],
     });
     getClient = () =>
@@ -389,11 +413,28 @@ describe("/bot/stats", () => {
     expect((await get("/bot/stats")).body).toMatchObject({
       presenceAvailable: true,
       topGames: [{ name: "Warcraft", players: 9 }],
+      topGamesSince: startsSince.toISOString(),
     });
   });
 });
 
 describe("/bot/activity", () => {
+  it.each([
+    ["first", "2026-11-01T08:30:00Z", "2026-11-01T08:00:00"],
+    ["second", "2026-11-01T09:30:00Z", "2026-11-01T09:00:00"],
+  ])(
+    "ends with the current hour, the %s 1 a.m. when the clocks go back",
+    async (_which, now, hour) => {
+      vi.stubEnv("TZ", "America/Los_Angeles");
+      vi.useFakeTimers({ toFake: ["Date"], now: new Date(now) });
+      const row = { _id: hour, count: 3, uniqueUserIds: ["7"] };
+      rows.MetricsMessageGeneration = [row];
+      const { body } = await get("/bot/activity");
+      expect(body.timeline.at(-1)).toMatchObject({ hour, messages: 3 });
+      expect(body.totals.messages).toBe(3);
+    },
+  );
+
   it("covers 24 whole clock hours and counts each account once", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-03-10T15:40:00Z"));

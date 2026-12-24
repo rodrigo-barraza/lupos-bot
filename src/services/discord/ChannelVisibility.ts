@@ -7,8 +7,13 @@
 // same for the whole-guild stats routes whose aggregates tools-service
 // cannot filter after the fact. scopeStatsToEveryone is the same for the
 // slash commands: their replies are public, so whoever asks, they cover
-// only what @everyone can read. Reading history means ViewChannel AND
+// only public channels. Reading history means ViewChannel AND
 // ReadMessageHistory; threads inherit their parent's permissions.
+//
+// THE RULE: public is what the @everyone role can read. A role or a member
+// denied a channel that @everyone reads does not make it private: that is
+// how a server mutes or quarantines someone, and counting such channels as
+// private would leave a server that does so without any statistics.
 // ============================================================
 
 import { ChannelType, PermissionFlagsBits } from "discord.js";
@@ -19,6 +24,7 @@ import type {
   GuildBasedChannel,
   GuildMember,
 } from "discord.js";
+import config from "#root/config.ts";
 import {
   fetchMember,
   isSnowflake,
@@ -70,18 +76,20 @@ function canSeePrivateThread(
  * null, the @everyone role — has ViewChannel and ReadMessageHistory.
  * `threadIds`: cached threads (active, and archived ones in the cache)
  * whose parent is in `channelIds`, minus private threads the member is
- * not known to be in.
+ * not known to be in. A channel `isIncluded` turns down is left out with
+ * its threads.
  */
 export function computeVisibleChannels(
   guild: Guild,
   member: GuildMember | null,
+  isIncluded: (channel: GuildBasedChannel) => boolean = () => true,
 ): VisibleChannels {
   const subject = member ?? guild.roles.everyone;
 
   const channelIds: string[] = [];
   const parents = new Map<string, GuildBasedChannel>();
   for (const channel of guild.channels.cache.values()) {
-    if (!holdsMessages(channel)) continue;
+    if (!holdsMessages(channel) || !isIncluded(channel)) continue;
     if (!channel.permissionsFor(subject)?.has(READ_FLAGS)) continue;
     channelIds.push(channel.id);
     parents.set(channel.id, channel);
@@ -119,14 +127,27 @@ export function computeVisibleChannels(
 }
 
 /**
- * Whether @everyone can read this channel's messages, so that they may be
- * repeated in public. Threads answer for their parent; a private thread,
- * a DM and anything whose permissions are unknown are not public.
+ * Whether a channel, or the one a thread hangs under, is for adults only:
+ * marked age-restricted, or the configured channel that never was marked.
  */
-export function isReadableByEveryone(
-  channel: Channel | null | undefined,
-): boolean {
+function isAgeRestricted(channel: Channel | null | undefined): boolean {
   if (!channel || channel.isDMBased()) return false;
+  const holder = channel.isThread() ? channel.parent : channel;
+  if (!holder) return false;
+  return (
+    ("nsfw" in holder && holder.nsfw) ||
+    holder.id === config.CHANNEL_ID_BOOTY_BAE
+  );
+}
+
+/**
+ * Whether this channel's messages may be repeated in any public channel:
+ * @everyone can read them (THE RULE above) and they are not for adults
+ * only. Threads answer for their parent; a private thread, a DM and
+ * anything whose permissions are unknown may not.
+ */
+export function mayBeRepeated(channel: Channel | null | undefined): boolean {
+  if (!channel || channel.isDMBased() || isAgeRestricted(channel)) return false;
   if (channel.type === ChannelType.PrivateThread) return false;
   const holder = channel.isThread() ? channel.parent : channel;
   const everyone = holder?.guild.roles.everyone;
@@ -134,27 +155,69 @@ export function isReadableByEveryone(
   return holder.permissionsFor(everyone)?.has(READ_FLAGS) ?? false;
 }
 
+/** Thread types whose readers are their parent channel's. */
+const OPEN_THREAD_TYPES = [
+  ChannelType.PublicThread,
+  ChannelType.AnnouncementThread,
+];
+
+/** A condition on the archive's Messages. */
+export type MessageFilter = Record<string, unknown>;
+
+/**
+ * The Messages in these channels and threads, or in the one `channelId`
+ * names; null when that one is not among them. Archived threads have left
+ * the cache, so they are recognised by the parent and type saved with each
+ * message. That branch is an `$expr` on purpose: MongoDB then checks it per
+ * document instead of also walking the `channel.parentId` index over the
+ * whole history.
+ */
+function messagesIn(
+  guild: Guild,
+  { channelIds, threadIds }: VisibleChannels,
+  channelId?: string,
+): MessageFilter | null {
+  const visible = [...channelIds, ...threadIds];
+  const inArchivedThread = {
+    $expr: {
+      $and: [
+        { $in: ["$channel.parentId", channelIds] },
+        { $in: ["$channel.type", OPEN_THREAD_TYPES] },
+      ],
+    },
+  };
+  if (!channelId) {
+    return { $or: [{ channelId: { $in: visible } }, inArchivedThread] };
+  }
+  if (visible.includes(channelId)) return { channelId };
+  if (guild.channels.cache.has(channelId)) return null;
+  return { channelId, ...inArchivedThread };
+}
+
 /** The contract's wording (§3) for a channel outside the requester's view. */
 export const HIDDEN_CHANNEL_ERROR =
   "Lupos can't look into a channel you can't see.";
 
-/** The Messages `channelId` condition a stats query runs under. */
-export type ChannelFilter = string | { $in: string[] } | null;
-
 export type StatsChannelScope =
-  | { allowed: true; channelFilter: ChannelFilter }
+  | {
+      allowed: true;
+      filter: MessageFilter;
+      /** The channels an answer may name; null for all of them. */
+      visible: ReadonlySet<string> | null;
+    }
   | { allowed: false; status: number; error: string };
 
 /**
  * The channel condition for a whole-guild stats query (word
  * frequencies, leaderboards, heatmaps, mentions, channel stats):
  *
- * - no requester (a caller outside a Discord conversation): as before —
- *   the explicit `channelId`, or no condition at all;
+ * - no requester (a caller outside a Discord conversation): the explicit
+ *   `channelId`, or no condition at all;
  * - with a requester: only channels and threads they can read (the same
- *   set GET /guild/visible-channels returns). An explicit `channelId`
- *   outside that set is refused (403); a requester who is not a member
- *   is a 404, as in visible-channels.
+ *   set GET /guild/visible-channels returns, and the archived public
+ *   threads under them). An explicit `channelId` they cannot read is
+ *   refused (403); a requester who is not a member is a 404, as in
+ *   visible-channels.
  */
 export async function scopeStatsToRequester(
   guild: Guild,
@@ -162,7 +225,11 @@ export async function scopeStatsToRequester(
   channelId: string | undefined,
 ): Promise<StatsChannelScope> {
   if (requesterUserId === undefined || requesterUserId === null || requesterUserId === "") {
-    return { allowed: true, channelFilter: channelId || null };
+    return {
+      allowed: true,
+      filter: channelId ? { channelId } : {},
+      visible: null,
+    };
   }
   if (!isSnowflake(requesterUserId)) {
     return { allowed: false, status: 400, error: "requesterUserId must be a Discord id" };
@@ -171,57 +238,44 @@ export async function scopeStatsToRequester(
   if (!member) {
     return { allowed: false, status: 404, error: "Requester is not a member of this guild" };
   }
-  const { channelIds, threadIds } = computeVisibleChannels(guild, member);
-  const visible = [...channelIds, ...threadIds];
-  if (channelId) {
-    return visible.includes(channelId)
-      ? { allowed: true, channelFilter: channelId }
-      : { allowed: false, status: 403, error: HIDDEN_CHANNEL_ERROR };
-  }
-  return { allowed: true, channelFilter: { $in: visible } };
+  const readable = computeVisibleChannels(guild, member);
+  const filter = messagesIn(guild, readable, channelId);
+  if (!filter) return { allowed: false, status: 403, error: HIDDEN_CHANNEL_ERROR };
+  const visible = new Set([...readable.channelIds, ...readable.threadIds]);
+  return { allowed: true, filter, visible };
 }
 
 export type PublicStatsScope =
-  | { allowed: true; filter: Record<string, unknown> }
+  | { allowed: true; filter: MessageFilter }
   | { allowed: false; error: string };
 
 export const NOT_PUBLIC_CHANNEL_ERROR =
   "Pick a channel everyone here can read: this answer is public.";
-
-/** Thread types whose readers are their parent channel's. */
-const OPEN_THREAD_TYPES = [
-  ChannelType.PublicThread,
-  ChannelType.AnnouncementThread,
-];
+export const AGE_RESTRICTED_CHANNEL_ERROR =
+  "That channel is age-restricted: ask in an age-restricted channel.";
 
 /**
  * The Messages condition for statistics posted in public: `channelId` when
- * @everyone can read it, else everything @everyone can read. Archived
- * threads have left the cache, so they are recognised by the parent and
- * type saved with each message. That branch is an `$expr` on purpose:
- * MongoDB then checks it per document instead of also walking the
- * `channel.parentId` index over the whole history.
+ * it is public, else every public channel. Age-restricted channels count
+ * only when `channelId` names one and the answer lands in one, too.
  */
 export function scopeStatsToEveryone(
-  guild: Guild | null,
+  { guild, channel: answeredIn }: { guild: Guild | null; channel: Channel | null },
   channelId?: string,
 ): PublicStatsScope {
   if (!guild) return { allowed: false, error: "This works only in a server." };
-  const { channelIds, threadIds } = computeVisibleChannels(guild, null);
-  const visible = [...channelIds, ...threadIds];
-  if (channelId) {
-    return visible.includes(channelId)
-      ? { allowed: true, filter: { channelId } }
-      : { allowed: false, error: NOT_PUBLIC_CHANNEL_ERROR };
+  const named = channelId ? guild.channels.cache.get(channelId) : null;
+  const forAdults = isAgeRestricted(named);
+  if (forAdults && !isAgeRestricted(answeredIn)) {
+    return { allowed: false, error: AGE_RESTRICTED_CHANNEL_ERROR };
   }
-  const inOpenThread = {
-    $and: [
-      { $in: ["$channel.parentId", channelIds] },
-      { $in: ["$channel.type", OPEN_THREAD_TYPES] },
-    ],
-  };
-  return {
-    allowed: true,
-    filter: { $or: [{ channelId: { $in: visible } }, { $expr: inOpenThread }] },
-  };
+  const visible = computeVisibleChannels(
+    guild,
+    null,
+    (channel) => forAdults || !isAgeRestricted(channel),
+  );
+  const filter = messagesIn(guild, visible, channelId);
+  return filter
+    ? { allowed: true, filter }
+    : { allowed: false, error: NOT_PUBLIC_CHANNEL_ERROR };
 }

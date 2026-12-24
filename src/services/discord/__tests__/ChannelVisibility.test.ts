@@ -6,14 +6,15 @@
 // parent, except private threads the member is not known to be in.
 // ============================================================
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { ChannelType } from "discord.js";
 import type { Channel } from "discord.js";
 import {
+  AGE_RESTRICTED_CHANNEL_ERROR,
   HIDDEN_CHANNEL_ERROR,
   NOT_PUBLIC_CHANNEL_ERROR,
   computeVisibleChannels,
-  isReadableByEveryone,
+  mayBeRepeated,
   scopeStatsToEveryone,
   scopeStatsToRequester,
 } from "#root/services/discord/ChannelVisibility.ts";
@@ -31,6 +32,11 @@ import {
   makeGuild,
   makeMember,
 } from "#root/services/__tests__/support/fakeDiscord.ts";
+
+const CONFIGURED_ADULT_ID = "210000000000000008";
+vi.mock("#root/config.ts", () => ({
+  default: { CHANNEL_ID_BOOTY_BAE: "210000000000000008" },
+}));
 
 const READ = [ViewChannel, ReadMessageHistory];
 
@@ -186,6 +192,17 @@ describe("computeVisibleChannels", () => {
   });
 });
 
+/** Public threads under these channels, known by what each message says. */
+function archivedUnder(channelIds: string[]) {
+  const open = [ChannelType.PublicThread, ChannelType.AnnouncementThread];
+  return {
+    $and: [
+      { $in: ["$channel.parentId", channelIds] },
+      { $in: ["$channel.type", open] },
+    ],
+  };
+}
+
 describe("scopeStatsToRequester", () => {
   function guildWithRequester() {
     const { guild } = buildGuild();
@@ -198,35 +215,61 @@ describe("scopeStatsToRequester", () => {
     const guild = guildWithRequester();
     expect(
       await scopeStatsToRequester(asGuild(guild), undefined, undefined),
-    ).toEqual({
-      allowed: true,
-      channelFilter: null,
-    });
+    ).toEqual({ allowed: true, filter: {}, visible: null });
     expect(
       await scopeStatsToRequester(asGuild(guild), "", "210000000000000002"),
-    ).toEqual({ allowed: true, channelFilter: "210000000000000002" });
+    ).toEqual({
+      allowed: true,
+      filter: { channelId: "210000000000000002" },
+      visible: null,
+    });
   });
 
-  it("with a requester limits a whole-guild query to what they can read", async () => {
+  it("with a requester covers what they can read, and archived public threads under it", async () => {
     const guild = guildWithRequester();
     const scope = await scopeStatsToRequester(
       asGuild(guild),
       REQUESTER_ID,
       undefined,
     );
-    expect(scope.allowed).toBe(true);
-    const filter = (scope as { channelFilter: { $in: string[] } })
-      .channelFilter;
     const expected = computeVisibleChannels(
       asGuild(guild),
       asMember(guild.members.cache.get(REQUESTER_ID)),
     );
-    expect(filter.$in.sort()).toEqual(
-      [...expected.channelIds, ...expected.threadIds].sort(),
+    const visible = [...expected.channelIds, ...expected.threadIds];
+    expect(scope).toEqual({
+      allowed: true,
+      filter: {
+        $or: [
+          { channelId: { $in: visible } },
+          { $expr: archivedUnder(expected.channelIds) },
+        ],
+      },
+      visible: new Set(visible),
+    });
+    expect(visible).not.toContain("210000000000000002"); // #staff
+    expect(visible).not.toContain("220000000000000002"); // thread under #staff
+    expect(visible).not.toContain("220000000000000004"); // private, not joined
+  });
+
+  it("an explicit thread that left the cache counts when its parent is readable", async () => {
+    const guild = guildWithRequester();
+    const scope = await scopeStatsToRequester(
+      asGuild(guild),
+      REQUESTER_ID,
+      "220000000000000077",
     );
-    expect(filter.$in).not.toContain("210000000000000002"); // #staff
-    expect(filter.$in).not.toContain("220000000000000002"); // thread under #staff
-    expect(filter.$in).not.toContain("220000000000000004"); // private, not joined
+    const { channelIds } = computeVisibleChannels(
+      asGuild(guild),
+      asMember(guild.members.cache.get(REQUESTER_ID)),
+    );
+    expect(scope).toMatchObject({
+      allowed: true,
+      filter: {
+        channelId: "220000000000000077",
+        $expr: archivedUnder(channelIds),
+      },
+    });
   });
 
   it("keeps an explicit channel the requester can read, refuses one they cannot", async () => {
@@ -237,7 +280,10 @@ describe("scopeStatsToRequester", () => {
         REQUESTER_ID,
         "210000000000000001",
       ),
-    ).toEqual({ allowed: true, channelFilter: "210000000000000001" });
+    ).toMatchObject({
+      allowed: true,
+      filter: { channelId: "210000000000000001" },
+    });
     expect(
       await scopeStatsToRequester(
         asGuild(guild),
@@ -264,10 +310,16 @@ describe("scopeStatsToRequester", () => {
   });
 });
 
+/** A command used in a channel of the guild, or in a DM. */
+function usedIn(guild: ReturnType<typeof makeGuild> | null, id?: string) {
+  const channel = id ? guild?.channels.cache.get(id) : null;
+  return { guild: guild && asGuild(guild), channel: channel as Channel | null };
+}
+
 describe("scopeStatsToEveryone", () => {
   it("covers what @everyone can read, and archived threads under it", () => {
     const { guild } = buildGuild();
-    const scope = scopeStatsToEveryone(asGuild(guild));
+    const scope = scopeStatsToEveryone(usedIn(guild));
     const visible = computeVisibleChannels(asGuild(guild), null);
     expect(scope).toEqual({
       allowed: true,
@@ -276,19 +328,7 @@ describe("scopeStatsToEveryone", () => {
           {
             channelId: { $in: [...visible.channelIds, ...visible.threadIds] },
           },
-          {
-            $expr: {
-              $and: [
-                { $in: ["$channel.parentId", visible.channelIds] },
-                {
-                  $in: [
-                    "$channel.type",
-                    [ChannelType.PublicThread, ChannelType.AnnouncementThread],
-                  ],
-                },
-              ],
-            },
-          },
+          { $expr: archivedUnder(visible.channelIds) },
         ],
       },
     });
@@ -298,45 +338,116 @@ describe("scopeStatsToEveryone", () => {
 
   it("takes a public channel, refuses one that is not, and a DM", () => {
     const { guild } = buildGuild();
-    expect(
-      scopeStatsToEveryone(asGuild(guild), "210000000000000001"),
-    ).toEqual({ allowed: true, filter: { channelId: "210000000000000001" } });
-    expect(
-      scopeStatsToEveryone(asGuild(guild), "210000000000000002"),
-    ).toEqual({ allowed: false, error: NOT_PUBLIC_CHANNEL_ERROR });
-    expect(scopeStatsToEveryone(null)).toMatchObject({ allowed: false });
+    expect(scopeStatsToEveryone(usedIn(guild), "210000000000000001")).toEqual({
+      allowed: true,
+      filter: { channelId: "210000000000000001" },
+    });
+    expect(scopeStatsToEveryone(usedIn(guild), "210000000000000002")).toEqual({
+      allowed: false,
+      error: NOT_PUBLIC_CHANNEL_ERROR,
+    });
+    expect(scopeStatsToEveryone(usedIn(null))).toMatchObject({
+      allowed: false,
+    });
+  });
+
+  describe("age-restricted channels", () => {
+    const GENERAL_ID = "210000000000000001";
+    const ADULT_ID = "210000000000000009";
+    const ADULT_THREAD_ID = "220000000000000009";
+    const CONFIGURED_THREAD_ID = "220000000000000008";
+    const ADULT_IDS = [
+      ADULT_ID,
+      ADULT_THREAD_ID,
+      CONFIGURED_ADULT_ID,
+      CONFIGURED_THREAD_ID,
+    ];
+
+    function guildWithAdults() {
+      const grants = { [GUILD_ID]: READ };
+      const adult = makeChannel({ id: ADULT_ID, nsfw: true, grants });
+      const configured = makeChannel({ id: CONFIGURED_ADULT_ID, grants });
+      const type = ChannelType.PublicThread;
+      return makeGuild({
+        channels: [
+          makeChannel({ id: GENERAL_ID, grants }),
+          adult,
+          configured,
+          makeChannel({ id: ADULT_THREAD_ID, type, parent: adult }),
+          makeChannel({ id: CONFIGURED_THREAD_ID, type, parent: configured }),
+        ],
+      });
+    }
+
+    it("are left out of a public answer, with the threads under them", () => {
+      const scope = scopeStatsToEveryone(usedIn(guildWithAdults(), ADULT_ID));
+      expect(scope).toEqual({
+        allowed: true,
+        filter: {
+          $or: [
+            { channelId: { $in: [GENERAL_ID] } },
+            { $expr: archivedUnder([GENERAL_ID]) },
+          ],
+        },
+      });
+    });
+
+    it.each(ADULT_IDS)("%s counts when it is named in one of them", (id) => {
+      const guild = guildWithAdults();
+      expect(scopeStatsToEveryone(usedIn(guild, ADULT_THREAD_ID), id)).toEqual({
+        allowed: true,
+        filter: { channelId: id },
+      });
+      expect(scopeStatsToEveryone(usedIn(guild, GENERAL_ID), id)).toEqual({
+        allowed: false,
+        error: AGE_RESTRICTED_CHANNEL_ERROR,
+      });
+    });
+
+    it.each(ADULT_IDS)("nothing written in %s is repeated elsewhere", (id) => {
+      const channels = guildWithAdults().channels.cache;
+      const channel = (channelId: string) =>
+        channels.get(channelId) as unknown as Channel;
+      expect(mayBeRepeated(channel(id))).toBe(false);
+      expect(mayBeRepeated(channel(GENERAL_ID))).toBe(true);
+    });
   });
 });
 
-describe("isReadableByEveryone", () => {
-  /** The channel as discord.js hands it out: it knows its guild and parent. */
-  function channelOf(id: string, parentId?: string) {
-    const { guild } = buildGuild();
-    const channels = guild.channels.cache;
-    const real = (channelId: string) =>
-      Object.assign(channels.get(channelId)!, {
-        guild,
-        isDMBased: () => false,
-      });
-    const parent = parentId ? real(parentId) : null;
-    return Object.assign(real(id), { parent }) as unknown as Channel;
-  }
+describe("mayBeRepeated", () => {
+  const channelOf = (id: string) =>
+    buildGuild().guild.channels.cache.get(id) as unknown as Channel;
 
   it.each([
-    ["a public channel", "210000000000000001", undefined, true],
-    ["a staff channel", "210000000000000002", undefined, false],
-    ["a channel without its history", "210000000000000004", undefined, false],
-    ["a public thread", "220000000000000001", "210000000000000001", true],
-    ["a staff thread", "220000000000000002", "210000000000000002", false],
-    ["a private thread", "220000000000000003", "210000000000000001", false],
-    ["a thread without its parent", "220000000000000001", undefined, false],
-  ])("%s: %s under %s is %s", (_name, id, parentId, readable) => {
-    expect(isReadableByEveryone(channelOf(id, parentId))).toBe(readable);
+    ["a public channel", "210000000000000001", true],
+    ["a staff channel", "210000000000000002", false],
+    ["a channel without its history", "210000000000000004", false],
+    ["a public thread", "220000000000000001", true],
+    ["a staff thread", "220000000000000002", false],
+    ["a private thread", "220000000000000003", false],
+  ])("%s: %s is %s", (_name, id, repeated) => {
+    expect(mayBeRepeated(channelOf(id))).toBe(repeated);
   });
 
-  it("a DM and an unknown channel are not public", () => {
+  it("a thread without its parent, a DM and an unknown channel may not", () => {
+    const orphan = Object.assign(channelOf("220000000000000001"), {
+      parent: null,
+    });
     const direct = { isDMBased: () => true } as unknown as Channel;
-    expect(isReadableByEveryone(direct)).toBe(false);
-    expect(isReadableByEveryone(undefined)).toBe(false);
+    expect([orphan, direct, undefined].map(mayBeRepeated)).toEqual([
+      false,
+      false,
+      false,
+    ]);
+  });
+
+  it("a channel closed to one member stays public: @everyone reads it", () => {
+    const { guild } = buildGuild();
+    const general = guild.channels.cache.get("210000000000000001")!;
+    general.grants[STRANGER_ID] = [];
+    expect(mayBeRepeated(general as unknown as Channel)).toBe(true);
+    expect(computeVisibleChannels(asGuild(guild), null).channelIds).toContain(
+      general.id,
+    );
   });
 });

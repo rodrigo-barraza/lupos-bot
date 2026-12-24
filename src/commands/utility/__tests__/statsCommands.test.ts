@@ -6,7 +6,7 @@
 // checked for the channels it counts.
 // ============================================================
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatInputCommandInteraction, EmbedBuilder } from "discord.js";
 import {
   BOT_ID,
@@ -57,7 +57,9 @@ const { sizeWords } = await import("../wordcloud.ts");
 
 const PUBLIC_ID = "210000000000000001";
 const STAFF_ID = "210000000000000002";
-const DAY = 24 * 60 * 60 * 1000;
+const ADULT_ID = "210000000000000003";
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
 
 interface Reply {
   content?: string;
@@ -66,16 +68,31 @@ interface Reply {
 }
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-06-15T19:00Z") });
   archive.rows = [];
   archive.queries = [];
   draw.mockReset();
   draw.mockResolvedValue(Buffer.from("png"));
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+interface Options {
+  channelId?: string;
+  days?: number | null;
+  /** The bot, when it is the member asked about. */
+  about?: { id: string; username: string; bot: boolean };
+  /** Where the command is used. */
+  usedIn?: string;
+}
+
 async function run(
   name: keyof typeof commands,
-  { channelId, days = null }: { channelId?: string; days?: number | null } = {},
+  { channelId, days = null, about, usedIn = PUBLIC_ID }: Options = {},
 ): Promise<Reply> {
+  const everyone = { [GUILD_ID]: [ViewChannel, ReadMessageHistory] };
   const requester = makeMember({ id: REQUESTER_ID, username: "ana" });
   const guild = Object.assign(
     makeGuild({
@@ -83,10 +100,8 @@ async function run(
         Object.assign(requester, { joinedTimestamp: Date.now() - DAY }),
       ],
       channels: [
-        makeChannel({
-          id: PUBLIC_ID,
-          grants: { [GUILD_ID]: [ViewChannel, ReadMessageHistory] },
-        }),
+        makeChannel({ id: PUBLIC_ID, grants: everyone }),
+        makeChannel({ id: ADULT_ID, nsfw: true, grants: everyone }),
         // The requester can read it; the channel the reply lands in cannot.
         makeChannel({
           id: STAFF_ID,
@@ -100,10 +115,11 @@ async function run(
   await commands[name].execute({
     guild,
     guildId: GUILD_ID,
+    channel: guild.channels.cache.get(usedIn),
     user: requester.user,
     client: { user: { id: BOT_ID } },
     options: {
-      getUser: () => requester.user,
+      getUser: () => about ?? requester.user,
       getChannel: () =>
         channelId ? { id: channelId, toString: () => `<#${channelId}>` } : null,
       getInteger: (option: string) => (option === "days" ? days : null),
@@ -129,6 +145,7 @@ describe("what a public answer covers", () => {
     const [query] = archive.queries;
     expect(JSON.stringify(query.$or)).toContain(PUBLIC_ID);
     expect(JSON.stringify(query)).not.toContain(STAFF_ID);
+    expect(JSON.stringify(query)).not.toContain(ADULT_ID);
     expect(query).toMatchObject({
       guildId: GUILD_ID,
       isDeleted: { $ne: true },
@@ -149,6 +166,28 @@ describe("what a public answer covers", () => {
   );
 
   it.each(["leaderboard", "mentions", "heatmap"] as const)(
+    "/%s counts an age-restricted channel only when asked in one",
+    async (name) => {
+      const reply = await run(name, { channelId: ADULT_ID });
+      expect(reply.content).toMatch(/ask in an age-restricted channel/);
+      expect(archive.queries).toEqual([]);
+
+      await run(name, { channelId: ADULT_ID, usedIn: ADULT_ID });
+      expect(archive.queries[0].channelId).toBe(ADULT_ID);
+    },
+  );
+
+  it.each(["heatmap", "wordcloud"] as const)(
+    "/%s shows what a bot wrote when the bot is asked about",
+    async (name) => {
+      const about = { id: BOT_ID, username: "Lupos", bot: true };
+      await run(name, { about });
+      expect(archive.queries[0]["author.id"]).toBe(BOT_ID);
+      expect(archive.queries[0]).not.toHaveProperty("author.bot");
+    },
+  );
+
+  it.each(["leaderboard", "mentions", "heatmap"] as const)(
     "/%s says so where the channel is chosen",
     (name) => {
       const options = commands[name].data.toJSON().options ?? [];
@@ -159,20 +198,18 @@ describe("what a public answer covers", () => {
 });
 
 describe("/leaderboard", () => {
-  it("ranks people, and counts bots in the total alone", async () => {
+  it("ranks people, totals what they wrote, and counts no bot", async () => {
     archive.rows = [
-      { _id: "9", username: "robot", count: 90, isBot: true },
-      { _id: "2", username: "ben", count: 9, isBot: false },
-      { _id: "3", username: "cat", count: 1, isBot: false },
+      { _id: "2", username: "ben", count: 9 },
+      { _id: "3", username: "cat", count: 1 },
     ];
     const reply = await run("leaderboard");
-    expect(reply.embeds?.[0].data.description).toContain(
-      "**Total Messages:** 100",
-    );
+    expect(archive.queries[0]["author.bot"]).toEqual({ $in: [false, null] });
+    const { description } = reply.embeds![0].data;
+    expect(description).toContain("**Total Messages:** 10");
     const text = JSON.stringify(reply.embeds?.[0].data);
-    expect(text).toContain("cat - **1** message");
-    expect(text).not.toContain("**1** messages");
-    expect(text).not.toContain("robot");
+    expect(text).toContain("ben - **9 messages**");
+    expect(text).toContain("cat - **1 message**");
     expect(text).toContain("**Average Messages/User:** 5.0");
   });
 });
@@ -180,8 +217,8 @@ describe("/leaderboard", () => {
 describe("/mentions", () => {
   it("shares out the mentions by others, and says replies count", async () => {
     archive.rows = [
-      { _id: "2", username: "ben", count: 3, isBot: false },
-      { _id: "3", username: "cat", count: 1, isBot: false },
+      { _id: "2", username: "ben", count: 3 },
+      { _id: "3", username: "cat", count: 1 },
     ];
     const reply = await run("mentions");
     expect(archive.queries[0]["author.id"]).toEqual({ $ne: REQUESTER_ID });
@@ -217,16 +254,115 @@ describe("/heatmap", () => {
     expect(fieldsOf(await run("heatmap"))[average]).toBe("2.00");
   });
 
+  it.each([
+    ["47 hours when the clocks went forward", "2026-03-09T19:00Z", 47],
+    ["49 hours when they went back", "2026-11-02T20:00Z", 49],
+  ])("two days are %s", async (_name, now, hours) => {
+    vi.setSystemTime(new Date(now));
+    archive.rows[0].count = hours * 3;
+    const fields = fieldsOf(await run("heatmap", { days: 2 }));
+    expect(fields["📊 Average Messages/Hour"]).toBe("3.00");
+  });
+
   it("names only half hours somebody wrote in", async () => {
     const fields = fieldsOf(await run("heatmap"));
     expect(fields["⏰ Most Active Times"]).toBe("8:30 PM");
     expect(fields["🔥 Peak Activity"]).toBe("Tuesday at 8:30 PM (48 messages)");
   });
 
-  it("puts each hour label at the start of its cell", async () => {
-    await run("heatmap");
-    const [html] = draw.mock.calls[0] as [string];
-    expect(html).toContain(".attr('x', d => d.block * hourlyCellWidth)");
+  describe("the picture", () => {
+    type Shape = Record<string, string>;
+    const GRAY = "#23272A";
+
+    /** The shapes drawn, in order, and the size of the picture. */
+    async function readPicture() {
+      await run("heatmap");
+      const [html, { height }] = draw.mock.calls.at(-1) as [
+        string,
+        { height: number },
+      ];
+      const shapesOf = (tag: string): Shape[] =>
+        [...html.matchAll(new RegExp(`<${tag} ([^>]*?)/?>([^<]*)`, "g"))].map(
+          ([, attributes, text]) => ({
+            text,
+            ...Object.fromEntries(
+              [...attributes.matchAll(/([\w-]+)="([^"]*)"/g)].map(
+                ([, name, value]) => [name, value],
+              ),
+            ),
+          }),
+        );
+      const surface = /background: (#\w{6})/.exec(html)?.[1] ?? "";
+      return {
+        boxes: shapesOf("rect"),
+        texts: shapesOf("text"),
+        surface,
+        height,
+      };
+    }
+
+    const bottomOf = ({ y, height }: Shape) => Number(y) + Number(height);
+    const find = (texts: Shape[], text: string) =>
+      texts.find((candidate) => candidate.text === text)!;
+
+    it("names the hour and the day of a cell where the cell stands", async () => {
+      archive.rows[0].block = 40;
+      const { boxes, texts } = await readPicture();
+      const cell = boxes.find(({ fill }) => fill !== GRAY)!;
+      expect(find(texts, "8 PM").x).toBe(cell.x);
+      const row = Number(find(texts, "Tuesday").y);
+      expect(row).toBeGreaterThan(Number(cell.y));
+      expect(row).toBeLessThan(bottomOf(cell));
+    });
+
+    it("can be read on any page: every word stands out from its own surface", async () => {
+      const luminance = (color: string) => {
+        const [red, green, blue] = [1, 3, 5]
+          .map((at) => Number.parseInt(color.slice(at, at + 2), 16) / 255)
+          .map((part) =>
+            part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4,
+          );
+        return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+      };
+      const { texts, surface } = await readPicture();
+      expect(texts.length).toBeGreaterThan(40);
+      for (const { fill } of texts) {
+        const contrast = (luminance(fill) + 0.05) / (luminance(surface) + 0.05);
+        expect(contrast).toBeGreaterThan(7);
+      }
+    });
+
+    it("explains the gray of an empty cell, apart from the colors' scale", async () => {
+      const { boxes, texts } = await readPicture();
+      const scale = boxes.findIndex(({ fill }) => fill === "url(#scale)");
+      const key = boxes[scale - 1];
+      expect(boxes[1].fill).toBe(GRAY);
+      expect(key.fill).toBe(GRAY);
+      const legend = texts.filter(
+        ({ y }) => Number(y) > Number(key.y) && Number(y) < bottomOf(key),
+      );
+      expect(legend.map(({ text }) => text)).toEqual([
+        "Messages",
+        "0",
+        "1",
+        "48",
+      ]);
+    });
+
+    it("keeps the legends clear of the grids, and is as high as it needs", async () => {
+      const oneYear = await readPicture();
+      const { boxes, texts, height } = oneYear;
+      const words = texts.filter(({ text }) => text === "Messages");
+      const legendTop = Number(words[0].y) - 28;
+      const week = boxes.slice(0, 7 * 48);
+      expect(Math.max(...week.map(bottomOf))).toBeLessThan(legendTop);
+
+      const lowest = Math.max(...boxes.map(bottomOf));
+      expect(height).toBeGreaterThan(lowest);
+      expect(height).toBeLessThan(lowest + 40);
+      archive.rows.push({ ...archive.rows[0], year: 2024 });
+      expect((await readPicture()).height).toBeGreaterThan(height);
+    });
   });
 
   it("answers in words when the picture cannot be drawn", async () => {
@@ -247,7 +383,7 @@ describe("/wordcloud", () => {
   };
 
   it("draws the words, measured in the font they are drawn with", async () => {
-    say(MANY, `${MANY} apple`, "!play something");
+    say(MANY, `${MANY} apple`, "!play something", "https://a.test/link", "ok");
     const reply = await run("wordcloud", { days: 7 });
     expect(reply.files).toHaveLength(1);
     expect(reply.content).toMatch(/^.*\nBased on 2 messages from \w+ \d+, /);

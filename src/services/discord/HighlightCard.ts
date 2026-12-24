@@ -22,7 +22,7 @@ import type {
   MessageReaction,
   TextChannel,
 } from "discord.js";
-import { isReadableByEveryone } from "#root/services/discord/ChannelVisibility.ts";
+import { mayBeRepeated } from "#root/services/discord/ChannelVisibility.ts";
 
 // Discord's limits on embeds.
 const FIELD_LIMIT = 1024;
@@ -212,7 +212,7 @@ export async function readQuote(
   }
 
   const channel = client.channels.cache.get(reference.channelId);
-  if (!isReadableByEveryone(channel)) return null;
+  if (!mayBeRepeated(channel)) return null;
   try {
     const { content, attachments, stickers, url } = await (
       channel as TextChannel

@@ -13,6 +13,7 @@ import { COUNTED_MESSAGES } from "#root/constants/QueryFilters.ts";
 import { scopeStatsToEveryone } from "#root/services/discord/ChannelVisibility.ts";
 import {
   countByAuthor,
+  countMessages,
   summariseAuthors,
 } from "#root/services/discord/MessageStats.ts";
 import type { AuthorCount } from "#root/services/discord/MessageStats.ts";
@@ -42,22 +43,21 @@ export default {
       label: "Last 7 days (default)",
     });
 
-    const scope = scopeStatsToEveryone(interaction.guild, channel?.id);
+    const scope = scopeStatsToEveryone(interaction, channel?.id);
     if (!scope.allowed) {
       await interaction.editReply({ content: scope.error });
       return;
     }
 
-    const { people, totalMessages, averagePerPerson } = summariseAuthors(
-      await countByAuthor(messagesCollection, {
-        ...COUNTED_MESSAGES,
-        createdTimestamp: { $gte: unixStartDate },
-        guildId: interaction.guildId,
-        ...scope.filter,
-      }),
-    );
+    const people = await countByAuthor(messagesCollection, {
+      ...COUNTED_MESSAGES,
+      createdTimestamp: { $gte: unixStartDate },
+      guildId: interaction.guildId,
+      ...scope.filter,
+    });
+    const { total, average } = summariseAuthors(people);
 
-    const description = `**Time Period:** ${label}\n**Channel:** ${channel ? channel.toString() : "All public channels"}\n**Total Messages:** ${totalMessages}`;
+    const description = `**Time Period:** ${label}\n**Channel:** ${channel ? channel.toString() : "All public channels"}\n**Total Messages:** ${total}`;
 
     const embed = buildLeaderboardEmbed({
       title: "📊 Message Leaderboard",
@@ -67,7 +67,7 @@ export default {
       topN: 10,
       topHeader: "Top Contributors",
       formatLine: (user: AuthorCount, index: number, medal: string) =>
-        `${medal} **${index + 1}.** ${user.username} - **${user.count}** ${user.count === 1 ? "message" : "messages"}`,
+        `${medal} **${index + 1}.** ${user.username} - **${countMessages(user.count)}**`,
       footer: `From ${startDate.toLocaleDateString()} to ${now.toLocaleDateString()}`,
     });
 
@@ -79,7 +79,7 @@ export default {
     } else {
       embed.addFields({
         name: "📈 Statistics",
-        value: `**Active Users:** ${people.length}\n**Average Messages/User:** ${averagePerPerson.toFixed(1)}`,
+        value: `**Active Users:** ${people.length}\n**Average Messages/User:** ${average.toFixed(1)}`,
       });
     }
 

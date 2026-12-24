@@ -52,8 +52,9 @@ describe("the queries", () => {
   const people = { "author.bot": { $in: [false, null] } };
 
   it.each([
-    ["authors", countByAuthor, match],
-    ["activity", readActivity, { ...match, ...people }],
+    ["authors", countByAuthor, { ...match, ...people }],
+    // One member's, whom the caller named: a bot, too.
+    ["activity", readActivity, match],
     ["channels", countByChannel, { ...match, ...people }],
   ] as const)(
     "%s: one pass over the messages",
@@ -70,8 +71,8 @@ describe("the queries", () => {
 
   it("the mentioned member's own messages are neither ranked nor in the total", async () => {
     const { messages, pipelines } = recorder([
-      { _id: "2", username: "ana", count: 3, isBot: false },
-      { _id: "3", username: "ben", count: 1, isBot: false },
+      { _id: "2", username: "ana", count: 3 },
+      { _id: "3", username: "ben", count: 1 },
     ]);
     const result = await countMentioners(messages, match, "7");
     expect(pipelines[0][0].$match).toEqual({
@@ -85,22 +86,16 @@ describe("the queries", () => {
 });
 
 describe("summariseAuthors", () => {
-  it("keeps bots in the total but out of the ranking and the average", () => {
-    const summary = summariseAuthors([
-      { _id: "9", username: "robot", count: 90, isBot: true },
-      { _id: "2", username: "ana", count: 6, isBot: false },
-      { _id: "3", username: "ben", count: 4, isBot: false },
-    ]);
-    expect(summary.totalMessages).toBe(100);
-    expect(summary.people.map(({ username }) => username)).toEqual([
-      "ana",
-      "ben",
-    ]);
-    expect(summary.averagePerPerson).toBe(5);
+  it("adds up what the ranked people wrote", () => {
+    const people = [
+      { _id: "2", username: "ana", count: 6 },
+      { _id: "3", username: "ben", count: 4 },
+    ];
+    expect(summariseAuthors(people)).toEqual({ total: 10, average: 5 });
   });
 
   it("has no average without people", () => {
-    expect(summariseAuthors([]).averagePerPerson).toBe(0);
+    expect(summariseAuthors([])).toEqual({ total: 0, average: 0 });
   });
 });
 

@@ -48,22 +48,20 @@ export interface AuthorCount {
   _id: string;
   username: string;
   count: number;
-  isBot: boolean;
 }
 
-/** Messages per author under `match`, bots included, most first. */
+/** Messages per person under `match`, bots left out, most first. */
 export async function countByAuthor(
   messages: Collection<Document>,
   match: Match,
 ): Promise<AuthorCount[]> {
   return (await messages
     .aggregate([
-      { $match: match },
+      { $match: { ...match, ...WRITTEN_BY_PEOPLE } },
       {
         $group: {
           _id: "$author.id",
           username: newest("$author.username"),
-          isBot: { $max: { $eq: ["$author.bot", true] } },
           count: { $sum: 1 },
         },
       },
@@ -72,16 +70,10 @@ export async function countByAuthor(
     .toArray()) as unknown as AuthorCount[];
 }
 
-/** The leaderboard: people ranked, with bots only in `totalMessages`. */
-export function summariseAuthors(authors: AuthorCount[]) {
-  const total = (list: AuthorCount[]) =>
-    list.reduce((sum, author) => sum + author.count, 0);
-  const people = authors.filter((author) => !author.isBot);
-  return {
-    totalMessages: total(authors),
-    people,
-    averagePerPerson: people.length > 0 ? total(people) / people.length : 0,
-  };
+/** How much these people wrote, in all and on average. */
+export function summariseAuthors(people: AuthorCount[]) {
+  const total = people.reduce((sum, { count }) => sum + count, 0);
+  return { total, average: people.length > 0 ? total / people.length : 0 };
 }
 
 /**
@@ -96,16 +88,14 @@ export async function countMentioners(
 ) {
   const mentioners = await countByAuthor(messages, {
     ...match,
-    ...WRITTEN_BY_PEOPLE,
     "mentions.users": { $elemMatch: { id: userId } },
     "author.id": { $ne: userId },
   });
-  const totalMentions = mentioners.reduce((sum, { count }) => sum + count, 0);
+  const { total, average } = summariseAuthors(mentioners);
   return {
     mentioners,
-    totalMentions,
-    averagePerMentioner:
-      mentioners.length > 0 ? totalMentions / mentioners.length : 0,
+    totalMentions: total,
+    averagePerMentioner: average,
   };
 }
 
@@ -123,6 +113,10 @@ export interface ActivityCell {
   firstTimestamp: number;
 }
 
+/**
+ * What the member `match` names wrote, by half hour and month. A bot may be
+ * named, as in the word cloud: whom to look at is the caller's choice.
+ */
 export async function readActivity(
   messages: Collection<Document>,
   match: Match,
@@ -133,7 +127,7 @@ export async function readActivity(
   };
   return (await messages
     .aggregate([
-      { $match: { ...match, ...WRITTEN_BY_PEOPLE } },
+      { $match: match },
       {
         $group: {
           _id: {

@@ -38,12 +38,22 @@ const APOSTROPHES = /[’‘ʼ＇´`]/g;
 const DISCORD_MARKUP =
   /<(?:a?:\w+:\d+|@[!&]?\d+|#\d+|t:-?\d+(?::\w)?|\/[^>:]+:\d+|id:\w+)>/g;
 
-// A domain without https:// needs a well-known ending or a path, or
-// "wait.what" (a missing space) would count as a link.
+// A domain without https:// needs one of these endings or a path, or
+// "wait.what" (a missing space) would count as a link. Endings that would
+// rather be the start of a sentence ("it", "so", "us", "live") are left out.
+const DOMAIN_ENDINGS =
+  `com net org gov edu info biz io co dev app ai me tv gg fm ly sh cc xyz wiki
+  eu uk ca au nz ie de fr es pt nl ch pl ru ua se dk cz gr tr il br mx cl jp kr
+  cn tw hk sg`
+    .split(/\s+/)
+    .join("|");
 const LINKS = [
   /\b[a-z][a-z0-9+.-]*:\/\/\S+/gi,
   /\bwww\.\S+/gi,
-  /\b(?:[a-z0-9-]+\.)+(?:(?:com|net|org|gg|tv|io|gov|edu)\b|[a-z]{2,6}\/)\S*/gi,
+  new RegExp(
+    `\\b(?:[a-z0-9-]+\\.)+(?:(?:(?:co|com|net|org|gov|edu|ac)\\.[a-z]{2}|${DOMAIN_ENDINGS})\\b(?:[/?#:]\\S*)?|[a-z]{2,6}/\\S*)`,
+    "gi",
+  ),
 ];
 
 const WORDS = /[\p{L}\p{M}\p{N}]+(?:['-][\p{L}\p{M}\p{N}]+)*/gu;
@@ -109,7 +119,7 @@ export function isBotRequest(content: string, botUserId?: string): boolean {
  * history through it instead of holding it in memory.
  */
 export class WordCounter {
-  /** Messages whose words were counted: not empty, not a bot request. */
+  /** Messages that gave at least one of the words. */
   messages = 0;
   readonly #botUserId: string | undefined;
   // A Map: on a plain object "constructor" already has a value.
@@ -122,8 +132,9 @@ export class WordCounter {
   add(content: unknown): void {
     if (typeof content !== "string" || !content.trim()) return;
     if (isBotRequest(content, this.#botUserId)) return;
-    this.messages++;
-    for (const word of extractWords(content)) {
+    const words = extractWords(content);
+    if (words.length > 0) this.messages++;
+    for (const word of words) {
       this.#counts.set(word, (this.#counts.get(word) ?? 0) + 1);
     }
   }

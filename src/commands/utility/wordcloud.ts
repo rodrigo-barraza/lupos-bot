@@ -11,6 +11,7 @@ import {
 } from "./commandUtils.ts";
 import { COUNTED_MESSAGES } from "#root/constants/QueryFilters.ts";
 import { scopeStatsToEveryone } from "#root/services/discord/ChannelVisibility.ts";
+import { countMessages } from "#root/services/discord/MessageStats.ts";
 import { WordCounter } from "#root/utilities/WordCounter.ts";
 import type { WordFrequency } from "#root/utilities/WordCounter.ts";
 
@@ -64,7 +65,7 @@ export default {
       year: "numeric",
     });
 
-    const scope = scopeStatsToEveryone(interaction.guild);
+    const scope = scopeStatsToEveryone(interaction);
     if (!scope.allowed) {
       await interaction.editReply({ content: scope.error });
       return;
@@ -102,7 +103,7 @@ export default {
             drawnSelector: "#wordcloud text",
           });
 
-    const summary = `**Word Cloud for <@${user!.id}>**\nBased on ${counter.messages.toLocaleString("en-US")} ${counter.messages === 1 ? "message" : "messages"} from ${formattedStartDate} to ${formattedEndDate}`;
+    const summary = `**Word Cloud for <@${user!.id}>**\nBased on ${countMessages(counter.messages)} from ${formattedStartDate} to ${formattedEndDate}`;
     if (!picture) {
       await interaction.editReply({
         content: `${summary}\n${listWords(words)}`,

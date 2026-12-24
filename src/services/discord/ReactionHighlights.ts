@@ -15,7 +15,7 @@ import utilities from "#root/utilities.ts";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 import ScraperService from "#root/services/ScraperService.ts";
 import DiscordState from "#root/services/discord/DiscordState.ts";
-import { isReadableByEveryone } from "#root/services/discord/ChannelVisibility.ts";
+import { mayBeRepeated } from "#root/services/discord/ChannelVisibility.ts";
 import {
   buildHighlightEmbeds,
   readQuote,
@@ -97,7 +97,7 @@ function isHighlightable(message: Message | PartialMessage): boolean {
   return (
     message.channelId !== config.CHANNEL_ID_HIGHLIGHTS &&
     message.channelId !== config.CHANNEL_ID_BOOTY_BAE &&
-    isReadableByEveryone(message.channel)
+    mayBeRepeated(message.channel)
   );
 }
 

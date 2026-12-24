@@ -219,10 +219,8 @@ async function readableChannels(
     res.status(scope.status).json({ error: scope.error });
     return null;
   }
-  const filter = scope.channelFilter;
-  if (filter === null || typeof filter === "string") return () => true;
-  const readable = new Set(filter.$in);
-  return (channelId) => readable.has(channelId);
+  const { visible } = scope;
+  return (channelId) => visible?.has(channelId) ?? true;
 }
 
 // ─── GET /guild/channels ────────────────────────────────────────
@@ -1523,7 +1521,7 @@ router.get("/bot/guilds", (req: Request, res: Response) => {
 /** Starts of the last 24 clock hours, oldest first; the last is running. */
 function lastDayHours(now: Date): Date[] {
   const current = new Date(now);
-  current.setMinutes(0, 0, 0);
+  current.setUTCMinutes(0, 0, 0);
   return Array.from(
     { length: 24 },
     (_, index) => new Date(current.getTime() - (23 - index) * 60 * 60 * 1000),
@@ -1760,14 +1758,13 @@ async function readStatsRequest(
     res.status(channelScope.status).json({ error: channelScope.error });
     return null;
   }
-  const { channelFilter } = channelScope;
   const lookback = readLookback(req.query);
   const period = resolveLookback(lookback, guild, defaultPeriod);
   const match = {
     ...COUNTED_MESSAGES,
     guildId,
     createdTimestamp: { $gte: period.unixStartDate },
-    ...(channelFilter && { channelId: channelFilter }),
+    ...channelScope.filter,
   };
   return { guild, period, match };
 }
@@ -1896,18 +1893,17 @@ router.get(
     if (!request) return;
 
     try {
-      const { totalMessages, people, averagePerPerson } = summariseAuthors(
-        await countByAuthor(
-          getMongoDb().collection("Messages"),
-          request.match,
-        ),
+      const people = await countByAuthor(
+        getMongoDb().collection("Messages"),
+        request.match,
       );
+      const { total, average } = summariseAuthors(people);
 
       res.json({
         timePeriod: request.period.label,
-        totalMessages,
+        totalMessages: total,
         activeUsers: people.length,
-        averageMessagesPerUser: parseFloat(averagePerPerson.toFixed(1)),
+        averageMessagesPerUser: parseFloat(average.toFixed(1)),
         topContributors: people.slice(0, 20).map((person, index) => ({
           rank: index + 1,
           userId: person._id,
@@ -1951,19 +1947,15 @@ router.get(
       const counter = new WordCounter(
         DiscordWrapper.getClient("lupos").user?.id,
       );
-      let totalMessages = 0;
       const cursor = getMongoDb()
         .collection("Messages")
         .find(
           { ...request.match, "author.id": userId },
           { projection: { _id: 0, content: 1 } },
         );
-      for await (const message of cursor) {
-        totalMessages++;
-        counter.add(message.content);
-      }
+      for await (const message of cursor) counter.add(message.content);
 
-      if (totalMessages === 0) {
+      if (counter.messages === 0) {
         return res.json({
           totalMessages: 0,
           words: [],
@@ -1971,7 +1963,8 @@ router.get(
       }
 
       res.json({
-        totalMessages,
+        // Like the words: only messages that gave one.
+        totalMessages: counter.messages,
         timePeriod: request.period.label,
         words: counter.top(limit),
       });
@@ -2285,9 +2278,7 @@ router.get(
           ...COUNTED_MESSAGES,
           guildId,
           createdTimestamp: { $gte: unixStartDate },
-          ...(channelScope.channelFilter && {
-            channelId: channelScope.channelFilter,
-          }),
+          ...channelScope.filter,
         },
       );
 

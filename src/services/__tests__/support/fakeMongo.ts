@@ -2,10 +2,11 @@
 // fakeMongo — a tiny in-memory stand-in for a Mongo collection
 // ============================================================
 // Supports exactly what the agent-action code uses: equality (null
-// matches missing), $lt/$lte/$gt/$gte/$in/$nin/$ne/$not/$or, $set/$inc
-// updates, upserts, sort/limit, async-iterable find cursors, and UNIQUE
-// indexes registered through createIndex (so the capped-upsert 11000
-// path is exercised for real). aggregate() only records its pipeline.
+// matches missing), $lt/$lte/$gt/$gte/$in/$nin/$ne/$not/$or, $expr with
+// $and and $in, $set/$inc updates, upserts, sort/limit, async-iterable
+// find cursors, and UNIQUE indexes registered through createIndex (so the
+// capped-upsert 11000 path is exercised for real). aggregate() only
+// records its pipeline.
 // ============================================================
 
 type Document = Record<string, unknown>;
@@ -76,8 +77,22 @@ function valueAt(document: Document, path: string): unknown {
     );
 }
 
+/** An aggregation expression over "$path"s and literals. */
+function evaluate(document: Document, expression: unknown): unknown {
+  if (typeof expression === "string" && expression.startsWith("$")) {
+    return valueAt(document, expression.slice(1));
+  }
+  if (!isOperatorObject(expression)) return expression;
+  const [[operator, operands]] = Object.entries(expression) as [string, unknown[]][];
+  const values = operands.map((operand) => evaluate(document, operand));
+  if (operator === "$and") return values.every(Boolean);
+  if (operator === "$in") return (values[1] as unknown[]).includes(values[0]);
+  throw new Error(`fakeMongo: unsupported expression ${operator}`);
+}
+
 export function matches(document: Document, filter: Filter): boolean {
   return Object.entries(filter).every(([key, condition]) => {
+    if (key === "$expr") return Boolean(evaluate(document, condition));
     if (key === "$or") {
       return (condition as Filter[]).some((branch) => matches(document, branch));
     }
