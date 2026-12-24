@@ -22,6 +22,9 @@ import { MILLISECONDS_PER_DAY } from "@rodrigo-barraza/utilities-library";
 
 // ─── Database ─────────────────────────────────────────────────────────
 
+/** The end reason of a collector that the game stopped itself. */
+export const STOPPED = "manually stopped";
+
 /**
  * Returns the Lupos database instance from the local Mongo client.
  */

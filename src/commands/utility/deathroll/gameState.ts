@@ -18,7 +18,7 @@ import type {
   GuildMember,
   Message,
 } from "discord.js";
-import { isTimedOut, tryTimeoutMember } from "../commandUtils.ts";
+import { STOPPED, isTimedOut, tryTimeoutMember } from "../commandUtils.ts";
 import {
   BASE_TIMEOUT,
   BASE_TIMEOUT_MINUTES,
@@ -57,9 +57,6 @@ const DON_WINDOW_MS = 10 * 1000;
 
 /** How long a challenge stays open, and a player has to roll. */
 const IDLE_MS = 5 * 60 * 1000;
-
-/** The end reason of a collector this module stopped itself. */
-const STOPPED = "manually stopped";
 
 // ─── Active Game State ────────────────────────────────────────────────
 

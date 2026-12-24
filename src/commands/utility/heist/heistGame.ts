@@ -22,7 +22,7 @@ import type {
   GuildTextBasedChannel,
   Message,
 } from "discord.js";
-import { shuffleArray, tryTimeoutMember } from "../commandUtils.ts";
+import { STOPPED, shuffleArray, tryTimeoutMember } from "../commandUtils.ts";
 import {
   postInChannel,
   replyPrivately,
@@ -65,7 +65,7 @@ import {
   takeCrewStake,
 } from "./heistPersistence.ts";
 import type { HeistPayout } from "./heistPersistence.ts";
-import { STOPPED, playStage, stopWithMessage } from "./stage.ts";
+import { playStage, stopWithMessage } from "./stage.ts";
 import type { StageOutcome } from "./stage.ts";
 
 // ─── State ────────────────────────────────────────────────────────────

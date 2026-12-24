@@ -10,7 +10,8 @@ import {
   resolvePeriod,
   tryRenderHtmlToPng,
 } from "./commandUtils.ts";
-import { STATS_COLOR, SURFACE } from "./statsPicture.ts";
+import { WOLF_PURPLE } from "#root/constants.ts";
+import { SURFACE } from "./statsPicture.ts";
 import { COUNTED_MESSAGES } from "#root/constants/QueryFilters.ts";
 import { fetchMember } from "#root/services/discord/AgentActionGuards.ts";
 import { scopeStatsToEveryone } from "#root/services/discord/ChannelVisibility.ts";
@@ -98,7 +99,7 @@ export default {
     }
     const where = channel ? `#${channel.name}` : "all public channels";
     const embed = new EmbedBuilder()
-      .setColor(STATS_COLOR)
+      .setColor(WOLF_PURPLE)
       .setTitle(`When ${name} chats`)
       .setDescription(lines.join("\n"))
       .setImage(image && `attachment://${imageName}`)

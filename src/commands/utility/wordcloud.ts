@@ -13,7 +13,8 @@ import {
   resolvePeriod,
   tryRenderHtmlToPng,
 } from "./commandUtils.ts";
-import { STATS_COLOR, SURFACE } from "./statsPicture.ts";
+import { WOLF_PURPLE } from "#root/constants.ts";
+import { SURFACE } from "./statsPicture.ts";
 import { COUNTED_MESSAGES } from "#root/constants/QueryFilters.ts";
 import { fetchMember } from "#root/services/discord/AgentActionGuards.ts";
 import { scopeStatsToEveryone } from "#root/services/discord/ChannelVisibility.ts";
@@ -107,7 +108,7 @@ export default {
     const name = member?.displayName ?? user!.displayName;
     const imageName = "wordcloud.png";
     const embed = new EmbedBuilder()
-      .setColor(STATS_COLOR)
+      .setColor(WOLF_PURPLE)
       .setTitle(`What ${name} talks about`)
       .setDescription(picture ? topWords(words) : listWords(words))
       .setImage(picture && `attachment://${imageName}`)

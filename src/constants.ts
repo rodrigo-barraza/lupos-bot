@@ -14,3 +14,6 @@ export {
   MONGO_DB_NAME,
 } from "./constants/GameConstants.ts";
 export { EXCLUDE_SOFT_DELETED } from "./constants/QueryFilters.ts";
+
+/** The edge of a card that Lupos shows: highlights, heatmaps, word clouds. */
+export const WOLF_PURPLE = 0x8b6cf0;

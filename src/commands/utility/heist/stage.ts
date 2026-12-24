@@ -3,11 +3,9 @@
  * success or failure, whichever input or clock decides it.
  */
 
+import { STOPPED } from "../commandUtils.ts";
 import { Events } from "discord.js";
 import type { Message, MessageCollector } from "discord.js";
-
-/** The end reason of a collector the heist stopped itself. */
-export const STOPPED = "manually stopped";
 
 export interface StageOutcome {
   success: boolean;

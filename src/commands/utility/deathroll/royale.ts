@@ -25,7 +25,7 @@ import type {
   GuildMember,
   Message,
 } from "discord.js";
-import { shuffleArray, tryTimeoutMember } from "../commandUtils.ts";
+import { STOPPED, shuffleArray, tryTimeoutMember } from "../commandUtils.ts";
 import type { Stake } from "../gold/goldEscrow.ts";
 import { fetchWallet, userInfoFromMember } from "../gold/goldRepository.ts";
 import { HOUSE_RAKE, computeRoyalePot, formatGold } from "../gold/goldMath.ts";
@@ -58,8 +58,6 @@ const TURN_IDLE_MS = 2 * 60 * 1000;
 /** Timeout sting for a mid-game elimination (the final loser gets the
  * full 1v1 BASE_TIMEOUT instead). */
 const ELIMINATION_TIMEOUT_MS = 60 * 1000;
-/** The end reason of a collector this module stopped itself. */
-const STOPPED = "manually stopped";
 /** Max rolls shown in the live message (content must stay under 2000). */
 const ROLL_HISTORY_TAIL = 10;
 

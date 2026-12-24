@@ -5,6 +5,7 @@
 // and their pictures out as embeds. Posting is ReactionHighlights' job.
 // ============================================================
 
+import { WOLF_PURPLE } from "#root/constants.ts";
 import {
   ActionRowBuilder,
   AttachmentFlags,
@@ -279,8 +280,6 @@ export interface HighlightCardParts {
   /** The animation behind a Tenor link in the message, if any. */
   tenorImage: string | null;
 }
-
-const WOLF_PURPLE = 0x8b6cf0;
 
 /** What it answers is there to be recognised, not to be read in full. */
 const LONGEST_QUOTE = 300;
