@@ -10,7 +10,7 @@ const INTERVAL_MIN_MS = 3 * 60 * 1000;  // 3 minutes
 const INTERVAL_MAX_MS = 10 * 60 * 1000; // 10 minutes
 const IMAGES_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
-  "../../images/april-fools",
+  "../../../images/april-fools",
 );
 
 interface ServerIconJobConfig {
@@ -96,3 +96,4 @@ const ServerIconJob = {
 };
 
 export default ServerIconJob;
+export { IMAGES_DIR };

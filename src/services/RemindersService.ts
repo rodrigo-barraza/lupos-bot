@@ -15,14 +15,27 @@
 // same reminder twice. Reminders are in Mongo, so a restart loses
 // nothing: whatever fell due while Lupos was down goes out on the first
 // tick, marked late. A claim whose delivery never finished (the process
-// died mid-send) expires after REMINDER_CLAIM_TTL_MS and is retried.
+// died mid-send) expires after REMINDER_CLAIM_TTL_MS and is retried. A
+// send that ended without Discord's answer may have been posted: a retry
+// finds that out first, and rather gives up than pings someone twice.
 // ============================================================
 
 import { randomBytes, randomUUID } from "node:crypto";
-import { PermissionFlagsBits } from "discord.js";
-import type { Client, Guild, GuildMember, GuildTextBasedChannel } from "discord.js";
+import {
+  PermissionFlagsBits,
+  RESTJSONErrorCodes,
+  SnowflakeUtil,
+} from "discord.js";
+import type {
+  Client,
+  Guild,
+  GuildMember,
+  GuildTextBasedChannel,
+  Message,
+} from "discord.js";
 import type { Collection } from "mongodb";
 import MongoService from "#root/services/MongoService.ts";
+import { errorMessage, isRefusal } from "#root/services/discord/errors.ts";
 import {
   ActionError,
   assertBotCan,
@@ -39,6 +52,7 @@ import {
 } from "#root/services/discord/AgentActionGuards.ts";
 import type { ActionBody } from "#root/services/discord/AgentActionGuards.ts";
 import {
+  DISCORD_PAGE_SIZE,
   REMINDERS_COLLECTION,
   REMINDER_CLAIM_TTL_MS,
   REMINDER_DELAY_MINUTES_MAX,
@@ -75,6 +89,14 @@ export interface ReminderDocument {
   /** Set while a delivery tick owns the reminder. */
   claimedAt: Date | null;
   claimToken: string | null;
+  /**
+   * When the last send began. Absent or null when nothing can be in the
+   * channel: no send began, or Discord refused it.
+   */
+  sendStartedAt?: Date | null;
+  /** The Discord message it went out as. */
+  sentMessageId?: string;
+  /** Deliveries begun, counted when claimed: one that died mid-send counts. */
   attempts: number;
   lastError: string | null;
 }
@@ -91,6 +113,12 @@ export interface PublicReminder {
   setByUserId: string;
 }
 
+/** A reminder as it stands in the channel. */
+interface ReminderPost {
+  messageId: string;
+  sentAt: Date;
+}
+
 export interface DeliverySummary {
   sent: number;
   failed: number;
@@ -99,6 +127,10 @@ export interface DeliverySummary {
 
 const MINUTE_MS = 60_000;
 const MAX_AHEAD_MS = REMINDER_DELAY_MINUTES_MAX * MINUTE_MS;
+/** How often a claim is renewed while its send is pending. */
+const CLAIM_RENEWAL_MS = MINUTE_MS;
+/** How far this machine's clock may run ahead of Discord's. */
+const CLOCK_SKEW_MS = 10_000;
 /** ISO 8601 date-time WITH an offset — the bot runs in America/Los_Angeles,
  * so an offset-less time would silently mean Pacific. */
 const ISO_WITH_OFFSET =
@@ -297,7 +329,12 @@ export async function createReminder(
   assertBotCan(
     channel,
     bot,
-    [PermissionFlagsBits.ViewChannel, sendPermissionFor(channel)],
+    [
+      PermissionFlagsBits.ViewChannel,
+      sendPermissionFor(channel),
+      // How a delivery without an answer finds out whether it was posted.
+      PermissionFlagsBits.ReadMessageHistory,
+    ],
     "post reminders",
   );
   assertClean([text]);
@@ -407,8 +444,20 @@ export async function listReminders(
   return { reminders: pending.map(toPublicReminder) };
 }
 
+/** Matches reminders no delivery tick owns, a claim that died included. */
+function unclaimed(nowMs: number) {
+  return {
+    $or: [
+      { claimedAt: null },
+      { claimedAt: { $lt: new Date(nowMs - REMINDER_CLAIM_TTL_MS) } },
+    ],
+  };
+}
+
 const FINISHED_PHRASES: Record<ReminderStatus, string> = {
-  pending: "is still pending",
+  // Only one whose send began is ever refused while pending.
+  pending:
+    "is being delivered or may already have been posted, so it is too late to cancel",
   sent: "already went off",
   cancelled: "was already cancelled",
   failed: "already failed to deliver",
@@ -427,8 +476,21 @@ export async function cancelReminder(
 
   const reminders = collection();
   const cancelled = await reminders.findOneAndUpdate(
-    { id: reminderId, guildId, status: "pending", ...mineOrAimedAtMe(userId) },
-    { $set: { status: "cancelled", cancelledAt: new Date(nowMs) } },
+    {
+      id: reminderId,
+      guildId,
+      status: "pending",
+      sendStartedAt: null,
+      ...mineOrAimedAtMe(userId),
+    },
+    {
+      $set: {
+        status: "cancelled",
+        cancelledAt: new Date(nowMs),
+        claimedAt: null,
+        claimToken: null,
+      },
+    },
     { returnDocument: "after" },
   );
   if (!cancelled) {
@@ -479,7 +541,9 @@ export function formatReminderMessage(
 
 /**
  * Atomically takes the most overdue unclaimed reminder (or a stale
- * claim), skipping `excludeIds` (already tried this tick).
+ * claim), skipping `excludeIds` (already tried this tick) and those out of
+ * attempts. Taking it counts as an attempt, so a reminder whose delivery
+ * never gets recorded still runs out of them.
  */
 async function claimNextDue(
   nowMs: number,
@@ -489,29 +553,95 @@ async function claimNextDue(
     {
       status: "pending",
       dueAt: { $lte: new Date(nowMs) },
+      attempts: { $lt: REMINDER_MAX_DELIVERY_ATTEMPTS },
       ...(excludeIds.length > 0 ? { id: { $nin: [...excludeIds] } } : {}),
-      $or: [
-        { claimedAt: null },
-        { claimedAt: { $lt: new Date(nowMs - REMINDER_CLAIM_TTL_MS) } },
-      ],
+      ...unclaimed(nowMs),
     },
-    { $set: { claimedAt: new Date(nowMs), claimToken: randomUUID() } },
+    {
+      $set: { claimedAt: new Date(nowMs), claimToken: randomUUID() },
+      $inc: { attempts: 1 },
+    },
     { sort: { dueAt: 1 }, returnDocument: "after" },
   );
 }
 
-// Discord answers that retrying cannot fix: unknown channel/guild, no
-// access, no permission.
-const PERMANENT_SEND_CODES = new Set([10003, 10004, 50001, 50013]);
-
-function isPermanentSendError(error: unknown): boolean {
-  const code = (error as { code?: unknown })?.code;
-  const status = (error as { status?: unknown })?.status;
-  return (
-    (typeof code === "number" && PERMANENT_SEND_CODES.has(code)) ||
-    status === 403 ||
-    status === 404
+/** Whether the reminder is still this delivery's; its claim starts anew. */
+async function keepClaim(
+  reminder: ReminderDocument,
+  nowMs: number,
+  changes: Partial<ReminderDocument> = {},
+): Promise<boolean> {
+  const kept = await collection().findOneAndUpdate(
+    { id: reminder.id, claimToken: reminder.claimToken, status: "pending" },
+    { $set: { claimedAt: new Date(nowMs), ...changes } },
   );
+  return kept !== null;
+}
+
+/**
+ * Close the reminders whose every attempt died before it was recorded:
+ * nothing claims them any more, and they would stay pending for good.
+ */
+async function failExhausted(nowMs: number): Promise<number> {
+  const { modifiedCount } = await collection().updateMany(
+    {
+      status: "pending",
+      attempts: { $gte: REMINDER_MAX_DELIVERY_ATTEMPTS },
+      ...unclaimed(nowMs),
+    },
+    {
+      $set: {
+        status: "failed",
+        failedAt: new Date(nowMs),
+        lastError: "Every delivery attempt was cut short.",
+        claimedAt: null,
+        claimToken: null,
+      },
+    },
+  );
+  return modifiedCount;
+}
+
+/**
+ * Reminders that are in the channel but not yet stored as sent, by id.
+ * While the database refuses that write, this keeps them from going out
+ * again when their claim expires.
+ */
+const postedUnrecorded = new Map<
+  string,
+  ReminderPost & { claimToken: string | null }
+>();
+
+async function recordSent(id: string): Promise<void> {
+  const posted = postedUnrecorded.get(id);
+  if (!posted) return;
+  await collection().updateOne(
+    { id, claimToken: posted.claimToken },
+    {
+      $set: {
+        status: "sent",
+        sentAt: posted.sentAt,
+        sentMessageId: posted.messageId,
+        claimedAt: null,
+        claimToken: null,
+      },
+    },
+  );
+  postedUnrecorded.delete(id);
+}
+
+// Discord's own answers that retrying cannot fix. A bare 403 or 404 is not
+// one: a proxy or an outage page answers with those too.
+const PERMANENT_SEND_CODES = new Set<unknown>([
+  RESTJSONErrorCodes.UnknownChannel,
+  RESTJSONErrorCodes.UnknownGuild,
+  RESTJSONErrorCodes.UnknownUser,
+  RESTJSONErrorCodes.MissingAccess,
+  RESTJSONErrorCodes.MissingPermissions,
+]);
+
+function errorCode(error: unknown): unknown {
+  return (error as { code?: unknown })?.code;
 }
 
 async function markFailed(
@@ -529,7 +659,6 @@ async function markFailed(
         claimedAt: null,
         claimToken: null,
       },
-      $inc: { attempts: 1 },
     },
   );
   console.warn(
@@ -538,6 +667,20 @@ async function markFailed(
   return "failed";
 }
 
+/** The channel, or null when Discord says there is no such channel. */
+async function fetchChannel(guild: Guild, channelId: string) {
+  try {
+    return await guild.channels.fetch(channelId);
+  } catch (error: unknown) {
+    if (errorCode(error) === RESTJSONErrorCodes.UnknownChannel) return null;
+    throw error;
+  }
+}
+
+/**
+ * Where to post, or why this reminder can never be delivered. Throws when
+ * Discord could not be asked: that says nothing about the channel.
+ */
 async function resolveDeliveryChannel(
   client: Client,
   reminder: ReminderDocument,
@@ -546,13 +689,12 @@ async function resolveDeliveryChannel(
   if (!guild) return "Lupos is no longer in that server.";
   const channel =
     guild.channels.cache.get(reminder.channelId) ??
-    (await guild.channels.fetch(reminder.channelId).catch(() => null));
+    (await fetchChannel(guild, reminder.channelId));
   if (!channel || !channel.isTextBased() || !channel.isSendable()) {
     return "The channel no longer exists.";
   }
-  const me =
-    guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
-  const permissions = me ? channel.permissionsFor(me) : null;
+  const me = guild.members.me ?? (await guild.members.fetchMe());
+  const permissions = channel.permissionsFor(me);
   if (
     !permissions?.has([
       PermissionFlagsBits.ViewChannel,
@@ -561,34 +703,181 @@ async function resolveDeliveryChannel(
   ) {
     return "Lupos can no longer post in that channel.";
   }
+  // Without it Discord lists no messages, which looks like none was posted.
+  if (
+    reminder.sendStartedAt &&
+    !permissions.has(PermissionFlagsBits.ReadMessageHistory)
+  ) {
+    return "Lupos could not check whether it was already posted.";
+  }
   return channel;
 }
 
+/**
+ * Discord answers a second send of the same nonce with the first post, but
+ * only for a few minutes, and a send can wait longer than that for its turn.
+ * It guards the send; what an earlier one did, the history tells.
+ */
+function nonceOf(reminder: ReminderDocument): string {
+  return `reminder-${reminder.id}`;
+}
+
+/** The first of these posts that is not another reminder's, by record. */
+async function firstUnowned(
+  posts: Message[],
+  reminder: ReminderDocument,
+): Promise<Message | undefined> {
+  if (posts.length === 0) return undefined;
+  const owners = await collection()
+    .find({
+      guildId: reminder.guildId,
+      sentMessageId: { $in: posts.map((post) => post.id) },
+    })
+    .toArray();
+  const owned = new Set(owners.map((owner) => owner.sentMessageId));
+  return posts.find((post) => !owned.has(post.id));
+}
+
+/** One page of the channel after a message, newest first. */
+async function readHistory(channel: GuildTextBasedChannel, after: string) {
+  try {
+    return await channel.messages.fetch({ after, limit: DISCORD_PAGE_SIZE });
+  } catch (error: unknown) {
+    // Without Discord's code: a refusal to read is not one to post.
+    throw new Error(
+      `Could not look for an earlier post: ${errorMessage(error)}`,
+      { cause: error },
+    );
+  }
+}
+
+/**
+ * The post an earlier attempt left in the channel, or null. Two reminders
+ * can read the same: a post no reminder is recorded with goes to the one
+ * that asks first, and the other finds none and is posted.
+ */
+async function findEarlierPost(
+  client: Client,
+  channel: GuildTextBasedChannel,
+  reminder: ReminderDocument,
+  sinceMs: number,
+): Promise<ReminderPost | null> {
+  // With and without the late note, which depends on when it was sent.
+  const contents = [reminder.dueAt.getTime(), Infinity].map((sentMs) =>
+    formatReminderMessage(reminder, sentMs),
+  );
+  let after = SnowflakeUtil.generate({
+    timestamp: sinceMs - CLOCK_SKEW_MS,
+  }).toString();
+  for (;;) {
+    const page = await readHistory(channel, after);
+    const candidates = page.filter(
+      (message) =>
+        message.author.id === client.user?.id &&
+        // Known only for a post this process saw arrive.
+        (message.nonce
+          ? message.nonce === nonceOf(reminder)
+          : contents.includes(message.content)),
+    );
+    const post = await firstUnowned([...candidates.values()], reminder);
+    if (post) return { messageId: post.id, sentAt: post.createdAt };
+    // Newest first, so the next page starts after this one's first.
+    const newestId = page.firstKey();
+    if (!newestId || page.size < DISCORD_PAGE_SIZE) return null;
+    after = newestId;
+  }
+}
+
+/**
+ * Send the reminder, keeping its claim for as long as that takes: Discord
+ * can hold a request back for minutes, and a claim that ran out would let
+ * it be cancelled, or taken again, while it still goes out.
+ */
+async function sendWhileClaimed(
+  channel: GuildTextBasedChannel,
+  reminder: ReminderDocument,
+  clock: () => number,
+): Promise<ReminderPost> {
+  const renewal = setInterval(() => {
+    keepClaim(reminder, clock()).catch((error: unknown) =>
+      console.error(
+        `⏰ [RemindersService] Claim on reminder ${reminder.id} not renewed:`,
+        error,
+      ),
+    );
+  }, CLAIM_RENEWAL_MS);
+  renewal.unref();
+  try {
+    const { id } = await channel.send({
+      content: formatReminderMessage(reminder, clock()),
+      allowedMentions: { users: [pingedUserId(reminder)] },
+      nonce: nonceOf(reminder),
+      enforceNonce: true,
+    });
+    return { messageId: id, sentAt: new Date(clock()) };
+  } finally {
+    clearInterval(renewal);
+  }
+}
+
+/** The reminder's one post, or null when it is no longer ours to post. */
+async function postOnce(
+  client: Client,
+  channel: GuildTextBasedChannel,
+  reminder: ReminderDocument,
+  clock: () => number,
+): Promise<ReminderPost | null> {
+  const { sendStartedAt } = reminder;
+  if (sendStartedAt) {
+    const post = await findEarlierPost(
+      client,
+      channel,
+      reminder,
+      sendStartedAt.getTime(),
+    );
+    if (post) return post;
+  }
+  const nowMs = clock();
+  const isOurs = await keepClaim(reminder, nowMs, {
+    sendStartedAt: new Date(nowMs),
+  });
+  return isOurs ? sendWhileClaimed(channel, reminder, clock) : null;
+}
+
+/** Null when the reminder stopped being this delivery's before the send. */
 async function deliverReminder(
   client: Client,
   reminder: ReminderDocument,
-  nowMs: number,
-): Promise<keyof DeliverySummary> {
-  const target = await resolveDeliveryChannel(client, reminder);
-  if (typeof target === "string") return markFailed(reminder, target, nowMs);
-
+  clock: () => number,
+): Promise<keyof DeliverySummary | null> {
+  let target: GuildTextBasedChannel | string | undefined;
+  let post: ReminderPost | null = null;
   try {
-    await target.send({
-      content: formatReminderMessage(reminder, nowMs),
-      allowedMentions: { users: [pingedUserId(reminder)] },
-    });
+    target = await resolveDeliveryChannel(client, reminder);
+    if (typeof target !== "string") {
+      post = await postOnce(client, target, reminder, clock);
+    }
   } catch (error: unknown) {
     const reason = (error as Error)?.message ?? String(error);
-    const attempts = (reminder.attempts ?? 0) + 1;
-    if (isPermanentSendError(error) || attempts >= REMINDER_MAX_DELIVERY_ATTEMPTS) {
-      return markFailed(reminder, reason, nowMs);
+    const { attempts } = reminder;
+    if (
+      PERMANENT_SEND_CODES.has(errorCode(error)) ||
+      attempts >= REMINDER_MAX_DELIVERY_ATTEMPTS
+    ) {
+      return markFailed(reminder, reason, clock());
     }
-    // Transient — release the claim; the next tick tries again.
+    // Transient — release the claim; the next tick tries again. With the
+    // channel in hand, only the send itself can have been refused.
+    const isUnposted = target !== undefined && isRefusal(error);
     await collection().updateOne(
       { id: reminder.id, claimToken: reminder.claimToken },
       {
-        $set: { claimedAt: null, claimToken: null, lastError: reason },
-        $inc: { attempts: 1 },
+        $set: {
+          claimedAt: null,
+          claimToken: null,
+          lastError: reason,
+          ...(isUnposted ? { sendStartedAt: null } : {}),
+        },
       },
     );
     console.warn(
@@ -596,19 +885,14 @@ async function deliverReminder(
     );
     return "retrying";
   }
+  if (typeof target === "string") return markFailed(reminder, target, clock());
+  if (!post) return null;
 
-  await collection().updateOne(
-    { id: reminder.id, claimToken: reminder.claimToken },
-    {
-      $set: {
-        status: "sent",
-        sentAt: new Date(nowMs),
-        claimedAt: null,
-        claimToken: null,
-      },
-      $inc: { attempts: 1 },
-    },
-  );
+  postedUnrecorded.set(reminder.id, {
+    ...post,
+    claimToken: reminder.claimToken,
+  });
+  await recordSent(reminder.id);
   return "sent";
 }
 
@@ -622,12 +906,21 @@ export async function deliverDueReminders(
   nowMs = Date.now(),
 ): Promise<DeliverySummary> {
   const summary: DeliverySummary = { sent: 0, failed: 0, retrying: 0 };
+  // A tick can take minutes when Discord is slow, and a claim stamped with
+  // the tick's start would be old before its send began.
+  const startedAt = Date.now();
+  const clock = () => nowMs + (Date.now() - startedAt);
+  // Before anything is claimed: if the database is still refusing, nothing
+  // more is posted that could not be recorded either.
+  for (const id of postedUnrecorded.keys()) await recordSent(id);
+  summary.failed += await failExhausted(clock());
   // A transient failure releases its claim; don't re-take it this tick.
   const retrying: string[] = [];
   for (let index = 0; index < REMINDER_DELIVERIES_PER_TICK; index++) {
-    const reminder = await claimNextDue(nowMs, retrying);
+    const reminder = await claimNextDue(clock(), retrying);
     if (!reminder) break;
-    const outcome = await deliverReminder(client, reminder, nowMs);
+    const outcome = await deliverReminder(client, reminder, clock);
+    if (!outcome) continue;
     summary[outcome]++;
     if (outcome === "retrying") retrying.push(reminder.id);
   }

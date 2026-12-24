@@ -1,5 +1,5 @@
+import { randomUUID } from "node:crypto";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
-import AIService from "#root/services/AIService.ts";
 import PrismService from "#root/services/PrismService.ts";
 import { MessageConstant } from "#root/constants.ts";
 import config from "#root/config.ts";
@@ -272,7 +272,8 @@ The people you are tagging are: ${namesList}
       model: agentModel || "",
       agentContext,
       maxTokens: 1024,
-      ...AIService._getTraceParams(),
+      // Its own: a member's turn may be running beside it.
+      traceId: randomUUID(),
     });
 
     const generatedText = agentResponse.text;

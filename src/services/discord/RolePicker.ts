@@ -13,9 +13,11 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  Routes,
 } from "discord.js";
 import type {
   Client,
+  Guild,
   GuildMember,
   Message,
   TextChannel,
@@ -34,14 +36,36 @@ import LogFormatter from "#root/formatters/LogFormatter.ts";
 import { kickIfForbiddenCombo } from "#root/services/AccountGuardService.ts";
 
 /**
+ * How many members wear each role, by role id. Asked of Discord, because
+ * `role.members` counts only the members seen since the last start. Empty
+ * when Discord does not answer: the buttons then show no number.
+ */
+async function fetchRoleMemberCounts(
+  guild: Guild,
+): Promise<Record<string, number>> {
+  try {
+    return (await guild.client.rest.get(
+      Routes.guildRoleMemberCounts(guild.id),
+    )) as Record<string, number>;
+  } catch (error: unknown) {
+    console.warn(
+      `⚠️ [RolePicker] No member counts from Discord, showing none: ${(error as Error)?.message ?? error}`,
+    );
+    return {};
+  }
+}
+
+/**
  * Build a role-picker embed + button rows for a given role source array.
  * `roles` is the guild's role cache pre-sorted by raw position (descending).
+ * A role missing from `memberCounts` gets a button without a number.
  */
 export function buildRolePickerSection(
   roles: DiscordCollection<string, import("discord.js").Role>,
   title: string,
   description: string,
   sourceArray: { id: string; emojiId?: string }[],
+  memberCounts: Record<string, number>,
   options: Record<string, unknown> = {},
 ) {
   const maxButtonsPerRow = 5;
@@ -71,8 +95,9 @@ export function buildRolePickerSection(
       const emoji =
         sourceArray.find((src: { id: string }) => src.id === role.id)
           ?.emojiId || null;
+      const count = memberCounts[role.id];
       const button = new ButtonBuilder()
-        .setLabel(`${role.name} (${role.members.size})`)
+        .setLabel(count === undefined ? role.name : `${role.name} (${count})`)
         .setStyle(ButtonStyle.Secondary)
         .setCustomId(`pick-role-${role.id}`);
       if (emoji) button.setEmoji(emoji);
@@ -83,39 +108,49 @@ export function buildRolePickerSection(
   return { embed, rows };
 }
 
-export async function generateRolesEmbedMessage(client: Client) {
-  // get the original message and edit it to show the new role count on the button
-  // re-render the buttons with the new role count
-  const guildId = config.GUILD_ID_PRIMARY;
-  if (!guildId) return;
-  const guild = client.guilds.cache.get(guildId);
-  if (!guild) return;
+/** The three role pickers as they should read now. */
+async function buildPickerSections(guild: Guild) {
   const roles = guild.roles.cache
     .sort(
       (a: import("discord.js").Role, b: import("discord.js").Role) =>
         a.rawPosition - b.rawPosition,
     )
     .reverse();
+  const memberCounts = await fetchRoleMemberCounts(guild);
 
   const classes = buildRolePickerSection(
     roles,
     "Pick Your WoW Classes",
     "Which classes do you play as?",
     warcraftClasses,
+    memberCounts,
   );
   const factions = buildRolePickerSection(
     roles,
     "Pick Your WoW Faction",
     "Which faction do you play as?",
     warcraftFactions,
+    memberCounts,
   );
   const videogames = buildRolePickerSection(
     roles,
     "Pick Your Videogames",
     "Which videogames do you play?",
     rolesVideogames,
+    memberCounts,
     { sort: true },
   );
+  return { classes, factions, videogames };
+}
+
+async function refreshRolePickers(client: Client) {
+  // get the original message and edit it to show the new role count on the button
+  // re-render the buttons with the new role count
+  const guildId = config.GUILD_ID_PRIMARY;
+  if (!guildId) return;
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) return;
+  const { classes, factions, videogames } = await buildPickerSections(guild);
 
   // if the channel is empty, create a new message
   const channelId = config.CHANNEL_ID_SELF_ROLES;
@@ -201,6 +236,18 @@ export async function generateRolesEmbedMessage(client: Client) {
         components: videogames.rows,
       });
     return;
+  }
+}
+
+/**
+ * Bring the role pickers up to date. A failure is only logged: startup and
+ * onboarding wait for this, and neither may stop at a stale number.
+ */
+export async function generateRolesEmbedMessage(client: Client): Promise<void> {
+  try {
+    await refreshRolePickers(client);
+  } catch (error: unknown) {
+    console.error("❌ [RolePicker] Role pickers not refreshed:", error);
   }
 }
 

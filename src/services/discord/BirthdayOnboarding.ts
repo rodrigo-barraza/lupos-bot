@@ -2,9 +2,9 @@
 // BirthdayOnboarding — DM month-picker for new members
 // ============================================================
 // When a new member finishes onboarding in the primary guild, Lupos
-// DMs them a one-time prompt with 12 month buttons. Their pick is
-// stored in
-// the "UserBirthdays" Mongo collection (keyed by Discord user id)
+// DMs them a one-time prompt with 12 month buttons, noted in the
+// "WelcomeMessages" collection so nobody ever gets it twice. Their
+// pick is stored in the "UserBirthdays" Mongo collection (keyed by Discord user id)
 // and BirthdayJob unions it with the hardcoded birthdays array to
 // assign the birthday role each month. Users can change their
 // answer anytime by clicking a different month — the handler
@@ -17,6 +17,7 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  GuildMemberFlags,
 } from "discord.js";
 import type { ButtonInteraction, Client, GuildMember } from "discord.js";
 
@@ -24,6 +25,7 @@ import config from "#root/config.ts";
 import { MONGO_DB_NAME } from "#root/constants.ts";
 import MongoService from "#root/services/MongoService.ts";
 import ButtonRouter from "#root/services/discord/ButtonRouter.ts";
+import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 
 export const MONTHS = [
   "January",
@@ -42,6 +44,10 @@ export const MONTHS = [
 
 export const BIRTHDAY_BUTTON_PREFIX = "birthday-month-";
 const COLLECTION_NAME = "UserBirthdays";
+const WELCOME_COLLECTION_NAME = "WelcomeMessages";
+
+/** How long after joining a member still counts as new. */
+const NEW_MEMBER_MS = 24 * 60 * 60 * 1000;
 
 // Whitemane guild emoji used to brand the DM (renders in embed
 // descriptions only — Discord doesn't render custom emojis in titles).
@@ -49,6 +55,8 @@ const WHITEMANE_EMOJI = "<:whitemanejudge:880889135555047424>";
 
 // Discord API error: "Cannot send messages to this user" (DMs closed)
 const ERROR_CODE_DMS_CLOSED = 50007;
+// MongoDB: a document with that _id exists
+const ERROR_CODE_DUPLICATE_KEY = 11000;
 
 export interface UserBirthdayDocument {
   userId: string;
@@ -58,10 +66,70 @@ export interface UserBirthdayDocument {
   updatedAt: Date;
 }
 
+/** Who has been sent the welcome DM; `_id` is the Discord user id. */
+interface WelcomeMessageDocument {
+  _id: string;
+  sentAt: Date;
+}
+
 function getCollection() {
   return MongoService.getDb("local").collection<UserBirthdayDocument>(
     COLLECTION_NAME,
   );
+}
+
+function getWelcomeCollection() {
+  return MongoService.getDb("local").collection<WelcomeMessageDocument>(
+    WELCOME_COLLECTION_NAME,
+  );
+}
+
+/** The month (1-12) being celebrated, in the bot's timezone. */
+export function currentBirthdayMonth(): number {
+  return TemporalHelpers.fromMillis(Date.now()).month;
+}
+
+function hasFlag(member: GuildMember, flag: GuildMemberFlags): boolean {
+  return ((member.flags?.bitfield ?? 0) & flag) !== 0;
+}
+
+function hasCompletedOnboarding(member: GuildMember): boolean {
+  return hasFlag(member, GuildMemberFlags.CompletedOnboarding);
+}
+
+function joinedRecently(member: GuildMember): boolean {
+  return Date.now() - (member.joinedTimestamp ?? 0) < NEW_MEMBER_MS;
+}
+
+/**
+ * Whether this member update is the member completing onboarding. For a
+ * member discord.js had not seen, the "before" copy is blank rather than
+ * un-onboarded, so any change to a long-time member looks like it; only a
+ * recent join makes that reading true.
+ */
+function hasJustFinishedOnboarding(
+  oldMember: GuildMember,
+  newMember: GuildMember,
+): boolean {
+  if (!hasCompletedOnboarding(newMember)) return false;
+  if (oldMember.partial) return joinedRecently(newMember);
+  return !hasCompletedOnboarding(oldMember);
+}
+
+/**
+ * Note that the welcome DM goes to this member; false when it already did.
+ * Noted before sending, so no failure in between can lead to a second one.
+ */
+async function claimWelcome(userId: string): Promise<boolean> {
+  try {
+    await getWelcomeCollection().insertOne({ _id: userId, sentAt: new Date() });
+    return true;
+  } catch (error: unknown) {
+    if ((error as { code?: unknown })?.code === ERROR_CODE_DUPLICATE_KEY) {
+      return false;
+    }
+    throw error;
+  }
 }
 
 /**
@@ -138,7 +206,7 @@ async function syncBirthdayRole(
   const member = await guild.members.fetch(userId).catch(() => null);
   if (!member) return;
 
-  const isCurrentMonth = monthNumber === new Date().getMonth() + 1;
+  const isCurrentMonth = monthNumber === currentBirthdayMonth();
   try {
     if (isCurrentMonth) {
       await member.roles.add(roleId);
@@ -154,6 +222,9 @@ async function syncBirthdayRole(
 }
 
 const BirthdayOnboarding = {
+  isFinished: hasCompletedOnboarding,
+  hasJustFinished: hasJustFinishedOnboarding,
+
   /**
    * Role re-sync only, no DM — used on guildMemberAdd so rejoining
    * members who already picked a month get their birthday role back
@@ -181,9 +252,10 @@ const BirthdayOnboarding = {
   },
 
   /**
-   * DM a member the birthday month picker once they complete
-   * onboarding. Skips bots, members who already answered (rejoins),
-   * and users with DMs closed.
+   * DM a new member the birthday month picker once they complete
+   * onboarding, once ever. Skips bots, members who already answered,
+   * anyone who did not just join for the first time, and users with DMs
+   * closed.
    */
   async sendBirthdayPrompt(client: Client, member: GuildMember) {
     const functionName = "sendBirthdayPrompt";
@@ -203,6 +275,19 @@ const BirthdayOnboarding = {
     // Rejoining member who already told us — just re-sync the role.
     if (existing) {
       await syncBirthdayRole(client, member.id, existing.monthNumber);
+      return;
+    }
+
+    if (!joinedRecently(member) || hasFlag(member, GuildMemberFlags.DidRejoin)) {
+      return;
+    }
+    try {
+      if (!(await claimWelcome(member.id))) return;
+    } catch (error: unknown) {
+      console.error(
+        `❌ [${functionName}] Could not note the welcome DM for ${member.user.username} — not sending it:`,
+        error,
+      );
       return;
     }
 

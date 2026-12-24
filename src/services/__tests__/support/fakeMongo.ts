@@ -2,8 +2,8 @@
 // fakeMongo — a tiny in-memory stand-in for a Mongo collection
 // ============================================================
 // Supports exactly what the agent-action code uses: equality (null
-// matches missing), $lt/$lte/$gt/$gte/$in/$nin/$ne/$not/$or, $set/$inc
-// updates, upserts, sort/limit, async-iterable find cursors, and UNIQUE
+// matches missing), $lt/$lte/$gt/$gte/$in/$nin/$ne/$not/$or/$and,
+// $set/$inc/$unset updates, upserts, sort/limit, async-iterable find cursors, and UNIQUE
 // indexes registered through createIndex (so the capped-upsert 11000
 // path is exercised for real). aggregate() only records its pipeline.
 // ============================================================
@@ -81,16 +81,30 @@ export function matches(document: Document, filter: Filter): boolean {
     if (key === "$or") {
       return (condition as Filter[]).some((branch) => matches(document, branch));
     }
+    if (key === "$and") {
+      return (condition as Filter[]).every((branch) => matches(document, branch));
+    }
     return matchesCondition(valueAt(document, key), condition);
   });
 }
 
+/** The object holding a dotted path's last key, and that key. */
+function parentOf(document: Document, path: string): [Document, string] {
+  const keys = path.split(".");
+  const last = keys.pop()!;
+  let parent = document;
+  for (const key of keys) parent = (parent[key] ??= {}) as Document;
+  return [parent, last];
+}
+
 function applyUpdate(document: Document, update: Document): void {
   for (const [operator, fields] of Object.entries(update)) {
-    for (const [key, value] of Object.entries(fields as Document)) {
-      if (operator === "$set") document[key] = value;
+    for (const [path, value] of Object.entries(fields as Document)) {
+      const [parent, key] = parentOf(document, path);
+      if (operator === "$set") parent[key] = value;
+      else if (operator === "$unset") delete parent[key];
       else if (operator === "$inc") {
-        document[key] = ((document[key] as number) ?? 0) + (value as number);
+        parent[key] = ((parent[key] as number) ?? 0) + (value as number);
       } else throw new Error(`fakeMongo: unsupported update ${operator}`);
     }
   }
@@ -102,7 +116,8 @@ function duplicateKeyError(): Error & { code: number } {
 
 export class FakeCollection {
   documents: Document[] = [];
-  uniqueIndexes: string[][] = [];
+  /** Every real collection has the one on `_id`. */
+  uniqueIndexes: string[][] = [["_id"]];
   createdIndexes: { spec: Document; options?: Document }[] = [];
 
   async createIndex(spec: Document, options?: Document) {
@@ -205,11 +220,24 @@ export class FakeCollection {
     return structuredClone(created);
   }
 
-  async updateOne(filter: Filter, update: Document) {
+  async updateOne(
+    filter: Filter,
+    update: Document,
+    options: { upsert?: boolean } = {},
+  ) {
     const target = this.documents.find((document) => matches(document, filter));
-    if (!target) return { matchedCount: 0, modifiedCount: 0 };
+    if (!target) {
+      if (options.upsert) await this.findOneAndUpdate(filter, update, options);
+      return { matchedCount: 0, modifiedCount: 0 };
+    }
     applyUpdate(target, update);
     return { matchedCount: 1, modifiedCount: 1 };
+  }
+
+  async updateMany(filter: Filter, update: Document) {
+    const targets = this.documents.filter((document) => matches(document, filter));
+    for (const target of targets) applyUpdate(target, update);
+    return { matchedCount: targets.length, modifiedCount: targets.length };
   }
 }
 

@@ -1793,6 +1793,8 @@ async function luposOnGuildMemberAdd(
     );
   }
 
+  await PermanentTimeOutJob.applyOnJoin(client, member);
+
   // Rejoin safety net: restore the birthday role for members who already
   // picked a month. The DM prompt is sent after onboarding completes.
   await BirthdayOnboarding.syncExistingBirthday(client, member);
@@ -1840,29 +1842,25 @@ async function luposOnGuildMemberUpdate(
   await kickIfForbiddenCombo(newMember, functionName);
 
   // Whenever a user completes onboarding
-  const hasOldMemberCompletedOnboarding = oldMember.flags
-    ? oldMember.flags.bitfield & (1 << 1)
-    : 0;
-  const hasNewMemberCompletedOnboarding = newMember.flags
-    ? newMember.flags.bitfield & (1 << 1)
-    : 0;
-  if (!hasOldMemberCompletedOnboarding && hasNewMemberCompletedOnboarding) {
+  const justFinished = BirthdayOnboarding.hasJustFinished(oldMember, newMember);
+  if (justFinished) {
     console.log(
       ...LogFormatter.memberUpdateOnboardingComplete(functionName, newMember),
     );
     await generateRolesEmbedMessage(client);
+  } else if (!oldMember.partial || !BirthdayOnboarding.isFinished(newMember)) {
+    return;
+  }
 
-    // Re-check both guards after onboarding — the member now has all their chosen roles
-    const freshMember = await newMember.guild.members.fetch(newMember.id);
-    const kickedAge = await kickIfTooNew(freshMember, functionName);
-    const kickedCombo = kickedAge
-      ? true
-      : await kickIfForbiddenCombo(freshMember, functionName);
+  // Re-check both guards. After onboarding the member has all their chosen
+  // roles; one not seen before may have joined while the bot was away.
+  const freshMember = await newMember.guild.members.fetch(newMember.id);
+  if (await kickIfTooNew(freshMember, functionName)) return;
+  if (await kickIfForbiddenCombo(freshMember, functionName)) return;
 
-    // DM the birthday month picker (skips bots, rejoins, closed DMs)
-    if (!kickedAge && !kickedCombo) {
-      await BirthdayOnboarding.sendBirthdayPrompt(client, freshMember);
-    }
+  // DM the birthday month picker (skips bots, rejoins, closed DMs)
+  if (justFinished) {
+    await BirthdayOnboarding.sendBirthdayPrompt(client, freshMember);
   }
 }
 
