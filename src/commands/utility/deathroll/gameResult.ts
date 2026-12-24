@@ -15,6 +15,10 @@ import { payPot } from "../gold/goldEscrow.ts";
 import { computeWagerPot } from "../gold/goldMath.ts";
 import { creditGold } from "../gold/goldRepository.ts";
 
+/** What the history calls a game: its challenge's message. */
+export const recordIdOf = (guildId: string, messageId: string) =>
+  `${guildId}_${messageId}`;
+
 function buildGameRecord(
   gameId: string,
   guildId: string,
@@ -147,11 +151,8 @@ export async function recordGameResult(
 ) {
   const { gamesCollection } = getDeathrollCollections();
   const now = Date.now();
-  const gameId = `${guildId}_${game.messageId}`;
+  const gameId = recordIdOf(guildId, game.messageId);
 
-  // A game in the history without a receipt was recorded, and paid, before
-  // there were receipts.
-  if (await gamesCollection.findOne({ gameId }, { session })) return;
   await gamesCollection.insertOne(
     buildGameRecord(gameId, guildId, game, result, now),
     { session },

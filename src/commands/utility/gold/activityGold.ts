@@ -193,19 +193,27 @@ async function handleReactionReceived(reaction: {
   const { guildId, author } = message;
   if (!guildId || !author || author.bot) return;
   if (reactor.bot || reactor.id === author.id) return;
-  await earnCapped(
-    `reaction:${message.id}:${reactor.id}`,
-    guildId,
-    {
-      userId: author.id,
-      amount: REACTION_RECEIVED_GOLD,
-      reason: "reaction_received",
-      userInfo: userInfoFromMember(message.member, author),
-      meta: { messageId: message.id, reactorId: reactor.id },
-    },
-    "reactionEarned",
-    REACTION_RECEIVED_DAILY_CAP,
-  ).catch(logFailure("Reaction earn"));
+  const pair = { messageId: message.id, reactorId: reactor.id };
+  try {
+    // Reactions paid without a receipt are in here for their first week.
+    const credits = getMongoDb().collection("GoldReactionCredits");
+    if (await credits.findOne(pair)) return;
+    await earnCapped(
+      `reaction:${message.id}:${reactor.id}`,
+      guildId,
+      {
+        userId: author.id,
+        amount: REACTION_RECEIVED_GOLD,
+        reason: "reaction_received",
+        userInfo: userInfoFromMember(message.member, author),
+        meta: pair,
+      },
+      "reactionEarned",
+      REACTION_RECEIVED_DAILY_CAP,
+    );
+  } catch (error: unknown) {
+    logFailure("Reaction earn")(error);
+  }
 }
 
 // ─── Highlight Bonus ──────────────────────────────────────────────────

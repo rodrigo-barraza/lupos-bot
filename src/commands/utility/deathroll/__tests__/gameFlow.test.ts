@@ -479,6 +479,25 @@ describe("after a restart", () => {
     ]);
   });
 
+  it("does not refund a game that was paid before there were receipts", async () => {
+    snapshots().push({
+      gameId: "legacy",
+      guildId: guild.id,
+      channelId: "x",
+      messageId: "m",
+      currentMessageId: null,
+      initiator: "11",
+      opponent: "12",
+      wager: 30,
+      phase: "active",
+      updatedAt: 1,
+    });
+    history().push({ gameId: `${guild.id}_m`, winnerId: "11" });
+    await restart();
+    expect([balance("11"), balance("12")]).toEqual([100, 100]);
+    expect(snapshots()).toEqual([]);
+  });
+
   it("pays a free game that was already decided", async () => {
     await playBeforeRestart(() => lostByBob(0));
     await restart();

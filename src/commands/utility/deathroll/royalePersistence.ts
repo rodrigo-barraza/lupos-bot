@@ -233,6 +233,8 @@ async function settleInterrupted(client: Client, doc: RoyaleSnapshot) {
 export function recoverRoyales(client: Client) {
   return snapshots.recover({
     settleOne: (doc) => settleInterrupted(client, doc),
+    recordOf: ({ gameId }) =>
+      getMongoDb().collection(ROYALE_HISTORY_COLLECTION).findOne({ gameId }),
     stakesOf: ({ players }) => players,
     reason: "royale_wager",
     refundReason: "royale_refund",

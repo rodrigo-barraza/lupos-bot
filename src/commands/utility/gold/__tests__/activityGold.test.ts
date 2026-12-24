@@ -103,6 +103,17 @@ describe("a reaction", () => {
     expect((await today()).reactionEarned).toBe(REACTION_RECEIVED_DAILY_CAP);
   });
 
+  it("earns nothing again when it was paid before there were receipts", async () => {
+    collection("GoldReactionCredits").documents.push({
+      messageId: "m1",
+      reactorId: "12",
+    });
+    await react("m1");
+    expect(received()).toBe(0);
+    await react("m2");
+    expect(received()).toBe(REACTION_RECEIVED_GOLD);
+  });
+
   it("is paid once when Mongo's answer was lost and it comes again", async () => {
     failCommit("after");
     await react("m1");

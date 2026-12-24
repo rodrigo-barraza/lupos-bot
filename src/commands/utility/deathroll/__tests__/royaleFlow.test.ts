@@ -367,6 +367,24 @@ describe("after a restart", () => {
     expect(balance("11")).toBe(100);
   });
 
+  it("does not refund a royale that was paid before there were receipts", async () => {
+    snapshots().push({
+      gameId: "legacy",
+      guildId: guild.id,
+      channelId: "x",
+      currentMessageId: null,
+      hostId: "11",
+      wager: 30,
+      phase: "active",
+      players: [{ userId: "11" }, { userId: "12" }],
+      updatedAt: 1,
+    });
+    history().push({ gameId: "legacy" });
+    await restart();
+    expect(balances()).toEqual([100, 100, 100]);
+    expect(snapshots()).toEqual([]);
+  });
+
   it("refunds a snapshot from before entries were held, once", async () => {
     snapshots().push({
       gameId: "legacy",

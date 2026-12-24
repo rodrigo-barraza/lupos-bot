@@ -419,6 +419,24 @@ describe("after a restart", () => {
     expect(crewBalances()).toEqual([100, 100, 100]);
   });
 
+  it("does not refund a heist that was paid before there were receipts", async () => {
+    snapshots().push({
+      heistId: "legacy",
+      guildId: guild.id,
+      channelId: "x",
+      currentMessageId: null,
+      hostId: "11",
+      buyin: 5,
+      phase: "active",
+      crew: [{ userId: "11" }, { userId: "12" }],
+      updatedAt: 1,
+    });
+    history().push({ heistId: "legacy" });
+    await restart();
+    expect(crewBalances()).toEqual([100, 100, 100]);
+    expect(snapshots()).toEqual([]);
+  });
+
   it("refunds a snapshot from before stakes were held, once", async () => {
     snapshots().push({
       heistId: "legacy",

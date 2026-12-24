@@ -16,6 +16,8 @@ import { GOLD_TIMEOUT_MS, inTransaction, once } from "./goldTransaction.ts";
 import { PROCESS_STARTED_AT } from "./settlement.ts";
 
 interface InterruptedGame {
+  gameId?: string;
+  heistId?: string;
   guildId: string;
   channelId: string;
   currentMessageId: string | null;
@@ -87,6 +89,8 @@ export function createSnapshotStore<Snapshot extends InterruptedGame>(
    */
   async function recover(games: {
     settleOne: (game: Snapshot) => Promise<unknown>;
+    /** The history entry of a game that was finished. */
+    recordOf: (game: Snapshot) => Promise<unknown>;
     stakesOf: (game: Snapshot) => Stake[];
     reason: GoldReason;
     refundReason: GoldReason;
@@ -102,7 +106,12 @@ export function createSnapshotStore<Snapshot extends InterruptedGame>(
     const unsettled: Snapshot[] = [];
     for (const game of interrupted) {
       try {
-        await games.settleOne(game);
+        // A settled game leaves no snapshot. One that did was paid before
+        // there were receipts, and must be neither paid again nor refunded.
+        const isPaid = await games.recordOf(game);
+        await (isPaid
+          ? settle(game[idField]!, async () => {})
+          : games.settleOne(game));
       } catch (error: unknown) {
         unsettled.push(game);
         console.error(

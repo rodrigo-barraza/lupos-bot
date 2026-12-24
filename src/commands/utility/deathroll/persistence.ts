@@ -17,7 +17,8 @@ import {
   closeInterruptedMessage,
   createSnapshotStore,
 } from "../gold/gameSnapshots.ts";
-import { recordGameResult } from "./gameResult.ts";
+import { recordGameResult, recordIdOf } from "./gameResult.ts";
+import { getDeathrollCollections } from "./repository.ts";
 import type {
   DeathrollGameSnapshot,
   GamePhase,
@@ -210,6 +211,10 @@ async function settleInterrupted(client: Client, doc: DeathrollGameSnapshot) {
 export function recoverDeathrolls(client: Client) {
   return snapshots.recover({
     settleOne: (doc) => settleInterrupted(client, doc),
+    recordOf: ({ guildId, messageId }) =>
+      getDeathrollCollections().gamesCollection.findOne({
+        gameId: recordIdOf(guildId, messageId),
+      }),
     stakesOf: snapshotStakes,
     reason: "deathroll_wager",
     refundReason: "deathroll_refund",

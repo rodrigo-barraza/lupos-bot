@@ -343,6 +343,8 @@ async function settleInterrupted(client: Client, doc: HeistSnapshot) {
 export function recoverHeists(client: Client) {
   return snapshots.recover({
     settleOne: (doc) => settleInterrupted(client, doc),
+    recordOf: ({ heistId }) =>
+      getMongoDb().collection(HEIST_HISTORY_COLLECTION).findOne({ heistId }),
     stakesOf: ({ crew }) => crew,
     reason: "heist_stake",
     refundReason: "heist_refund",
