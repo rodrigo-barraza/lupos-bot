@@ -87,6 +87,33 @@ describe("ReactJob", () => {
     expect(db.collection("BotState").documents[0].lastFlagAt).toEqual({});
   });
 
+  it("keeps the half hour across a restart though the first write failed", async () => {
+    const scene = makeFakeGuild({ people: [{ id: "1" }], roleIds: [FLAG] });
+    vi.spyOn(db.collection("BotState"), "updateOne").mockRejectedValueOnce(
+      new Error("mongo down"),
+    );
+    await react(scene, "1");
+    vi.advanceTimersByTime(MINUTE);
+    await job.clearReactors(scene.client, mongo);
+    vi.advanceTimersByTime(9 * MINUTE);
+    await restart();
+    await job.clearReactors(scene.client, mongo);
+    expect(scene.holders(FLAG)).toEqual(["1"]);
+    vi.advanceTimersByTime(21 * MINUTE);
+    await job.clearReactors(scene.client, mongo);
+    expect(scene.holders(FLAG)).toEqual([]);
+  });
+
+  it("has the time stored by when the role is given", async () => {
+    const scene = makeFakeGuild({ people: [{ id: "1" }], roleIds: [FLAG] });
+    let stored: unknown;
+    scene.addRole.mockImplementationOnce(async () => {
+      stored = db.collection("BotState").documents[0]?.lastFlagAt;
+    });
+    await react(scene, "1");
+    expect(stored).toEqual({ 1: Date.now() });
+  });
+
   it("takes nothing while the stored times cannot be read", async () => {
     const scene = makeFakeGuild({
       people: [{ id: "1", roleIds: [FLAG] }],

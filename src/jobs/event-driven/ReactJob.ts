@@ -28,6 +28,8 @@ const queue: QueueItem[] = [];
  * restart would otherwise take the role from people who just got it.
  */
 const lastFlagAt = new Map<string, number>();
+/** The times the database does not have yet. */
+const unstored = new Map<string, number>();
 let isRestored = false;
 
 function stateCollection(mongo: MongoClient) {
@@ -43,19 +45,25 @@ async function restoreFlagTimes(mongo: MongoClient): Promise<void> {
   isRestored = true;
 }
 
-async function storeFlag(
-  mongo: MongoClient,
-  userId: string,
-  at: number,
-): Promise<void> {
+/** Store the times still missing. What fails is tried again by the sweep. */
+async function storeFlags(mongo: MongoClient): Promise<void> {
+  const flags = [...unstored];
+  if (flags.length === 0) return;
   try {
     await stateCollection(mongo).updateOne(
       { _id: STATE_ID },
-      { $set: { [`lastFlagAt.${userId}`]: at } },
+      {
+        $set: Object.fromEntries(
+          flags.map(([userId, at]) => [`lastFlagAt.${userId}`, at]),
+        ),
+      },
       { upsert: true },
     );
+    for (const [userId, at] of flags) {
+      // Someone may have reacted again in the meantime.
+      if (unstored.get(userId) === at) unstored.delete(userId);
+    }
   } catch (error: unknown) {
-    // Costs that member the rest of their half hour if the bot restarts.
     console.error("❌ [ReactJob] Could not store a flag reaction:", error);
   }
 }
@@ -65,7 +73,10 @@ async function forgetFlags(
   userIds: string[],
 ): Promise<void> {
   if (userIds.length === 0) return;
-  for (const userId of userIds) lastFlagAt.delete(userId);
+  for (const userId of userIds) {
+    lastFlagAt.delete(userId);
+    unstored.delete(userId);
+  }
   await stateCollection(mongo).updateOne(
     { _id: STATE_ID },
     { $unset: Object.fromEntries(userIds.map((id) => [`lastFlagAt.${id}`, ""])) },
@@ -101,12 +112,14 @@ async function generateReactors(
   if (emojiId !== config.EMOJI_ID_FLAG) return;
   const flag = flagRole(client);
   if (!flag) return;
-  // Noted before the role is given: the sweep takes the role from any
-  // wearer without a recent reaction, and may run in between.
+  // Noted and stored before the role is given: the sweep takes the role
+  // from any wearer without a recent reaction, and may run in between, or
+  // after a restart.
   const now = Date.now();
   lastFlagAt.set(user.id, now);
+  unstored.set(user.id, now);
+  await storeFlags(mongo);
   await flag.flagHolders.add(flag.guild, user.id);
-  await storeFlag(mongo, user.id, now);
 }
 
 /** Take the flag role from everyone whose last flag is over 30 minutes old. */
@@ -117,6 +130,7 @@ export async function clearReactors(
   const flag = flagRole(client);
   if (!flag) return;
   await restoreFlagTimes(mongo);
+  await storeFlags(mongo);
   const isRecent = (userId: string) =>
     (lastFlagAt.get(userId) ?? 0) >= Date.now() - FLAG_ROLE_MS;
 
