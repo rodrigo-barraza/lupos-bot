@@ -375,6 +375,35 @@ describe("a list of threads refused to a bot that should see it", () => {
 });
 
 describe("a server that is down while the gateway is up", () => {
+  it("leaves its mark to a forum that is still closed when it is back", async () => {
+    const { parent: forum, thread } = fakeParent(ChannelType.GuildForum);
+    const discord = fakeDiscord(forum);
+    const guild = discord.guilds.cache.get("guild")!;
+    const { archive, contents, state } = archiveMarkedAt(START - MINUTE);
+    await moveMark(discord as never, archive.mongo);
+    guild.available = false;
+    thread.say("unheard", START + MINUTE);
+    for (let minute = 1; minute <= 60; minute++) {
+      vi.setSystemTime(START + minute * MINUTE);
+      await moveMark(discord as never, archive.mongo);
+    }
+    // What the server sends when it is back says that the forum is closed.
+    forum.state.isOpen = false;
+    guild.available = true;
+    await catchUp(discord as never, archive.mongo);
+    expect(contents()).toEqual([]);
+    const marks = state().closedSince ?? {};
+    expect(Object.keys(marks)).toEqual([forum.channel.id]);
+    expect(marks[forum.channel.id].getTime()).toBeLessThanOrEqual(START);
+
+    vi.setSystemTime(START + 180 * MINUTE);
+    await moveMark(discord as never, archive.mongo);
+    forum.state.isOpen = true;
+    await moveMark(discord as never, archive.mongo);
+    expect(contents()).toEqual(["unheard"]);
+    expect(state().closedSince).toEqual({});
+  });
+
   it("is read on from the moment it went away", async () => {
     const general = fakeChannel("general");
     const discord = fakeDiscord(general);

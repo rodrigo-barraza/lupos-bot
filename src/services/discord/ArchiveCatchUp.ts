@@ -326,9 +326,11 @@ async function readReopened(
   client: Client,
   mongo: MongoClient,
   id: string,
-  since: Date,
 ): Promise<"whole" | "failed" | "closed"> {
   const mark = `closedSince.${id}`;
+  // Looked up now: reading another one may have set this one back.
+  const since = (await loadState(mongo)).closedSince?.[id];
+  if (!since) return "whole";
   const isThreadList = id.startsWith(THREADS_PREFIX);
   const placeId = isThreadList ? id.slice(THREADS_PREFIX.length) : id;
   const place = placeId.startsWith(GUILD_PREFIX)
@@ -340,6 +342,9 @@ async function readReopened(
     const refused = new Set<string>();
     let unlisted = 0;
     const [guild, channel] = "guild" in place ? [place.guild, place] : [place];
+    // A server's closed channels are not read here, so its mark becomes theirs.
+    const findLeftOut = () => (channel ? [] : closedChannelIds(guild));
+    const leftOut = findLeftOut();
     const onlyId = channel || isThreadList ? placeId : null;
     const listed = channel?.isThread()
       ? new Collection([[channel.id, channel as GuildTextBasedChannel]])
@@ -352,7 +357,10 @@ async function readReopened(
           },
           onlyId,
         );
-    if (refused.has(id)) return "closed";
+    // Still refused, or closed while its threads were listed.
+    if (refused.has(id) || (channel && !canReadHistory(channel))) {
+      return "closed";
+    }
     const channels = isThreadList
       ? listed.filter((entry) => entry.isThread())
       : listed;
@@ -364,7 +372,10 @@ async function readReopened(
       moveTo: async (toMs, sinceMs, closedIds) => {
         await updateState(mongo, {
           $set: { [mark]: new Date(toMs) },
-          ...closedMarks([...refused, ...closedIds], sinceMs),
+          ...closedMarks(
+            [...leftOut, ...findLeftOut(), ...refused, ...closedIds],
+            sinceMs,
+          ),
         });
       },
     });
@@ -385,13 +396,13 @@ async function retryMarks(
   { closedSince = {} }: ArchiveState,
   closed: Set<string>,
 ): Promise<void> {
-  for (const [id, since] of Object.entries(closedSince)) {
+  for (const id of Object.keys(closedSince)) {
     const last = retries.get(id);
     if (closed.has(id) || Date.now() < (last?.dueMs ?? 0)) continue;
     const pauseMs = Math.min(2 * (last?.pauseMs ?? MARK_INTERVAL_MS), HOUR_MS);
     retries.set(id, { dueMs: Date.now() + pauseMs, pauseMs });
     try {
-      await readReopened(client, mongo, id, since);
+      await readReopened(client, mongo, id);
     } catch (error: unknown) {
       console.warn(
         `⚠️ [ArchiveCatchUp] ${id} not read on: ${errorMessage(error)}`,
@@ -404,8 +415,8 @@ async function retryMarks(
 async function runRound(client: Client, mongo: MongoClient): Promise<boolean> {
   const state = await loadState(mongo);
   let isWhole = await readFromMark(client, mongo, state);
-  for (const [id, since] of Object.entries(state.closedSince ?? {})) {
-    const outcome = await readReopened(client, mongo, id, since);
+  for (const id of Object.keys(state.closedSince ?? {})) {
+    const outcome = await readReopened(client, mongo, id);
     if (outcome === "failed") isWhole = false;
   }
   return isWhole;
