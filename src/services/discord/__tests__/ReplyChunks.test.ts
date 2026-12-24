@@ -107,6 +107,13 @@ describe("replyChunks", () => {
     expect(clipped(text, 500).length).toBeLessThanOrEqual(500);
   });
 
+  it("keeps a spoiler hidden whose code block has a very long first line", () => {
+    const code = `\`\`\`${"a".repeat(1100)}\n${"code ".repeat(400)}\n\`\`\``;
+    const [, second] = replyChunks(`||${code}||`, 2000);
+    expect(second).toMatch(/^\|\|```\n/);
+    expect(second).toMatch(/\|\|$/);
+  });
+
   it("gets to the end however little fits a message", () => {
     const text = `||\`\`\`js\n${"let x;\n".repeat(9)}\`\`\`🐺|| end`;
     for (let limit = 2; limit < 40; limit++) {

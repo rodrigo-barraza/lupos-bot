@@ -40,13 +40,19 @@ const spanOf = (match: RegExpExecArray): Span => ({
   end: match.index + match[0].length,
 });
 
+/** No language has so long a name; more would only take a message's room. */
+const LANGUAGE_LIMIT = 40;
+
+const reopenedHead = (head = "\n") =>
+  head.length > LANGUAGE_LIMIT ? "\n" : head;
+
 /** The reply's spoilers and code blocks, outermost first. */
 function blocksOf(text: string): Block[] {
   const fences = [...text.matchAll(CODE)]
     .filter(([code]) => code.startsWith("```"))
     .map((match) => ({
       ...spanOf(match),
-      opening: `\`\`\`${match.groups?.head ?? "\n"}`,
+      opening: `\`\`\`${reopenedHead(match.groups?.head)}`,
       closing: "\n```",
     }));
   // Bars inside code are code, not a spoiler.
