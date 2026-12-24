@@ -111,6 +111,14 @@ async function answerWithin<T>(ms: number, work: Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * A request for a picture: a verb that only means drawing, or "make",
+ * "create" or "generate" with a picture for its object. Those three alone
+ * ask for anything at all ("make it make sense").
+ */
+const PICTURE_REQUEST =
+  /\b(?:draw|paint|sketch|illustrate)\b|\b(?:make|create|generate)\b.{0,80}\b(?:image|picture|pic|photo|painting|illustration|art|artwork|portrait|drawing|sketch|selfie|avatar|pfp|logo|poster|wallpaper|meme|gif|sticker|emoji)s?\b/i;
+
 const AIService = {
   /**
    * Returns trace params for PrismService calls.
@@ -419,10 +427,7 @@ const AIService = {
       .toLowerCase();
 
     // MICRO/MINIMAL: standalone image requests need minimal context
-    const isImageRequest =
-      /\b(draw|paint|sketch|create|generate|make|illustrate)\b/i.test(
-        strippedContent,
-      );
+    const isImageRequest = PICTURE_REQUEST.test(strippedContent);
     const refersToConversation =
       /\b(conversation|we talked|earlier|before|what was|what did|summarize|recap|context|going on|been discussing|you said|he said|she said|they said)\b/i.test(
         strippedContent,
@@ -453,11 +458,6 @@ const AIService = {
     // LARGE: mentions earlier/before with conversation reference
     if (refersToConversation) {
       return 75;
-    }
-
-    // MODERATE: image with context, follow-ups, questions about recent topics
-    if (isImageRequest) {
-      return 20; // Image with some context reference
     }
 
     // DEFAULT: enough ambient channel context to read the room — who's

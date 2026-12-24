@@ -139,6 +139,34 @@ describe("Fast-Path Fetch Count (Rule-Based)", () => {
     expect(PrismService.generateText).not.toHaveBeenCalled();
   });
 
+  it.each([
+    "make me a picture of a raccoon",
+    "create an image where the wolf wins",
+    "generate some art for the raid",
+  ])("'%s' is a picture request", async (content) => {
+    expect(
+      await AIService.generateTextDetermineHowManyMessagesToFetch(
+        content,
+        mockMessage,
+        "",
+      ),
+    ).toBe(5);
+  });
+
+  it.each([
+    "does that make sense to you?",
+    "what would you create if you had a week off",
+    "how do they even generate that much gold",
+  ])("'%s' reads the room like any question", async (content) => {
+    expect(
+      await AIService.generateTextDetermineHowManyMessagesToFetch(
+        content,
+        mockMessage,
+        "",
+      ),
+    ).toBe(50);
+  });
+
   it("draw request WITH conversation reference should NOT hit fast-path", async () => {
     const result =
       await AIService.generateTextDetermineHowManyMessagesToFetch(
