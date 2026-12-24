@@ -136,6 +136,15 @@ describe("guardedFetch", () => {
     );
   });
 
+  it("refuses a redirect to something that is no address", async () => {
+    treatLoopbackAsPublic();
+    respond = (_request, response) =>
+      response.writeHead(302, { location: "http://[nowhere" }).end();
+    await expect(guardedFetch(`${origin}/`, soon())).rejects.toBeInstanceOf(
+      RefusedUrlError,
+    );
+  });
+
   it("holds the time limit over the body, not only the headers", async () => {
     treatLoopbackAsPublic();
     respond = (_request, response) => {

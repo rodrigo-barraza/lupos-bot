@@ -28,6 +28,7 @@ import { pipeline, Readable } from "node:stream";
 import zlib from "node:zlib";
 
 const MAX_REDIRECTS = 5;
+const HOST_LOOKUP_TIMEOUT_MS = 5_000;
 
 // Two lists: one list would match every IPv4 address against ::/8, which
 // holds their IPv6-mapped spellings.
@@ -120,10 +121,10 @@ const publicLookup: LookupFunction = (hostname, options, callback) => {
   );
 };
 
-function checkedUrl(rawUrl: string | URL): URL {
+function checkedUrl(rawUrl: string, base?: URL): URL {
   let url: URL;
   try {
-    url = new URL(rawUrl);
+    url = new URL(rawUrl, base);
   } catch {
     throw new RefusedUrlError("not a valid address");
   }
@@ -136,6 +137,27 @@ function checkedUrl(rawUrl: string | URL): URL {
     throw new RefusedUrlError(`${host} is on an internal network`);
   }
   return url;
+}
+
+/**
+ * Whether anyone on the internet could open the link: its host is looked
+ * up, and leads to public addresses only. One that does not answer in time
+ * counts as private.
+ */
+export async function isPublicUrl(rawUrl: string): Promise<boolean> {
+  try {
+    const { hostname } = checkedUrl(rawUrl);
+    if (isIP(hostname.replace(/^\[|\]$/g, ""))) return true;
+    return await new Promise<boolean>((resolve) => {
+      const late = setTimeout(() => resolve(false), HOST_LOOKUP_TIMEOUT_MS);
+      publicLookup(hostname, { all: true }, (error) => {
+        clearTimeout(late);
+        resolve(!error);
+      });
+    });
+  } catch {
+    return false;
+  }
 }
 
 const DECODERS: Partial<Record<string, () => NodeJS.ReadWriteStream>> = {
@@ -220,7 +242,7 @@ export async function guardedFetch(
       return response;
     }
     await response.body?.cancel().catch(() => {});
-    url = checkedUrl(new URL(location, url));
+    url = checkedUrl(location, url);
   }
   throw new RefusedUrlError(`more than ${MAX_REDIRECTS} redirects`);
 }
