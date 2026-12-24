@@ -24,7 +24,8 @@ import { getMongoDb } from "./commandUtils.ts";
 import { replyPrivately } from "./deathroll/posting.ts";
 import { GUESSWHO_CORRECT_GOLD } from "./gold/goldMath.ts";
 import { creditGold, userInfoFromMember } from "./gold/goldRepository.ts";
-import { settleOnce } from "./gold/goldTransaction.ts";
+import { resolveUnanswered, tryOnce } from "./gold/goldTransaction.ts";
+import type { GoldAttempt } from "./gold/goldTransaction.ts";
 
 export interface GuessOption {
   userId: string;
@@ -55,6 +56,10 @@ interface Round {
   endsAt: number;
   /** Everyone who has guessed, by the saving of their guess. */
   claims: Map<string, Promise<void>>;
+  /** How many guesses of a player's could not be saved. */
+  failures: Map<string, number>;
+  /** Players whose last guess may or may not have been saved. */
+  unanswered: Set<string>;
   /** The saved guesses by player, in the order they were saved. */
   guesses: Map<string, Guess>;
   /** What the players read about them. */
@@ -225,41 +230,47 @@ function renderEnded(round: Round) {
 // ─── Guessing ─────────────────────────────────────────────────────────
 
 /**
+ * The receipt of a player's guess. One that could not be saved never will
+ * be, so the next has a receipt of its own; while nobody can tell, the next
+ * goes by the same one and finds out.
+ */
+function guessKey({ interaction, failures }: Round, userId: string) {
+  return `guesswho:${interaction.id}:${userId}:${failures.get(userId) ?? 0}`;
+}
+
+/**
  * Saves a member's one guess of this round: their points, and gold for a
  * right one. When an earlier answer was lost, the guess that was saved then
- * is the one that comes back.
+ * is the one that comes back. Never rejects.
  */
 function saveGuess(
-  { interaction }: Round,
+  round: Round,
   { user, member }: ButtonInteraction,
   { userId: guessedUserId, isCorrect }: GuessOption,
-): Promise<Guess> {
-  const guildId = interaction.guildId!;
+): Promise<GoldAttempt<Guess>> {
+  const guildId = round.interaction.guildId!;
   const points = isCorrect ? RIGHT_POINTS : WRONG_POINTS;
-  return settleOnce(
-    `guesswho:${interaction.id}:${user.id}`,
-    async (session) => {
-      const updated = await getMongoDb()
-        .collection("GuessWhoGameScore")
-        .findOneAndUpdate(
-          { userId: user.id, guildId },
-          {
-            $inc: { score: points },
-            $set: { username: user.username, lastUpdated: new Date() },
-          },
-          { session, upsert: true, returnDocument: "after" },
-        );
-      if (isCorrect) {
-        await creditGold(session, guildId, {
-          userId: user.id,
-          amount: GUESSWHO_CORRECT_GOLD,
-          reason: "guesswho_correct",
-          userInfo: userInfoFromMember(member as GuildMember | null, user),
-        });
-      }
-      return { guessedUserId, isCorrect, score: updated?.score ?? points };
-    },
-  );
+  return tryOnce<Guess>(guessKey(round, user.id), async (session) => {
+    const updated = await getMongoDb()
+      .collection("GuessWhoGameScore")
+      .findOneAndUpdate(
+        { userId: user.id, guildId },
+        {
+          $inc: { score: points },
+          $set: { username: user.username, lastUpdated: new Date() },
+        },
+        { session, upsert: true, returnDocument: "after" },
+      );
+    if (isCorrect) {
+      await creditGold(session, guildId, {
+        userId: user.id,
+        amount: GUESSWHO_CORRECT_GOLD,
+        reason: "guesswho_correct",
+        userInfo: userInfoFromMember(member as GuildMember | null, user),
+      });
+    }
+    return { guessedUserId, isCorrect, score: updated?.score ?? points };
+  });
 }
 
 function describeGuess(round: Round, userId: string, guess: Guess) {
@@ -273,6 +284,11 @@ function describeGuess(round: Round, userId: string, guess: Guess) {
   return `${line} ~~${name}~~ ❌ (${WRONG_POINTS} → **${guess.score}** pts)\n-# *${roast}*`;
 }
 
+function recordGuess(round: Round, userId: string, guess: Guess) {
+  round.log.push(describeGuess(round, userId, guess));
+  round.guesses.set(userId, guess);
+}
+
 /** Saves a guess and shows it. Never rejects. */
 async function takeGuess(
   round: Round,
@@ -281,35 +297,39 @@ async function takeGuess(
   click: ButtonInteraction,
 ) {
   // Discord wants its answer within three seconds, however long Mongo takes.
-  void click.deferUpdate().catch(() => {});
+  const deferred = click.deferUpdate().catch(() => {});
   const userId = click.user.id;
   const [, guessedUserId] = click.customId.split("_");
   const option = round.options.find((o) => o.userId === guessedUserId)!;
-  let guess: Guess;
-  try {
-    guess = await saveGuess(round, click, option);
-  } catch (error: unknown) {
-    console.error("Failed to save a guesswho guess:", error);
+  const saved = await saveGuess(round, click, option);
+  round.unanswered.delete(userId);
+  if (!saved.ok) {
+    const isUnknown = saved.error === "unknown";
+    if (isUnknown) round.unanswered.add(userId);
+    else round.failures.set(userId, (round.failures.get(userId) ?? 0) + 1);
     round.claims.delete(userId);
-    return replyPrivately(
-      click,
-      collector.ended
-        ? "❓ Couldn't save your guess!"
-        : "❓ Couldn't save your guess — try again!",
-    );
+    const problem = `❓ ${isUnknown ? "Can't tell whether your guess was saved" : "Couldn't save your guess"}${collector.ended ? "!" : " — try again!"}`;
+    // The click knows that it is answered only once Discord has said so,
+    // and the round does not wait for that.
+    return void deferred.then(() => replyPrivately(click, problem));
   }
-  round.log.push(describeGuess(round, userId, guess));
-  round.guesses.set(userId, guess);
+  recordGuess(round, userId, saved);
 
-  if (guess.isCorrect) return collector.stop("correct_answer");
+  if (saved.isCorrect) return collector.stop("correct_answer");
   if (openOptions(round).length === 1) return collector.stop("all_eliminated");
   // The revealed answer must stay when the round has ended meanwhile.
   if (!collector.ended) await message.edit(renderOpen(round)).catch(() => {});
 }
 
-/** Reveals the answer once every guess that was taken is saved. */
+/** Reveals the answer once it is known which guesses are saved. */
 async function reveal(round: Round, message: Message) {
   await Promise.all(round.claims.values());
+  await Promise.all(
+    [...round.unanswered].map(async (userId) => {
+      const saved = await resolveUnanswered<Guess>(guessKey(round, userId));
+      if (saved.ok) recordGuess(round, userId, saved);
+    }),
+  );
   const ended = renderEnded(round);
   try {
     await message.edit(ended);
@@ -337,6 +357,8 @@ export async function playRound(
     options,
     endsAt: Date.now() + ROUND_MS,
     claims: new Map(),
+    failures: new Map(),
+    unanswered: new Set(),
     guesses: new Map(),
     log: [],
   };

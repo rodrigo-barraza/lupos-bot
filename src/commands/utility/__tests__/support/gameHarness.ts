@@ -13,7 +13,12 @@ import { vi } from "vitest";
 import { collection, resetMongo } from "./walletMongo.ts";
 import type { Document } from "./walletMongo.ts";
 
-export { collection, failCommit, mongoServiceMock } from "./walletMongo.ts";
+export {
+  collection,
+  failCommit,
+  hello,
+  mongoServiceMock,
+} from "./walletMongo.ts";
 
 export const CHANNEL_ID = "900000000000000002";
 export const BOT_ID = "900000000000000003";
@@ -39,11 +44,16 @@ function discordCall(kind: keyof typeof discordFailures) {
   throw new Error(`Discord refused ${kind}`);
 }
 
-/** The calls Discord does not answer at all. */
-export const discordStalls = new Set<"react" | "deferUpdate">();
+/** How long Discord takes to answer these calls; Infinity for never. */
+export const discordDelays = new Map<"react" | "deferUpdate", number>();
 
-const unlessStalled = (kind: "react" | "deferUpdate") =>
-  discordStalls.has(kind) ? new Promise<void>(() => {}) : Promise.resolve();
+const discordAnswers = async (kind: "react" | "deferUpdate") => {
+  const ms = discordDelays.get(kind);
+  if (!ms) return;
+  await new Promise<void>((resolve) => {
+    if (ms < Infinity) setTimeout(resolve, ms);
+  });
+};
 
 // ─── Collectors ───────────────────────────────────────────────────────
 
@@ -233,7 +243,7 @@ export class FakeChannel {
     const message = {
       author: member.user,
       content,
-      react: () => unlessStalled("react"),
+      react: () => discordAnswers("react"),
     };
     for (const collector of this.collectors) collector.collect(message);
   }
@@ -404,14 +414,16 @@ export function click(
   const answers: string[] = [];
   const answer = (payload: Payload) => answers.push(payload.content ?? "");
   const clickedAt = Date.now();
-  const acknowledge = (how: "replied" | "deferred") => {
-    if (interaction.replied || interaction.deferred) {
+  let isAnswered = false;
+  /** Discord takes one first answer; the click learns of it afterwards. */
+  const acknowledge = () => {
+    if (isAnswered) {
       throw new Error("Interaction has already been acknowledged.");
     }
     if (Date.now() - clickedAt > ANSWER_MS) {
       throw new Error("Unknown interaction");
     }
-    interaction[how] = true;
+    isAnswered = true;
   };
   const interaction = {
     id: newId(),
@@ -427,19 +439,26 @@ export function click(
     replied: false,
     deferred: false,
     async reply(payload: Payload) {
-      acknowledge("replied");
+      acknowledge();
       answer(payload);
+      await Promise.resolve();
+      interaction.replied = true;
     },
     async update(payload: Payload) {
       discordCall("update");
-      acknowledge("replied");
+      acknowledge();
       await message.edit(payload);
+      interaction.replied = true;
     },
     async deferUpdate() {
-      acknowledge("deferred");
-      await unlessStalled("deferUpdate");
+      acknowledge();
+      await discordAnswers("deferUpdate");
+      interaction.deferred = true;
     },
     async followUp(payload: Payload) {
+      if (!interaction.replied && !interaction.deferred) {
+        throw new Error("The interaction has not been sent or deferred.");
+      }
       if (payload.ephemeral) return void answer(payload);
       discordCall("followUp");
       return new FakeMessage(payload, guild.channel);
@@ -525,7 +544,7 @@ export function startOver() {
   }
   resetMongo();
   posted.length = 0;
-  discordStalls.clear();
+  discordDelays.clear();
   Object.assign(discordFailures, {
     update: 0,
     followUp: 0,

@@ -4,6 +4,7 @@ import {
   balance,
   click,
   collection,
+  discordDelays,
   failCommit,
   ledger,
   posted,
@@ -153,6 +154,56 @@ describe("a round", () => {
     expect(score("12")).toBe(-2);
     expect(field(message, "Guesses")).toContain(`~~user-${DECOYS[0]}~~`);
     expect(balance("12")).toBe(100);
+  });
+
+  /** The next guess is saved, and neither its answer nor its receipt arrives. */
+  function loseTheAnswer() {
+    failCommit("after");
+    collection("GoldReceipts").fail("insertOne", 1, "before", 1);
+  }
+
+  it("names the winner whose last click nobody could answer", async () => {
+    const message = await round();
+    await vi.advanceTimersByTimeAsync(59_000);
+    loseTheAnswer();
+    const told = click(bob, message, AUTHOR)!;
+    await settle();
+    expect(told[0]).toContain("Can't tell whether your guess was saved");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(field(message, "Winner")).toBe("<@12> (+1 → **1** points)");
+    expect(field(message, "Guess Log")).toContain("🪙 +");
+    expect(ledger("guesswho_correct")).toHaveLength(1);
+  });
+
+  it("goes by the guess that was saved when the next click asks for it", async () => {
+    const message = await round();
+    loseTheAnswer();
+    click(bob, message, DECOYS[0]);
+    await settle();
+    click(bob, message, AUTHOR);
+    await settle();
+    expect(score("12")).toBe(-2);
+    expect(field(message, "Guesses")).toContain(`~~user-${DECOYS[0]}~~`);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(field(message, "Guess Log")).not.toContain("2.");
+  });
+
+  it("asks for another guess once Discord has taken the click", async () => {
+    const message = await round();
+    discordDelays.set("deferUpdate", 1_000);
+    collection("GuessWhoGameScore").fail("findOneAndUpdate");
+    const told = click(bob, message, AUTHOR)!;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(told[0]).toContain("try again");
+  });
+
+  it("ends although Discord never answers a click", async () => {
+    const message = await round();
+    discordDelays.set("deferUpdate", Infinity);
+    collection("GuessWhoGameScore").fail("findOneAndUpdate");
+    click(bob, message, AUTHOR);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(embed(message).title).toContain("ENDED");
   });
 
   it("promises no gold that was not paid, and takes the guess again", async () => {

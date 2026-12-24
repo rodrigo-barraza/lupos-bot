@@ -265,7 +265,9 @@ export class WalletCollection {
     return this.documents.filter((document) => matches(document, filter));
   }
 
-  async createIndex() {}
+  createIndex() {
+    return this.#run("createIndex", () => {});
+  }
 
   insertOne(document: Document, { session }: WriteOptions = {}) {
     return this.#run("insertOne", () =>
@@ -383,12 +385,17 @@ export function resetMongo() {
     queries.length = 0;
   }
   commits.length = 0;
+  delete hello.msg;
+  hello.setName = "rs0";
   running = Promise.resolve();
 }
 
+/** What Mongo says of itself: one that has transactions, until told else. */
+export const hello: Document = {};
+
 const client = {
   startSession: () => new WalletSession(),
-  db: () => ({ collection, client }),
+  db: () => ({ collection, client, command: async () => hello }),
 };
 
 export const mongoServiceMock = { default: { getClient: () => client } };

@@ -5,7 +5,7 @@ import {
   click,
   collection,
   discordFailures,
-  discordStalls,
+  discordDelays,
   giveWallet,
   goldSupply,
   lastPosted,
@@ -289,7 +289,7 @@ describe("the riddle", () => {
 
   it("counts an answer given in time, however slow Discord is", async () => {
     const riddle = await jobAt("THE RIDDLE");
-    discordStalls.add("react");
+    discordDelays.set("react", Infinity);
     await vi.advanceTimersByTimeAsync(MINUTE - 1);
     guild.channel.say(onPoint(riddle), answerTo(riddle));
     await vi.advanceTimersByTimeAsync(1);
@@ -298,7 +298,7 @@ describe("the riddle", () => {
 
   it("reads no more guesses than it promises", async () => {
     const riddle = await jobAt("THE RIDDLE");
-    discordStalls.add("react");
+    discordDelays.set("react", Infinity);
     const point = onPoint(riddle);
     for (let guess = 0; guess < 5; guess++) guild.channel.say(point, "no idea");
     guild.channel.say(point, answerTo(riddle));
@@ -314,7 +314,7 @@ describe("the riddle", () => {
 describe("a click on a stage", () => {
   it("rolls the lock once when it comes twice", async () => {
     const lock = await jobAt("THE LOCK");
-    discordStalls.add("deferUpdate");
+    discordDelays.set("deferUpdate", Infinity);
     rigRandom(0, 0.99);
     click(onPoint(lock), lock, "lock");
     click(onPoint(lock), lock, "lock");
@@ -325,7 +325,7 @@ describe("a click on a stage", () => {
 
   it("is judged when it is made, not when Discord has answered it", async () => {
     const sneak = await jobAt("THE SNEAK");
-    discordStalls.add("deferUpdate");
+    discordDelays.set("deferUpdate", Infinity);
     click(onPoint(sneak), sneak, "sneak");
     await settle();
     expect(sneak.components).toEqual([]);
