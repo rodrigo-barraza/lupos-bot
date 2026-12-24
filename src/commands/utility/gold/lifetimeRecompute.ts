@@ -2,12 +2,13 @@
  * Works out every wallet's "Lifetime Earned" again from the ledger, for the
  * wallets whose total was inflated by refunds, gifts and returned stakes.
  *
- * The ledger is written beside each movement, not with it, so rows can be
- * missing. A wallet whose rows do not add up to its balance is therefore
- * left alone: what it earned cannot be known.
+ * Old ledger rows were written beside their movement, not with it, so some
+ * can be missing. A wallet whose rows do not add up to its balance is
+ * therefore left alone, and so is one with a pot whose own stake nothing
+ * tells: what they earned cannot be known.
  */
 
-import type { Db, Document } from "mongodb";
+import type { Db } from "mongodb";
 import { ROYALE_HISTORY_COLLECTION } from "../deathroll/types.ts";
 import { sumEarnedGold } from "./lifetimeEarned.ts";
 import type { LedgerRow } from "./lifetimeEarned.ts";
@@ -16,7 +17,7 @@ export interface LifetimeRecomputeSummary {
   wallets: number;
   alreadyRight: number;
   corrected: number;
-  /** The ledger has gaps here, so the stored total was kept. */
+  /** The ledger does not tell what was earned: the stored total was kept. */
   unverifiable: number;
   /** The wallet earned gold while it was being worked out. */
   changedMeanwhile: number;
@@ -35,14 +36,49 @@ async function fetchRoyaleWagers(db: Db) {
   );
 }
 
-function withWager(row: Document, wagers: Map<string, number>): LedgerRow {
-  const meta = row.meta as Record<string, unknown> | undefined;
-  const ledgerRow = row as unknown as LedgerRow;
-  if (row.reason !== "royale_pot" || meta?.wager !== undefined) {
-    return ledgerRow;
+/**
+ * What the winner of a pot had staked in it: by the pot itself, by the
+ * game's history, or by what their own wallet paid into that game. Null
+ * when none of them says.
+ */
+function findOwnStake(
+  pot: LedgerRow,
+  rows: LedgerRow[],
+  wagers: Map<string, number>,
+): number | null {
+  const gameId = pot.meta?.gameId as string;
+  const known = (pot.meta?.wager as number) ?? wagers.get(gameId);
+  if (known !== undefined) return known;
+  const game = pot.reason.replace("_pot", "");
+  const stakes = rows.filter(
+    ({ reason, meta }) =>
+      gameId !== undefined &&
+      meta?.gameId === gameId &&
+      [`${game}_wager`, `${game}_refund`].includes(reason),
+  );
+  if (stakes.length === 0) return null;
+  return stakes.reduce((paid, { amount }) => paid - amount, 0);
+}
+
+/** What a wallet earned by its ledger, or null when that cannot be known. */
+function recompute(
+  rows: LedgerRow[],
+  wallet: { balance: number; createdAt: number },
+  wagers: Map<string, number>,
+): number | null {
+  const ledgerBalance = rows.reduce((sum, { amount }) => sum + amount, 0);
+  if (ledgerBalance !== wallet.balance) return null;
+  const complete: LedgerRow[] = [];
+  for (const row of rows) {
+    if (!row.reason.endsWith("_pot")) {
+      complete.push(row);
+      continue;
+    }
+    const wager = findOwnStake(row, rows, wagers);
+    if (wager === null) return null;
+    complete.push({ ...row, meta: { ...row.meta, wager } });
   }
-  const wager = wagers.get(meta?.gameId as string) ?? 0;
-  return { ...ledgerRow, meta: { ...meta, wager } };
+  return sumEarnedGold(complete, wallet.createdAt);
 }
 
 /** Changes nothing unless `apply` is set. */
@@ -63,24 +99,27 @@ export async function recomputeLifetimeGold(
     goldAfter: 0,
   };
 
-  for (const { userId, guildId, balance, createdAt, ...wallet } of wallets) {
+  for (const {
+    userId,
+    guildId,
+    balance,
+    createdAt = 0,
+    ...wallet
+  } of wallets) {
     const stored = (wallet.lifetimeEarned as number) ?? 0;
     const rows = await db
-      .collection("GoldTransactions")
-      .find({ guildId, userId, at: { $gte: createdAt ?? 0 } })
+      .collection<LedgerRow>("GoldTransactions")
+      .find({ guildId, userId, at: { $gte: createdAt } })
       .toArray();
-    const ledgerBalance = rows.reduce((sum, row) => sum + row.amount, 0);
-    const earned = sumEarnedGold(
-      rows.map((row) => withWager(row, wagers)),
-      createdAt ?? 0,
-    );
-    const known = ledgerBalance === balance;
+    const earned = recompute(rows, { balance, createdAt }, wagers);
     summary.goldBefore += stored;
-    summary.goldAfter += known ? earned : stored;
 
-    if (!known) {
+    if (earned === null) {
       summary.unverifiable++;
-    } else if (earned === stored) {
+      summary.goldAfter += stored;
+      continue;
+    }
+    if (earned === stored) {
       summary.alreadyRight++;
     } else if (!apply) {
       summary.corrected++;
@@ -89,9 +128,15 @@ export async function recomputeLifetimeGold(
         { userId, guildId, balance, lifetimeEarned: wallet.lifetimeEarned },
         { $set: { lifetimeEarned: earned } },
       );
-      if (matchedCount > 0) summary.corrected++;
-      else summary.changedMeanwhile++;
+      if (matchedCount === 0) {
+        const kept = await walletsCollection.findOne({ userId, guildId });
+        summary.changedMeanwhile++;
+        summary.goldAfter += (kept?.lifetimeEarned as number) ?? 0;
+        continue;
+      }
+      summary.corrected++;
     }
+    summary.goldAfter += earned;
   }
   return summary;
 }

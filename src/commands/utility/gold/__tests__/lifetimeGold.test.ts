@@ -1,5 +1,5 @@
 import type { Db } from "mongodb";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { collection, resetMongo } from "../../__tests__/support/walletMongo.ts";
 import { earnedGold } from "../lifetimeEarned.ts";
 import { recomputeLifetimeGold } from "../lifetimeRecompute.ts";
@@ -34,6 +34,7 @@ const lifetime = (userId: string) =>
     ?.lifetimeEarned;
 
 beforeEach(resetMongo);
+afterEach(() => vi.restoreAllMocks());
 
 describe("what counts as earned", () => {
   it("is income, never gold that was someone's already", () => {
@@ -43,7 +44,6 @@ describe("what counts as earned", () => {
       "deathroll_refund",
       "heist_refund",
       "ransom_refund",
-      "transfer_refund",
       "gift_received",
       "lupos_gift",
       "lupos_hoard_seed",
@@ -102,6 +102,47 @@ describe("the recompute", () => {
     expect(await recomputeLifetimeGold(db, true)).toMatchObject({
       corrected: 0,
       alreadyRight: 2,
+    });
+  });
+
+  it("takes a stake no history knows from what the wallet paid in", async () => {
+    member("winner", { balance: 27, lifetimeEarned: 27 }, [
+      { amount: 10, reason: "daily" },
+      { amount: -10, reason: "royale_wager", meta: { gameId: "r2" } },
+      { amount: 27, reason: "royale_pot", meta: { gameId: "r2" } },
+    ]);
+    expect(await recomputeLifetimeGold(db, true)).toMatchObject({
+      alreadyRight: 2,
+      unverifiable: 1,
+    });
+    expect(lifetime("winner")).toBe(27);
+  });
+
+  it("keeps the total of a wallet with a pot nothing explains", async () => {
+    member("host", { balance: 27, lifetimeEarned: 20 }, [
+      { amount: 10, reason: "daily" },
+      { amount: -10, reason: "royale_wager" },
+      { amount: 27, reason: "royale_pot", meta: { gameId: "r3" } },
+    ]);
+    expect(await recomputeLifetimeGold(db, true)).toMatchObject({
+      unverifiable: 2,
+    });
+    expect(lifetime("host")).toBe(20);
+  });
+
+  it("adds up what is stored when a wallet changed meanwhile", async () => {
+    vi.spyOn(collection("GoldWallets"), "updateOne").mockImplementationOnce(
+      async () => {
+        const [inflated] = collection("GoldWallets").documents;
+        inflated.lifetimeEarned += 5;
+        return { matchedCount: 0, upsertedCount: 0 };
+      },
+    );
+    expect(await recomputeLifetimeGold(db, true)).toMatchObject({
+      changedMeanwhile: 1,
+      corrected: 0,
+      goldBefore: 145 + 5 + 80,
+      goldAfter: 150 + 5 + 80,
     });
   });
 

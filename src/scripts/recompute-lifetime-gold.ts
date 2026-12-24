@@ -6,12 +6,13 @@
 // used to include refunds, gifts and the winner's own returned stake.
 //
 // What it cannot know:
-//   - The ledger is written best-effort, so rows can be missing. A wallet
-//     whose rows do not add up to its balance keeps its stored total.
+//   - Rows can be missing from the older part of the ledger. A wallet whose
+//     rows do not add up to its balance keeps its stored total.
 //   - Rows from before a wallet was created belong to an earlier wallet of
 //     the same member and are ignored.
-//   - A royale pot that names no wager is looked up in the royale history;
-//     one that is not there either counts whole.
+//   - A royale pot that names no wager is looked up in the royale history,
+//     then in what the same wallet paid into that game. When neither says,
+//     the wallet keeps its stored total.
 //
 // It prints totals only, never a member. Running it again changes nothing.
 //
