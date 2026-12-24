@@ -12,8 +12,10 @@ import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } 
 import express from "express";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { ChannelType, Collection, ReactionType } from "discord.js";
 import { createFakeDb } from "#root/services/__tests__/support/fakeMongo.ts";
 import {
+  BOT_ID,
   CHANNEL_ID,
   FOREIGN_CHANNEL_ID,
   GUILD_ID,
@@ -43,11 +45,9 @@ vi.mock("../../services/MongoService.ts", () => ({
 }));
 vi.mock("../../services/DmCampaignService.ts", () => ({ default: {} }));
 vi.mock("../../services/PrismService.ts", () => ({ default: {} }));
-vi.mock("../../commands/utility/commandUtils.ts", () => ({
+vi.mock("../../commands/utility/commandUtils.ts", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   getMongoDb: () => fakeDb,
-  getServerAgeYears: () => 1,
-  computeStartDate: () => ({ startDate: new Date(0), unixStartDate: 0 }),
-  formatTimePeriod: () => "the last 7 days",
 }));
 const luposGiveGold = vi.fn();
 const luposMugGold = vi.fn();
@@ -372,6 +372,44 @@ describe("agent action routes", () => {
   });
 });
 
+describe("POST /guild/react on a message that has the reaction", () => {
+  /** A thumbs up by these users; Discord names a hundred at a time. */
+  function thumbsUp(normal: string[], burst: string[] = []) {
+    const fetchUsers = async ({ type, limit = 100, after = "" }: { type?: ReactionType; limit?: number; after?: string } = {}) => {
+      const ids = (type === ReactionType.Super ? burst : normal).filter((id) => id > after).slice(0, limit);
+      return new Collection(ids.map((id) => [id, { id }]));
+    };
+    return {
+      emoji: { name: "👍", id: null },
+      count: normal.length + burst.length,
+      countDetails: { normal: normal.length, burst: burst.length },
+      users: { cache: new Collection(), fetch: fetchUsers },
+    };
+  }
+
+  let now = Date.now();
+  beforeEach(() => {
+    // Past the endpoint's two seconds between reactions.
+    now += 60_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+  });
+  const others = Array.from({ length: 130 }, (_, index) => String(100000000000000000n + BigInt(index)));
+
+  it.each([
+    ["after a hundred others", thumbsUp([...others, BOT_ID])],
+    ["with a super reaction", thumbsUp(others, [BOT_ID])],
+  ])("does not react again when it did %s (409)", async (_name, reaction) => {
+    const react = vi.fn();
+    const message = { id: MESSAGE_ID, reactions: { cache: new Collection([["0", reaction]]) }, react };
+    const scene = makeScene();
+    scene.channel.messages.fetch.mockResolvedValue(message as never);
+    useScene(scene);
+    const again = { channelId: CHANNEL_ID, messageId: MESSAGE_ID, emoji: "👍" };
+    expect(await call("POST", "/guild/react", again)).toEqual({ status: 409, body: { alreadyReacted: true } });
+    expect(react).not.toHaveBeenCalled();
+  });
+});
+
 describe("whole-guild stats routes with a requesterUserId", () => {
   const STAFF_ID = "200000000000000077";
 
@@ -388,18 +426,18 @@ describe("whole-guild stats routes with a requesterUserId", () => {
     return fakeDb.collection("Messages");
   }
 
-  /** The channelId condition of the first recorded aggregate $match. */
-  function matchedChannels(): unknown {
+  /** The $match of the first recorded aggregate. */
+  function matched() {
     const [pipeline] = messages().aggregatePipelines;
-    return (pipeline[0] as { $match: Record<string, unknown> }).$match.channelId;
+    return (pipeline[0] as { $match: Record<string, unknown> }).$match;
   }
 
   it("word frequencies never surface words from channels the requester cannot read", async () => {
     statsScene();
     const author = { id: STRANGER_ID, username: "someone" };
     messages().documents.push(
-      { guildId: GUILD_ID, channelId: CHANNEL_ID, author, content: "pizza pizza tonight", createdTimestamp: 5 },
-      { guildId: GUILD_ID, channelId: STAFF_ID, author, content: "banhammer banhammer", createdTimestamp: 5 },
+      { guildId: GUILD_ID, channelId: CHANNEL_ID, author, content: "pizza pizza tonight", createdTimestamp: Date.now() },
+      { guildId: GUILD_ID, channelId: STAFF_ID, author, content: "banhammer banhammer", createdTimestamp: Date.now() },
     );
     const path = `/guild/word-frequencies?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7`;
     const words = (result: { body: Record<string, unknown> }) =>
@@ -415,6 +453,31 @@ describe("whole-guild stats routes with a requesterUserId", () => {
     expect(words(await call("GET", path))).toContain("banhammer");
   });
 
+  it("counts a thread that left the cache for whoever can read its channel", async () => {
+    statsScene();
+    const threadIn = (parentId: string, id: string) => ({ id, parentId, type: ChannelType.PublicThread });
+    const written = { guildId: GUILD_ID, author: { id: STRANGER_ID }, createdTimestamp: Date.now() };
+    messages().documents.push(
+      { ...written, channelId: "81", channel: threadIn(CHANNEL_ID, "81"), content: "pizza" },
+      { ...written, channelId: "82", channel: threadIn(STAFF_ID, "82"), content: "banhammer" },
+    );
+    const path = `/guild/word-frequencies?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7`;
+    const { body } = await call("GET", `${path}&requesterUserId=${REQUESTER_ID}`);
+    expect(body).toMatchObject({ totalMessages: 1, words: [{ text: "pizza", value: 1 }] });
+  });
+
+  it.each(["", `&requesterUserId=${REQUESTER_ID}`])("counts nothing saved in a thread after it was deleted (%s)", async (asked) => {
+    statsScene();
+    const thread = { id: "81", parentId: CHANNEL_ID, type: ChannelType.PublicThread };
+    const written = { guildId: GUILD_ID, author: { id: STRANGER_ID }, createdTimestamp: Date.now(), content: "pizza" };
+    messages().documents.push({ ...written, channelId: "81", channel: thread });
+    const path = `/guild/word-frequencies?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7${asked}`;
+    expect((await call("GET", path)).body.totalMessages).toBe(1);
+
+    fakeDb.collection("DeletedThreads").documents.push({ _id: "81", guildId: GUILD_ID });
+    expect((await call("GET", path)).body.totalMessages).toBe(0);
+  });
+
   it.each([
     ["leaderboard", `/guild/leaderboard?guildId=${GUILD_ID}&days=7`],
     ["heatmap", `/guild/heatmap?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7`],
@@ -424,13 +487,15 @@ describe("whole-guild stats routes with a requesterUserId", () => {
     statsScene();
     const scoped = await call("GET", `${path}&requesterUserId=${REQUESTER_ID}`);
     expect(scoped.status).toBe(200);
-    const condition = matchedChannels() as { $in: string[] };
-    expect(condition.$in).toContain(CHANNEL_ID);
-    expect(condition.$in).not.toContain(STAFF_ID);
+    const [cached, archivedThreads] = matched().$or as Record<string, unknown>[];
+    expect(cached).toEqual({ channelId: { $in: [CHANNEL_ID] } });
+    expect(JSON.stringify(archivedThreads)).toContain(CHANNEL_ID);
+    expect(JSON.stringify(archivedThreads)).not.toContain(STAFF_ID);
 
     fakeDb.reset();
     expect((await call("GET", path)).status).toBe(200);
-    expect(matchedChannels()).toBeUndefined();
+    expect(matched()).not.toHaveProperty("$or");
+    expect(matched()).not.toHaveProperty("channelId");
   });
 
   it.each([
@@ -446,7 +511,7 @@ describe("whole-guild stats routes with a requesterUserId", () => {
 
     const readable = await call("GET", `${path}&channelId=${CHANNEL_ID}&requesterUserId=${REQUESTER_ID}`);
     expect(readable.status).toBe(200);
-    expect(matchedChannels()).toBe(CHANNEL_ID);
+    expect(matched().channelId).toBe(CHANNEL_ID);
   });
 
   it("404s a requester who is not a member of the guild", async () => {

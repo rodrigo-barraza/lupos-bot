@@ -57,6 +57,8 @@ function matchesCondition(value: unknown, condition: unknown): boolean {
         return !(operand as unknown[]).some((item) => isEqual(value, item));
       case "$not":
         return !matchesCondition(value, operand);
+      case "$exists":
+        return (value !== undefined) === operand;
       case "$type":
         return operand === "string" ? typeof value === "string" : present;
       default:
@@ -76,8 +78,23 @@ function valueAt(document: Document, path: string): unknown {
     );
 }
 
+/** The value of an aggregation expression: "$path"s, literals, $and, $in and $not. */
+function evaluate(document: Document, expression: unknown): unknown {
+  if (typeof expression === "string" && expression.startsWith("$")) {
+    return valueAt(document, expression.slice(1));
+  }
+  if (!isOperatorObject(expression)) return expression;
+  const [[operator, operands]] = Object.entries(expression) as [string, unknown[]][];
+  const values = operands.map((operand) => evaluate(document, operand));
+  if (operator === "$and") return values.every(Boolean);
+  if (operator === "$in") return (values[1] as unknown[]).includes(values[0]);
+  if (operator === "$not") return !values[0];
+  throw new Error(`fakeMongo: unsupported expression ${operator}`);
+}
+
 export function matches(document: Document, filter: Filter): boolean {
   return Object.entries(filter).every(([key, condition]) => {
+    if (key === "$expr") return Boolean(evaluate(document, condition));
     if (key === "$or") {
       return (condition as Filter[]).some((branch) => matches(document, branch));
     }
@@ -151,6 +168,21 @@ export class FakeCollection {
 
   async countDocuments(filter: Filter = {}) {
     return this.documents.filter((document) => matches(document, filter)).length;
+  }
+
+  async estimatedDocumentCount() {
+    return this.documents.length;
+  }
+
+  async deleteOne(filter: Filter) {
+    const index = this.documents.findIndex((document) => matches(document, filter));
+    if (index >= 0) this.documents.splice(index, 1);
+    return { deletedCount: index >= 0 ? 1 : 0 };
+  }
+
+  async distinct(path: string, filter: Filter = {}) {
+    const found = this.documents.filter((document) => matches(document, filter));
+    return [...new Set(found.map((document) => valueAt(document, path)))];
   }
 
   async findOne(filter: Filter) {

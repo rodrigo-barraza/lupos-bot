@@ -46,11 +46,14 @@ RUN --mount=type=ssh \
 # ── Stage 4: Runtime ──────────────────────────────────────────
 FROM node:26-slim
 
-# Chromium (Playwright), FFmpeg (voice/audio), wget (healthcheck)
+# Chromium (Playwright), FFmpeg (voice/audio), wget (healthcheck). The Noto
+# fonts draw what members write in other scripts in the word cloud.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     chromium \
     ffmpeg \
     fonts-liberation \
+    fonts-noto-core \
+    fonts-noto-cjk \
     ca-certificates \
     wget \
     && rm -rf /var/lib/apt/lists/*

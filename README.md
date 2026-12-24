@@ -34,7 +34,7 @@ lupos-bot/
 │   ├── event-driven/       # Reaction-triggered event handlers
 │   └── scheduled/          # Cron jobs (birthdays, roles, server icon, random tags, timeouts)
 ├── routes/                 # Express REST routes (guild API)
-├── scripts/                # Migration and backfill scripts (media archive)
+├── scripts/                # Migration, backfill and clean-up scripts
 ├── services/               # Core business logic (23 services)
 │   └── WebHookService/     # Webhook event handlers
 ├── tests/                  # Vitest test suites
@@ -80,10 +80,10 @@ lupos-bot/
 | `/shock` | Shock another user |
 | `/roll` | Simple dice roll |
 | `/guesswho` | Guess who game with leaderboard |
-| `/wordcloud` | Generate word cloud from channel history |
-| `/heatmap` | Generate activity heatmap visualization |
-| `/leaderboard` | Message leaderboard for the server |
-| `/mentions` | See who mentions you the most |
+| `/wordcloud` | Word cloud of what a member writes in the public channels |
+| `/heatmap` | When a member writes in the public channels, by half hour and by month |
+| `/leaderboard` | Who writes most in the public channels |
+| `/mentions` | Who mentions a member the most in the public channels |
 
 ## Prerequisites
 

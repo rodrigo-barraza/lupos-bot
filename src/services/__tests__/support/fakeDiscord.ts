@@ -92,6 +92,8 @@ export interface FakeChannelOptions {
   messages?: FakeMessage[];
   /** For threads: permissions come from this parent, like discord.js. */
   parent?: FakeChannel;
+  /** Marked age-restricted. */
+  nsfw?: boolean;
   threadMemberIds?: string[];
 }
 
@@ -108,7 +110,10 @@ export function makeChannel(options: FakeChannelOptions = {}) {
     type,
     guildId,
     parentId: options.parentId ?? options.parent?.id ?? null,
+    parent: (options.parent ?? null) as unknown,
+    nsfw: options.nsfw ?? false,
     grants: options.grants ?? {},
+    isDMBased: () => false,
     isThread: () => THREAD_TYPES.includes(type),
     isTextBased: () => !NON_TEXT_TYPES.includes(type),
     isSendable: () => !NON_TEXT_TYPES.includes(type),
@@ -182,7 +187,7 @@ export function makeGuild(options: FakeGuildOptions = {}) {
   const members = new Map((options.members ?? []).map((m) => [m.id, m]));
   const me = options.me === undefined ? makeMember({ id: BOT_ID, username: "Lupos" }) : options.me;
   if (me) members.set(me.id, me);
-  return {
+  const guild = {
     id,
     name: "Test Guild",
     roles: { everyone: { id } },
@@ -206,6 +211,8 @@ export function makeGuild(options: FakeGuildOptions = {}) {
       fetchMe: vi.fn(async () => me),
     },
   };
+  for (const channel of channels.values()) Object.assign(channel, { guild });
+  return guild;
 }
 
 export type FakeGuild = ReturnType<typeof makeGuild>;

@@ -14,8 +14,6 @@ import type {
   User,
   Presence,
   VoiceState,
-  MessageReaction,
-  PartialMessageReaction,
   PartialMessage,
   Interaction,
   ChatInputCommandInteraction,
@@ -131,6 +129,7 @@ import BoundedMap from "#root/utilities/BoundedMap.ts";
 import { commandFor, isMessageCommand } from "#root/commands/types.ts";
 import type { RegisteredCommand } from "#root/commands/types.ts";
 import ReactionHighlights from "#root/services/discord/ReactionHighlights.ts";
+import DeletedThreadWatch from "#root/services/discord/DeletedThreadWatch.ts";
 import PresenceTracker from "#root/services/discord/PresenceTracker.ts";
 import { deleteIfLaugh } from "#root/services/discord/LaughOnlyMessages.ts";
 import LaughOnlyAutoMod from "#root/services/discord/LaughOnlyAutoMod.ts";
@@ -1749,25 +1748,6 @@ async function luposOnMessageDelete(
   return DeletedMessageLogger.handleMessageDelete(client, mongo, message);
 }
 
-// ── Delegated to ReactionHighlights ─────────────────────────────
-async function luposOnReactionCreateQueue(
-  client: Client,
-  mongo: import("mongodb").MongoClient,
-  reaction: MessageReaction | PartialMessageReaction,
-  user: User,
-) {
-  return ReactionHighlights.handleReactionCreate(client, mongo, reaction, user);
-}
-
-async function luposOnReactionRemoveQueue(
-  client: Client,
-  mongo: import("mongodb").MongoClient,
-  reaction: MessageReaction | PartialMessageReaction,
-  user: User,
-) {
-  return ReactionHighlights.handleReactionRemove(client, mongo, reaction, user);
-}
-
 // Whenever a new member joins the server
 async function luposOnGuildMemberAdd(
   client: Client,
@@ -2142,8 +2122,8 @@ const DiscordService = {
       ["onEventAutoModerationActionExecution", LaughOnlyAutoMod.onExecution],
     ];
     const interactionEvents: [string, ...unknown[]][] = [
-      ["onEventMessageReactionAdd", mongo, luposOnReactionCreateQueue],
-      ["onEventMessageReactionRemove", mongo, luposOnReactionRemoveQueue],
+      ["onEventsOf", mongo, ReactionHighlights],
+      ["onEventsOf", mongo, DeletedThreadWatch],
       ["onEventInteractionCreate", mongo, luposOnInteractionCreate],
       ["onEventMessageDelete", mongo, luposOnMessageDelete],
       ["onEventPresenceUpdate", luposOnPresenceUpdate],

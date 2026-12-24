@@ -9,14 +9,9 @@ import {
   resolvePeriod,
   getMedal,
 } from "./commandUtils.ts";
-import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
-
-interface MentionerEntry {
-  _id: string;
-  username: string;
-  avatar: string;
-  count: number;
-}
+import { COUNTED_MESSAGES } from "#root/constants/QueryFilters.ts";
+import { scopeStatsToEveryone } from "#root/services/discord/ChannelVisibility.ts";
+import { countMentioners } from "#root/services/discord/MessageStats.ts";
 
 export default {
   data: addTimePeriodOptions(
@@ -32,7 +27,7 @@ export default {
   ).addChannelOption((option) =>
     option
       .setName("channel")
-      .setDescription("Channel to check (default: all channels)")
+      .setDescription("Channel to check (default: all public channels)")
       .setRequired(false),
   ),
 
@@ -49,84 +44,25 @@ export default {
     const now = new Date();
     const { startDate, unixStartDate, label } = resolvePeriod(interaction);
 
-    // Build match query
-    const match: Record<string, unknown> = {
-      ...EXCLUDE_SOFT_DELETED,
-      createdTimestamp: { $gte: unixStartDate },
-      guildId: interaction.guildId,
-      "mentions.users": {
-        $elemMatch: { id: targetUser.id },
-      },
-    };
-
-    if (channel) {
-      match.channelId = channel.id;
+    const scope = await scopeStatsToEveryone(interaction, channel?.id);
+    if (!scope.allowed) {
+      await interaction.editReply({ content: scope.error });
+      return;
     }
 
-    // Use aggregation pipeline
-    const [result] = await messagesCollection
-      .aggregate([
+    const { mentioners, totalMentions, averagePerMentioner } =
+      await countMentioners(
+        messagesCollection,
         {
-          $match: match,
+          ...COUNTED_MESSAGES,
+          createdTimestamp: { $gte: unixStartDate },
+          guildId: interaction.guildId,
+          ...scope.filter,
         },
-        {
-          $facet: {
-            // Get top mentioners (non-bots only)
-            topMentioners: [
-              {
-                $match: {
-                  "author.bot": { $ne: true },
-                  "author.id": { $ne: targetUser.id }, // Exclude self-mentions
-                },
-              },
-              {
-                $group: {
-                  _id: "$author.id",
-                  username: { $first: "$author.username" },
-                  avatar: { $first: "$author.defaultAvatarURL" },
-                  count: { $sum: 1 },
-                },
-              },
-              {
-                $sort: { count: -1 },
-              },
-              {
-                $limit: 5,
-              },
-            ],
-            // Get total statistics
-            stats: [
-              {
-                $match: {
-                  "author.bot": { $ne: true },
-                },
-              },
-              {
-                $group: {
-                  _id: null,
-                  totalMentions: { $sum: 1 },
-                  uniqueMentioners: { $addToSet: "$author.id" },
-                },
-              },
-              {
-                $project: {
-                  totalMentions: 1,
-                  uniqueMentioners: { $size: "$uniqueMentioners" },
-                },
-              },
-            ],
-          },
-        },
-      ])
-      .toArray();
+        targetUser.id,
+      );
 
-    const topMentioners = (result?.topMentioners || []) as MentionerEntry[];
-    const stats = (result?.stats[0] || {
-      totalMentions: 0,
-      uniqueMentioners: 0,
-    }) as { totalMentions: number; uniqueMentioners: number };
-
-    const description = `**User:** ${targetUser.toString()}\n**Time Period:** ${label}\n**Channel:** ${channel ? channel.toString() : "All Channels"}\n**Total Mentions:** ${stats.totalMentions}\n\n`;
+    const description = `**User:** ${targetUser.toString()}\n**Time Period:** ${label}\n**Channel:** ${channel ? channel.toString() : "All public channels"}\n**Total Mentions:** ${totalMentions}\n*A reply that pings them counts as a mention.*\n\n`;
 
     // Create embed
     const embed = new EmbedBuilder()
@@ -144,19 +80,18 @@ export default {
     }
 
     // Add leaderboard fields
-    if (topMentioners.length === 0) {
+    if (mentioners.length === 0) {
       embed.addFields({
         name: "No Mentions",
         value: `No one has mentioned ${targetUser.username} in the specified time period.`,
       });
     } else {
-      const leaderboardText = topMentioners
+      const leaderboardText = mentioners
+        .slice(0, 5)
         .map((user, index) => {
           const medal = getMedal(index);
-          const percentage = ((user.count / stats.totalMentions) * 100).toFixed(
-            1,
-          );
-          return `${medal} **${index + 1}.** ${user.username} - **${user.count}** mentions (${percentage}%)`;
+          const percentage = ((user.count / totalMentions) * 100).toFixed(1);
+          return `${medal} **${index + 1}.** ${user.username} - **${user.count}** ${user.count === 1 ? "mention" : "mentions"} (${percentage}%)`;
         })
         .join("\n");
 
@@ -167,7 +102,7 @@ export default {
 
       embed.addFields({
         name: "📈 Statistics",
-        value: `**Unique Mentioners:** ${stats.uniqueMentioners}\n**Average Mentions per User:** ${(stats.totalMentions / stats.uniqueMentioners).toFixed(1)}`,
+        value: `**Unique Mentioners:** ${mentioners.length}\n**Average Mentions per User:** ${averagePerMentioner.toFixed(1)}`,
       });
     }
 

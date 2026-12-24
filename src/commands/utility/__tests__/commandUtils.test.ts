@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
-  getServerAgeYears,
   computeStartDate,
   formatTimePeriod,
   getMedal,
@@ -21,21 +20,6 @@ import type {
 } from "discord.js";
 
 describe("commandUtils", () => {
-  describe("getServerAgeYears", () => {
-    it("computes whole years from the guild creation timestamp", () => {
-      const threeYearsAgo = Date.now() - 3 * 365 * 24 * 60 * 60 * 1000 - 1000;
-      expect(
-        getServerAgeYears({ createdTimestamp: threeYearsAgo } as Guild),
-      ).toBe(3);
-    });
-
-    it("returns 0 for a brand-new server", () => {
-      expect(getServerAgeYears({ createdTimestamp: Date.now() } as Guild)).toBe(
-        0,
-      );
-    });
-  });
-
   describe("computeStartDate", () => {
     beforeEach(() => {
       vi.useFakeTimers();
@@ -51,6 +35,13 @@ describe("commandUtils", () => {
       expect(startDate.getFullYear()).toBe(2025);
       expect(startDate.getMonth()).toBe(4); // May
       expect(startDate.getDate()).toBe(12);
+    });
+
+    it("ends on the last day of a month too short for today's date", () => {
+      vi.setSystemTime(new Date(2026, 2, 31, 12)); // 31 March
+      const { startDate } = computeStartDate(0, 1, 0);
+      expect(startDate.getMonth()).toBe(1); // February, not 3 March
+      expect(startDate.getDate()).toBe(28);
     });
 
     it("returns a matching unix timestamp", () => {
@@ -138,17 +129,20 @@ describe("commandUtils", () => {
       expect(period.unixStartDate).toBe(Math.floor(period.startDate.getTime()));
     });
 
-    it("defaults to server lifetime + 1 year when all options are zero", () => {
-      const threeYearsAgo = Date.now() - 3.5 * 365 * 24 * 60 * 60 * 1000;
-      const period = resolvePeriod(fakeInteraction({}, threeYearsAgo));
-      expect(period.years).toBe(4); // 3 whole years + 1
+    it("defaults to the server's lifetime, from the day it was created", () => {
+      const created = Date.now() - 3.5 * 365 * 24 * 60 * 60 * 1000;
+      const period = resolvePeriod(fakeInteraction({}, created));
+      expect(period.unixStartDate).toBe(created);
+      expect(period.isLifetime).toBe(true);
       expect(period.label).toBe("Server lifetime (default)");
     });
 
-    it("does not collapse to a zero-length window for young servers", () => {
-      const period = resolvePeriod(fakeInteraction({}, Date.now()));
-      expect(period.years).toBe(1);
-      expect(period.unixStartDate).toBeLessThan(Date.now());
+    it("never starts before the server existed", () => {
+      const created = Date.now() - 24 * 60 * 60 * 1000;
+      const period = resolvePeriod(fakeInteraction({ years: 5 }, created));
+      expect(period.unixStartDate).toBe(created);
+      expect(period.isLifetime).toBe(false);
+      expect(period.label).toBe("Last 5 years");
     });
 
     it("falls back to 1 year outside a guild", () => {

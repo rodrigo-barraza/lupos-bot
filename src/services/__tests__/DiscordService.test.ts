@@ -87,6 +87,12 @@ vi.mock("../AccountGuardService", () => ({
   kickIfForbiddenCombo: vi.fn(),
   purgeByAccountAge: vi.fn(),
 }));
+vi.mock("../discord/ReactionHighlights", () => ({
+  default: {},
+}));
+vi.mock("../discord/DeletedThreadWatch", () => ({
+  default: {},
+}));
 
 // ── Jobs ─────────────────────────────────────────────────────────────────────
 vi.mock("../../jobs/scheduled/BirthdayJob", () => ({

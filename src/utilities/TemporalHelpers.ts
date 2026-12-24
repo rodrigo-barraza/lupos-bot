@@ -9,7 +9,7 @@ import { MILLISECONDS_PER_DAY } from "@rodrigo-barraza/utilities-library";
 // With:      import { TemporalHelpers } from "#root/utilities/TemporalHelpers.ts"
 // ============================================================
 
-const TIMEZONE = "America/Los_Angeles";
+export const TIMEZONE = "America/Los_Angeles";
 
 const rtf = new Intl.RelativeTimeFormat("en", { numeric: "auto" });
 

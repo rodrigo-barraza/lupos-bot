@@ -3,119 +3,31 @@ import type {
   ChatInputCommandInteraction,
   SlashCommandUserOption,
 } from "discord.js";
-import type { WithId, Document } from "mongodb";
 import {
   getMongoDb,
   addTimePeriodOptions,
   resolvePeriod,
-  renderHtmlToPng,
+  tryRenderHtmlToPng,
 } from "./commandUtils.ts";
-import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
+import { COUNTED_MESSAGES } from "#root/constants/QueryFilters.ts";
+import { scopeStatsToEveryone } from "#root/services/discord/ChannelVisibility.ts";
+import { countMessages } from "#root/services/discord/MessageStats.ts";
+import { WordCounter } from "#root/utilities/WordCounter.ts";
+import type { WordFrequency } from "#root/utilities/WordCounter.ts";
 
-interface WordFrequency {
-  text: string;
-  value: number;
-}
+const WIDTH = 1200;
+const HEIGHT = 800;
+const SMALLEST_WORD = 16;
+const LARGEST_WORD = 100;
 
-// Common stop words to filter out
-const STOP_WORDS = new Set([
-  "the",
-  "be",
-  "to",
-  "of",
-  "and",
-  "a",
-  "in",
-  "that",
-  "have",
-  "i",
-  "it",
-  "for",
-  "not",
-  "on",
-  "with",
-  "he",
-  "as",
-  "you",
-  "do",
-  "at",
-  "this",
-  "but",
-  "his",
-  "by",
-  "from",
-  "they",
-  "we",
-  "say",
-  "her",
-  "she",
-  "or",
-  "an",
-  "will",
-  "my",
-  "one",
-  "all",
-  "would",
-  "there",
-  "their",
-  "what",
-  "so",
-  "up",
-  "out",
-  "if",
-  "about",
-  "who",
-  "get",
-  "which",
-  "go",
-  "me",
-  "when",
-  "make",
-  "can",
-  "like",
-  "time",
-  "no",
-  "just",
-  "him",
-  "know",
-  "take",
-  "into",
-  "year",
-  "your",
-  "some",
-  "could",
-  "them",
-  "than",
-  "then",
-  "now",
-  "only",
-  "its",
-  "also",
-  "back",
-  "after",
-  "use",
-  "how",
-  "our",
-  "even",
-  "want",
-  "any",
-  "these",
-  "give",
-  "most",
-  "us",
-  "is",
-  "was",
-  "are",
-  "been",
-  "has",
-  "had",
-  "were",
-  "did",
-  "am",
-  "im",
-  "youre",
-  "dont",
-]);
+/** Fewer different words than this are named in text, not drawn. */
+const MIN_PICTURE_WORDS = 10;
+
+// The fonts the container has (Dockerfile: fonts-liberation, and fonts-noto
+// for the scripts it lacks), then the ones of the same widths elsewhere.
+// Words are measured and drawn with them, or they would overlap.
+const FONT =
+  "'Liberation Sans', 'Noto Sans', 'Noto Sans CJK JP', Arial, sans-serif";
 
 export default {
   data: addTimePeriodOptions(
@@ -139,7 +51,7 @@ export default {
     const user = interaction.options.getUser("user");
     const limit = 150;
 
-    const { startDate, unixStartDate, label } = resolvePeriod(interaction);
+    const { startDate, unixStartDate } = resolvePeriod(interaction);
     const endDate = new Date();
 
     const formattedStartDate = startDate.toLocaleDateString("en-US", {
@@ -153,139 +65,95 @@ export default {
       year: "numeric",
     });
 
-    // Fetch all messages from the user in this guild
-    const messages = await messagesCollection
-      .find({
-        ...EXCLUDE_SOFT_DELETED,
+    const scope = await scopeStatsToEveryone(interaction);
+    if (!scope.allowed) {
+      await interaction.editReply({ content: scope.error });
+      return;
+    }
+
+    // Streamed, text only: a member's whole history in memory at once can
+    // be more than the bot has.
+    const messages = messagesCollection.find(
+      {
+        ...COUNTED_MESSAGES,
         guildId: interaction.guildId,
         "author.id": user!.id,
         createdTimestamp: { $gte: unixStartDate },
-      })
-      .toArray();
-
-    if (messages.length === 0) {
-      await interaction.editReply({
-        content: `No messages found for ${user!.username} in the specified time period.`,
-      });
-      return;
-    }
-
-    // Process words
-    const wordFrequency = processWords(
-      messages,
-      limit,
-      interaction.client.user.id,
+        ...scope.filter,
+      },
+      { projection: { _id: 0, content: 1 } },
     );
+    const counter = new WordCounter(interaction.client.user.id);
+    for await (const message of messages) counter.add(message.content);
 
-    if (wordFrequency.length === 0) {
+    const words = counter.top(limit);
+    if (words.length === 0) {
       await interaction.editReply({
-        content: `No valid words found for <@${user!.id}>.`,
+        content: `No words found for ${user!.username} in the specified time period.`,
       });
       return;
     }
 
-    // Generate word cloud image
-    const imageBuffer = await generateWordCloudImage(wordFrequency);
+    const picture =
+      words.length < MIN_PICTURE_WORDS
+        ? null
+        : await tryRenderHtmlToPng(generateWordCloudHTML(sizeWords(words)), {
+            width: WIDTH,
+            height: HEIGHT,
+            drawnSelector: "#wordcloud text",
+          });
 
-    // Create attachment
-    const attachment = new AttachmentBuilder(imageBuffer, {
+    const summary = `**Word Cloud for <@${user!.id}>**\nBased on ${countMessages(counter.messages)} from ${formattedStartDate} to ${formattedEndDate}`;
+    if (!picture) {
+      await interaction.editReply({
+        content: `${summary}\n${listWords(words)}`,
+      });
+      return;
+    }
+
+    const attachment = new AttachmentBuilder(picture, {
       name: `wordcloud-${user!.username}.png`,
     });
-
-    await interaction.editReply({
-      content: `**Word Cloud for <@${user!.id}>**\nBased on ${messages.length} messages from the ${label} (From ${formattedStartDate} to ${formattedEndDate})`,
-      files: [attachment],
-    });
+    await interaction.editReply({ content: summary, files: [attachment] });
   },
 };
 
-// Process messages to extract word frequencies
-function processWords(
-  messages: WithId<Document>[],
-  resultLimit: number,
-  botUserIdentifier?: string,
-): WordFrequency[] {
-  const wordFrequencyMap: Record<string, number> = {};
-
-  for (const message of messages) {
-    if (!message.content) continue;
-
-    const trimmedMessageContent = message.content.trim();
-    if (!trimmedMessageContent) continue;
-
-    // Skip commands starting with typical prefix characters
-    if (/^[!/.?$#\-+=~]/.test(trimmedMessageContent)) continue;
-
-    // Skip messages mentioning the bot directly
-    if (
-      botUserIdentifier &&
-      (trimmedMessageContent.includes(`<@${botUserIdentifier}>`) ||
-        trimmedMessageContent.includes(`<@!${botUserIdentifier}>`))
-    ) {
-      continue;
-    }
-
-    // Skip messages starting with command verbs
-    if (
-      /^(draw|redraw|paint|generate|image|play)\b/i.test(trimmedMessageContent)
-    )
-      continue;
-
-    // Skip messages containing common command keywords or style prompt patterns
-    if (
-      /\b(draw|redraw|photorealistic|hyper-realistic|hyperrealistic|aspect ratio|aspect-ratio)\b/i.test(
-        trimmedMessageContent,
-      )
-    ) {
-      continue;
-    }
-
-    // Remove URLs, mentions, emojis, and special characters
-    const cleanedMessageContent = message.content
-      .replace(/https?:\/\/\S+/g, "") // Remove URLs
-      .replace(/<@!?\d+>/g, "") // Remove user mentions
-      .replace(/<#\d+>/g, "") // Remove channel mentions
-      .replace(/<@&\d+>/g, "") // Remove role mentions
-      .replace(/<a?:\w+:\d+>/g, "") // Remove custom emojis
-      .replace(/[^\w\s'-]/g, " ") // Remove punctuation except hyphens and apostrophes
-      .toLowerCase();
-
-    const extractedWords = cleanedMessageContent
-      .split(/\s+/)
-      .filter((wordText: string) => {
-        const trimmedWord = wordText.trim();
-        return (
-          trimmedWord.length > 2 && // At least 3 characters
-          !STOP_WORDS.has(trimmedWord) &&
-          !/^\d+$/.test(trimmedWord) && // Not just numbers
-          /[a-z]/.test(trimmedWord)
-        ); // Contains at least one letter
-      });
-
-    for (const wordText of extractedWords) {
-      const trimmedWord = wordText.trim();
-      wordFrequencyMap[trimmedWord] = (wordFrequencyMap[trimmedWord] || 0) + 1;
-    }
-  }
-
-  // Convert to array and sort
-  return Object.entries(wordFrequencyMap)
-    .map(([text, value]: [string, number]) => ({ text, value }))
-    .sort(
-      (firstItem: WordFrequency, secondItem: WordFrequency) =>
-        secondItem.value - firstItem.value,
-    )
-    .slice(0, resultLimit);
+/** The most used words as a line of text, for when there is no picture. */
+function listWords(words: WordFrequency[]): string {
+  return words
+    .filter((word) => word.text.length <= 40)
+    .slice(0, 20)
+    .map((word) => `${word.text} ×${word.value}`)
+    .join(", ");
 }
 
-// Generate word cloud image using the shared Playwright pipeline
-async function generateWordCloudImage(words: WordFrequency[]) {
-  const html = generateWordCloudHTML(words);
-  return renderHtmlToPng(html, { width: 1200, height: 800 });
+/**
+ * A font size per word, by the logarithm of its count. Words that were all
+ * used equally often share one middle size, smaller the more there are, so
+ * that they still fit: d3-cloud leaves out what does not.
+ */
+export function sizeWords(
+  words: WordFrequency[],
+): (WordFrequency & { size: number })[] {
+  const counts = words.map((word) => word.value);
+  const least = Math.log(Math.min(...counts));
+  const range = Math.log(Math.max(...counts)) - least;
+  if (range === 0) {
+    const letters = words.reduce((sum, word) => sum + word.text.length, 0);
+    const fitting = Math.sqrt((WIDTH * HEIGHT * 0.4) / (letters * 0.6));
+    const size = Math.min((SMALLEST_WORD + LARGEST_WORD) / 2, fitting);
+    return words.map((word) => ({ ...word, size }));
+  }
+  return words.map((word) => ({
+    ...word,
+    size:
+      SMALLEST_WORD +
+      ((LARGEST_WORD - SMALLEST_WORD) * (Math.log(word.value) - least)) / range,
+  }));
 }
 
 // Generate HTML with word cloud using d3-cloud
-function generateWordCloudHTML(words: WordFrequency[]) {
+function generateWordCloudHTML(words: ReturnType<typeof sizeWords>) {
   const wordsJson = JSON.stringify(words);
 
   return `
@@ -301,8 +169,8 @@ function generateWordCloudHTML(words: WordFrequency[]) {
             font-family: Arial, sans-serif;
         }
         #wordcloud {
-            width: 1200px;
-            height: 800px;
+            width: ${WIDTH}px;
+            height: ${HEIGHT}px;
         }
     </style>
 </head>
@@ -312,33 +180,18 @@ function generateWordCloudHTML(words: WordFrequency[]) {
     <script src="https://cdn.jsdelivr.net/npm/d3-cloud@1.2.5/build/d3.layout.cloud.min.js"></script>
     <script>
         const words = ${wordsJson};
-        const width = 1200;
-        const height = 800;
+        const width = ${WIDTH};
+        const height = ${HEIGHT};
+        const font = ${JSON.stringify(FONT)};
         const colors = ['#5865F2', '#57F287', '#FEE75C', '#EB459E', '#ED4245', '#3BA55C', '#FFA500', '#1ABC9C', '#9B59B6', '#3498DB'];
-
-        // Calculate font scale
-        const minFreq = Math.min(...words.map(w => w.value));
-        const maxFreq = Math.max(...words.map(w => w.value));
-        
-        const fontScale = (value) => {
-            const minSize = 16;
-            const maxSize = 100;
-            const logMin = Math.log(minFreq);
-            const logMax = Math.log(maxFreq);
-            const scale = (Math.log(value) - logMin) / (logMax - logMin);
-            return minSize + (maxSize - minSize) * scale;
-        };
 
         const layout = d3.layout.cloud()
             .size([width, height])
-            .words(words.map(d => ({ 
-                text: d.text, 
-                size: fontScale(d.value),
-                value: d.value 
-            })))
+            .words(words)
             .padding(6)
             .rotate(() => (Math.random() * 20) - 10)
-            .font('Impact')
+            .font(font)
+            .fontWeight('bold')
             .fontSize(d => d.size)
             .random(() => 0.5)
             .on('end', draw);
@@ -355,7 +208,7 @@ function generateWordCloudHTML(words: WordFrequency[]) {
                 .data(words)
                 .enter().append('text')
                 .style('font-size', d => d.size + 'px')
-                .style('font-family', 'Impact, Arial Black, sans-serif')
+                .style('font-family', font)
                 .style('font-weight', 'bold')
                 .style('fill', (d, i) => colors[i % colors.length])
                 .attr('text-anchor', 'middle')
