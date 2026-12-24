@@ -265,6 +265,18 @@ describe("runAgentTurn — a follow-up deleted after he acted", () => {
     expect(handedBack).toEqual([SECOND]);
   });
 
+  it("posts nothing when all he made was a recording for the deleted one", async () => {
+    const { response } = await turnOf([
+      START,
+      ...uses("react_to_discord_message"),
+      joins(FIRST, "before_end"),
+      ...uses("generate_audio", recording),
+      deletes(FIRST),
+      { type: "done", ...recording },
+    ]);
+    expect(response).toBeNull();
+  });
+
   it("holds to the same rule when he had started over before he acted", async () => {
     const { response, runs, handedBack } = await turnOf(
       [START, joins(FIRST, "iteration_start"), deletes(FIRST)],

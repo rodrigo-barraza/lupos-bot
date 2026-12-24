@@ -42,13 +42,15 @@ type Outcome = Pick<
   "text" | "images" | "toolCalls" | "toolResults" | "audioRef"
 >;
 
-/** What the events come to, or null when they hold nothing to post. */
+const holdsSomething = (outcome: Outcome): boolean =>
+  !!outcome.text || carriesMedia(outcome);
+
+/** What the events come to, or null when nothing was finished. */
 function outcomeOf(events: PrismSseEvent[]): Outcome | null {
   try {
-    const turn = aggregateAgentEvents(events);
-    const { text, images, toolCalls, toolResults, audioRef } = turn;
-    const outcome = { text, images, toolCalls, toolResults, audioRef };
-    return text || carriesMedia(turn) ? outcome : null;
+    const { text, images, toolCalls, toolResults, audioRef } =
+      aggregateAgentEvents(events);
+    return { text, images, toolCalls, toolResults, audioRef };
   } catch {
     // It broke off with nothing finished.
     return null;
@@ -74,7 +76,7 @@ function responseFrom(
   if (audioRef && hasRecording(response, audioRef)) {
     if (!hasRecording(outcome, audioRef)) outcome.audioRef = null;
   }
-  return { ...response, ...outcome };
+  return holdsSomething(outcome) ? { ...response, ...outcome } : null;
 }
 
 /**
