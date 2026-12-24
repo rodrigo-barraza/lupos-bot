@@ -17,7 +17,7 @@ import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
  * it withholds content (no MessageContent intent), so an edit or re-save
  * must not write those empties over what the archive already holds.
  */
-const CONTENT_FIELDS = [
+export const CONTENT_FIELDS = [
   "content",
   "cleanContent",
   "embeds",

@@ -129,6 +129,12 @@ interface ArchivedMediaHolder {
   }[];
 }
 
+/** Discord signs the address of a file anew each time it hands it out. */
+function withoutSignature(url: string): string {
+  const isDiscordFile = /^https:\/\/(cdn\.discordapp\.com|media\.discordapp\.net)\//.test(url);
+  return isDiscordFile ? url.split("?")[0] : url;
+}
+
 function rewriteHolderUrls(
   holder: ArchivedMediaHolder,
   rewrite: (url: string) => string,
@@ -398,13 +404,18 @@ const MediaArchivalService = {
    * Rewrite ephemeral Discord CDN URLs in a transformed message document
    * with permanent MinIO public URLs from the archive map.
    *
-   * Mutates the document in-place. Only rewrites URLs that were
+   * Mutates the document in-place. Only rewrites URLs of files that were
    * successfully archived (present in archiveMap).
    */
   rewriteDocumentUrls(document: ArchiveDocument, archiveMap: Record<string, ArchiveRef>) {
     if (!archiveMap || Object.keys(archiveMap).length === 0) return;
 
-    const rewrite = (url: string) => archiveMap[url]?.publicUrl || url;
+    const publicUrls = new Map(
+      Object.entries(archiveMap)
+        .filter(([, ref]) => ref?.publicUrl)
+        .map(([url, ref]) => [withoutSignature(url), ref.publicUrl]),
+    );
+    const rewrite = (url: string) => publicUrls.get(withoutSignature(url)) ?? url;
 
     for (const holder of [document, ...(document.messageSnapshots ?? [])]) {
       if (holder) rewriteHolderUrls(holder, rewrite);

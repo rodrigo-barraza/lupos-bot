@@ -151,6 +151,7 @@ import {
 } from "#root/constants.ts";
 import { ensureBotIndexes } from "#root/services/discord/DatabaseIndexes.ts";
 import ArchiveCatchUp from "#root/services/discord/ArchiveCatchUp.ts";
+import { repairUniqueMessageIds } from "#root/services/discord/MessageIdIndex.ts";
 import { rescrapeChannels } from "#root/services/discord/ChannelRescrape.ts";
 import CensorService from "#root/services/CensorService.ts";
 import {
@@ -1003,7 +1004,7 @@ async function luposOnReadyDeleteDuplicateMessages(
   client: Client,
   { localMongo }: { localMongo: import("mongodb").MongoClient },
 ) {
-  await DiscordUtilityService.deleteDuplicateMessagesByID(localMongo);
+  await repairUniqueMessageIds(localMongo);
 }
 
 /**

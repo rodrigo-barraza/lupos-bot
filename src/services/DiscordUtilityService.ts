@@ -125,7 +125,6 @@ const DiscordUtilityService = {
   fetchAndSaveAllServerMessages: MessageArchive.fetchAndSaveAllServerMessages,
   purgeDeletedMessagesForUsers: MessageArchive.purgeDeletedMessagesForUsers,
   backfillMediaArchive: MessageArchive.backfillMediaArchive,
-  deleteDuplicateMessagesByID: MessageArchive.deleteDuplicateMessagesByID,
   /**
    * Shared username sanitization: replaces spaces with underscores,
    * removes non-word characters.

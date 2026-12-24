@@ -140,7 +140,7 @@ npm run rescrape:channels      # Re-scrape channel data (exits 1 when incomplete
 ```
 
 Additional modes available via `node src/boot.ts mode=<mode>`:
-- `delete:duplicates` — Remove duplicate messages
+- `delete:duplicates` — Merge the copies of messages stored more than once, then build the unique index on their id
 - `delete:newAccounts` — Remove flagged new accounts
 - `purge:youngAccounts` — Purge accounts under age threshold
 - `reports` — Generate server reports

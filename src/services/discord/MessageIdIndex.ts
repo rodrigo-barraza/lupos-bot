@@ -4,86 +4,152 @@
 // Every archive write is an upsert on the message's id, from live events
 // and history scans side by side: without the index two of them can each
 // insert the same message.
+//
+// The live bot only looks: documents are removed by the repair alone, which
+// the scrape modes run, and only once what they know stands in the one that
+// stays.
 // ============================================================
 
-import type { MongoClient } from "mongodb";
+import type { Collection, Document, MongoClient, ObjectId } from "mongodb";
 import { MONGO_DB_NAME } from "#root/constants.ts";
+import { inMessageOrder } from "#root/services/discord/ArchiveWrites.ts";
+import { errorMessage } from "#root/services/discord/errors.ts";
+import { mergeMessageCopies } from "#root/services/discord/MessageCopies.ts";
 
-export async function deleteDuplicateMessagesByID(
-  mongo: MongoClient,
-  collectionName: string = "Messages",
-) {
-  const db = mongo.db(MONGO_DB_NAME);
-  const collection = db.collection(collectionName);
+const DUPLICATE_KEY_ERROR = 11000;
+/** A copy that changes while it is merged is read again, this often. */
+const MERGE_ATTEMPTS = 5;
+/** Live writes can add a copy between the repair and the index. */
+const REPAIR_ATTEMPTS = 3;
 
-  console.log("[START] Finding and deleting duplicate messages...");
+const REPAIR_COMMAND = "node src/boot.ts mode=delete:duplicates";
 
-  // Find all duplicate IDs using aggregation
-  const duplicates = await collection
-    .aggregate([
-      {
-        $group: {
-          _id: "$id",
-          count: { $sum: 1 },
-          docs: { $push: "$_id" },
+interface StoredTwice {
+  /** The message's id. */
+  _id: string;
+  copies: ObjectId[];
+}
+
+const messagesIn = (mongo: MongoClient, collectionName: string) =>
+  mongo.db(MONGO_DB_NAME).collection(collectionName);
+
+const createIndex = (collection: Collection<Document>) =>
+  collection.createIndex({ id: 1 }, { unique: true, background: true });
+
+const isDuplicateKeyError = (error: unknown) =>
+  (error as { code?: number } | null)?.code === DUPLICATE_KEY_ERROR;
+
+function findStoredTwice(
+  collection: Collection<Document>,
+): Promise<StoredTwice[]> {
+  return collection
+    .aggregate<StoredTwice>(
+      [
+        // Documents without an id are not copies of one another.
+        { $match: { id: { $type: "string" } } },
+        {
+          $group: {
+            _id: "$id",
+            count: { $sum: 1 },
+            copies: { $push: "$_id" },
+          },
         },
-      },
-      {
-        $match: {
-          count: { $gt: 1 },
-        },
-      },
-    ])
+        { $match: { count: { $gt: 1 } } },
+      ],
+      { allowDiskUse: true },
+    )
     .toArray();
+}
 
-  console.log(`[INFO] Found ${duplicates.length} message IDs with duplicates`);
+/** Matches the document only while it is still what was read. */
+const unchanged = (document: Document) => ({
+  _id: document._id,
+  $expr: { $eq: ["$$ROOT", { $literal: document }] },
+});
 
-  let totalDeleted = 0;
-
-  for (const duplicate of duplicates) {
-    // Keep the first document, delete the rest
-    const docsToDelete = duplicate.docs.slice(1);
-
-    if (docsToDelete.length > 0) {
-      const result = await collection.deleteMany({
-        _id: { $in: docsToDelete },
-      });
-      totalDeleted += result.deletedCount;
-      console.log(
-        `[DELETE] Deleted ${result.deletedCount} duplicate(s) for message ID: ${duplicate._id}`,
-      );
+/**
+ * Write what all copies know into the newest one, then remove the others.
+ * A copy another process changes meanwhile stands, and is merged again.
+ * Returns how many copies were removed.
+ */
+async function mergeCopies(
+  collection: Collection<Document>,
+  { _id: messageId, copies: copyIds }: StoredTwice,
+): Promise<number> {
+  let removed = 0;
+  for (let attempt = 1; attempt <= MERGE_ATTEMPTS; attempt++) {
+    const copies = await collection
+      .find({ _id: { $in: copyIds } })
+      .sort({ _id: -1 })
+      .toArray();
+    if (copies.length < 2) return removed;
+    const [kept, ...others] = copies;
+    const written = await collection.replaceOne(
+      unchanged(kept),
+      mergeMessageCopies(copies),
+    );
+    if (written.matchedCount !== 1) continue;
+    for (const other of others) {
+      removed += (await collection.deleteOne(unchanged(other))).deletedCount;
     }
   }
+  console.warn(
+    `⚠️ [MessageIdIndex] Message ${messageId} keeps changing, its copies are left as they are`,
+  );
+  return removed;
+}
 
-  console.log(`[COMPLETE] Total duplicates deleted: ${totalDeleted}`);
-
-  return {
-    duplicateIdsFound: duplicates.length,
-    totalDeleted: totalDeleted,
-  };
+async function mergeStoredTwice(
+  collection: Collection<Document>,
+): Promise<void> {
+  const storedTwice = await findStoredTwice(collection);
+  console.log(
+    `[INDEX] ${storedTwice.length} message id(s) stored more than once, merging their copies...`,
+  );
+  let removed = 0;
+  for (const entry of storedTwice) {
+    removed += await inMessageOrder([entry._id], () =>
+      mergeCopies(collection, entry),
+    );
+  }
+  console.log(`[INDEX] ${removed} merged copies removed`);
 }
 
 /**
- * The unique index on a message's id, which every upsert goes through.
- * Duplicates left by earlier runs are removed first when they stand in
- * its way.
+ * For the live bot: the unique index on a message's id. Where copies stand
+ * in its way it says so and changes nothing. Returns whether it stands.
  */
 export async function ensureUniqueMessageIds(
   mongo: MongoClient,
+): Promise<boolean> {
+  const collection = messagesIn(mongo, "Messages");
+  try {
+    await createIndex(collection);
+    return true;
+  } catch (error: unknown) {
+    if (!isDuplicateKeyError(error)) throw error;
+    const { length } = await findStoredTwice(collection);
+    console.error(
+      `❌ [MessageIdIndex] No unique index on the message id: ${length} id(s) are stored more than once. "${REPAIR_COMMAND}" merges them and builds it. (${errorMessage(error)})`,
+    );
+    return false;
+  }
+}
+
+/** For the scrape modes: the same index, copies in its way merged first. */
+export async function repairUniqueMessageIds(
+  mongo: MongoClient,
   collectionName: string = "Messages",
 ): Promise<void> {
-  const collection = mongo.db(MONGO_DB_NAME).collection(collectionName);
-  const createIndex = () =>
-    collection.createIndex({ id: 1 }, { unique: true, background: true });
-  try {
-    await createIndex();
-  } catch (error: unknown) {
-    if ((error as { code?: number } | null)?.code !== 11000) throw error;
-    console.log(
-      `[INDEX] Duplicate keys found — deduplicating before indexing...`,
-    );
-    await deleteDuplicateMessagesByID(mongo, collectionName);
-    await createIndex();
+  const collection = messagesIn(mongo, collectionName);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await createIndex(collection);
+      break;
+    } catch (error: unknown) {
+      if (!isDuplicateKeyError(error) || attempt > REPAIR_ATTEMPTS) throw error;
+      await mergeStoredTwice(collection);
+    }
   }
   console.log(`[INDEX] Ensured unique index on "${collectionName}.id"`);
 }

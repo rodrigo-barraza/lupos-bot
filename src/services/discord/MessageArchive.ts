@@ -2,8 +2,8 @@
 // MessageArchive — Bulk scraping/archival + Mongo persistence
 // ============================================================
 // fetchAndSaveAllServerMessages, purgeDeletedMessagesForUsers,
-// backfillMediaArchive, deleteDuplicateMessagesByID,
-// saveMessageToMongo, updateMessageInMongo, syncReactionsToMongo
+// backfillMediaArchive, saveMessageToMongo, updateMessageInMongo,
+// syncReactionsToMongo
 // moved verbatim from DiscordUtilityService.ts (R1 split).
 // DiscordUtilityService keeps delegating facade methods, so all
 // existing callers continue to work unchanged.
@@ -51,10 +51,7 @@ import { ensureMessageIndexes } from "#root/services/discord/DatabaseIndexes.ts"
 import { errorMessage } from "#root/services/discord/errors.ts";
 import { saveHistoryPage } from "#root/services/discord/HistoryPages.ts";
 import type { PageResult } from "#root/services/discord/HistoryPages.ts";
-import {
-  deleteDuplicateMessagesByID,
-  ensureUniqueMessageIds,
-} from "#root/services/discord/MessageIdIndex.ts";
+import { repairUniqueMessageIds } from "#root/services/discord/MessageIdIndex.ts";
 import { DISCORD_USERS } from "@rodrigo-barraza/utilities-library/taxonomy";
 
 /** Resume point for message scraping. */
@@ -390,7 +387,7 @@ const MessageArchive = {
     const checkpointCollection = db.collection("MessageScrapeCheckpoints");
 
     if (!channels) {
-      await ensureUniqueMessageIds(mongo, collectionName);
+      await repairUniqueMessageIds(mongo, collectionName);
       await ensureMessageIndexes(collection, collectionName);
     }
 
@@ -1101,7 +1098,6 @@ const MessageArchive = {
 
     return { processed, archived, errors };
   },
-  deleteDuplicateMessagesByID,
 
   async saveMessageToMongo(
     message: Message,
