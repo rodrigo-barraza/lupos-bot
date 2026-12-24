@@ -226,36 +226,29 @@ function messagesIn(
 export const HIDDEN_CHANNEL_ERROR =
   "Lupos can't look into a channel you can't see.";
 
-export type StatsChannelScope =
-  | {
-      allowed: true;
-      filter: MessageFilter;
-      /** The channels an answer may name; null for all of them. */
-      visible: ReadonlySet<string> | null;
-    }
-  | { allowed: false; status: number; error: string };
+interface Refusal {
+  allowed: false;
+  status: number;
+  error: string;
+}
+
+/** What a requester can read; null stands for every channel. */
+export type RequesterView =
+  | { allowed: true; readable: VisibleChannels | null }
+  | Refusal;
 
 /**
- * The channel condition for a whole-guild stats query (word
- * frequencies, leaderboards, heatmaps, mentions, channel stats):
- *
- * - no requester (a caller outside a Discord conversation): the explicit
- *   `channelId`, or every channel, but no deleted thread;
- * - with a requester: only channels and threads they can read (the same
- *   set GET /guild/visible-channels returns, and the archived public
- *   threads under them). An explicit `channelId` they cannot read is
- *   refused (403); a requester who is not a member is a 404, as in
- *   visible-channels.
+ * The channels an answer for this requester may name, as discord.js knows
+ * them: the set GET /guild/visible-channels returns, or every channel when
+ * nobody is named (a caller outside a Discord conversation). A requester
+ * who is not a member is a 404, as in visible-channels.
  */
-export async function scopeStatsToRequester(
+export async function viewOfRequester(
   guild: Guild,
   requesterUserId: unknown,
-  channelId: string | undefined,
-): Promise<StatsChannelScope> {
+): Promise<RequesterView> {
   if (requesterUserId === undefined || requesterUserId === null || requesterUserId === "") {
-    const $expr = notIn(await readDeletedThreadIds(guild.id));
-    const filter = channelId ? { channelId, $expr } : { $expr };
-    return { allowed: true, filter, visible: null };
+    return { allowed: true, readable: null };
   }
   if (!isSnowflake(requesterUserId)) {
     return { allowed: false, status: 400, error: "requesterUserId must be a Discord id" };
@@ -264,12 +257,43 @@ export async function scopeStatsToRequester(
   if (!member) {
     return { allowed: false, status: 404, error: "Requester is not a member of this guild" };
   }
-  const readable = computeVisibleChannels(guild, member);
+  return { allowed: true, readable: computeVisibleChannels(guild, member) };
+}
+
+/** Whether an answer may name this channel. */
+export function isInView(readable: VisibleChannels | null, channelId: string): boolean {
+  if (!readable) return true;
+  return readable.channelIds.includes(channelId) || readable.threadIds.includes(channelId);
+}
+
+export type StatsChannelScope = { allowed: true; filter: MessageFilter } | Refusal;
+
+/**
+ * The channel condition for a whole-guild stats query (word
+ * frequencies, leaderboards, heatmaps, mentions, channel stats):
+ *
+ * - no requester: the explicit `channelId`, or every channel, but no
+ *   deleted thread;
+ * - with a requester: only channels and threads they can read, and the
+ *   archived public threads under them. An explicit `channelId` they
+ *   cannot read is refused (403).
+ */
+export async function scopeStatsToRequester(
+  guild: Guild,
+  requesterUserId: unknown,
+  channelId: string | undefined,
+): Promise<StatsChannelScope> {
+  const view = await viewOfRequester(guild, requesterUserId);
+  if (!view.allowed) return view;
   const deleted = await readDeletedThreadIds(guild.id);
-  const filter = messagesIn(guild, readable, deleted, channelId);
-  if (!filter) return { allowed: false, status: 403, error: HIDDEN_CHANNEL_ERROR };
-  const visible = new Set([...readable.channelIds, ...readable.threadIds]);
-  return { allowed: true, filter, visible };
+  if (!view.readable) {
+    const $expr = notIn(deleted);
+    return { allowed: true, filter: channelId ? { channelId, $expr } : { $expr } };
+  }
+  const filter = messagesIn(guild, view.readable, deleted, channelId);
+  return filter
+    ? { allowed: true, filter }
+    : { allowed: false, status: 403, error: HIDDEN_CHANNEL_ERROR };
 }
 
 export type PublicStatsScope =

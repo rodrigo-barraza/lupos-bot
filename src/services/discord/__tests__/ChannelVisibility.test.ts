@@ -234,13 +234,12 @@ describe("scopeStatsToRequester", () => {
     const guild = guildWithRequester();
     expect(
       await scopeStatsToRequester(asGuild(guild), undefined, undefined),
-    ).toEqual({ allowed: true, filter: { $expr: notIn([]) }, visible: null });
+    ).toEqual({ allowed: true, filter: { $expr: notIn([]) } });
     expect(
       await scopeStatsToRequester(asGuild(guild), "", "210000000000000002"),
     ).toEqual({
       allowed: true,
       filter: { channelId: "210000000000000002", $expr: notIn([]) },
-      visible: null,
     });
   });
 
@@ -264,7 +263,6 @@ describe("scopeStatsToRequester", () => {
           { $expr: archivedUnder(expected.channelIds) },
         ],
       },
-      visible: new Set(visible),
     });
     expect(visible).not.toContain("210000000000000002"); // #staff
     expect(visible).not.toContain("220000000000000002"); // thread under #staff

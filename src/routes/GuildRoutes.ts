@@ -91,7 +91,9 @@ import type {
 } from "#root/services/discord/AgentActionGuards.ts";
 import {
   computeVisibleChannels,
+  isInView,
   scopeStatsToRequester,
+  viewOfRequester,
 } from "#root/services/discord/ChannelVisibility.ts";
 import {
   checkReactScope,
@@ -213,17 +215,12 @@ async function readableChannels(
   res: Response,
   guild: Guild,
 ): Promise<((channelId: string) => boolean) | null> {
-  const scope = await scopeStatsToRequester(
-    guild,
-    req.query.requesterUserId,
-    undefined,
-  );
-  if (!scope.allowed) {
-    res.status(scope.status).json({ error: scope.error });
+  const view = await viewOfRequester(guild, req.query.requesterUserId);
+  if (!view.allowed) {
+    res.status(view.status).json({ error: view.error });
     return null;
   }
-  const { visible } = scope;
-  return (channelId) => visible?.has(channelId) ?? true;
+  return (channelId) => isInView(view.readable, channelId);
 }
 
 // ─── GET /guild/channels ────────────────────────────────────────
@@ -2019,12 +2016,8 @@ async function describeVoiceState(
   const voice = member?.voice;
   if (!voice?.channel) return null;
   const { channel } = voice;
-  const scope = await scopeStatsToRequester(
-    channel.guild,
-    requesterUserId,
-    channel.id,
-  );
-  if (!scope.allowed) return null;
+  const view = await viewOfRequester(channel.guild, requesterUserId);
+  if (!view.allowed || !isInView(view.readable, channel.id)) return null;
   return {
     channelName: channel.name,
     deaf: voice.deaf || voice.selfDeaf || false,

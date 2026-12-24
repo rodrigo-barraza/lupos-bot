@@ -82,7 +82,8 @@ vi.mock("#root/services/MongoService.ts", () => ({
   default: { getDb: () => db, getClient: () => ({ db: () => db }) },
 }));
 vi.mock("#root/services/discord/DeletedThreads.ts", () => ({
-  readDeletedThreadIds: async () => [],
+  // Fails with the database, as the real one does.
+  readDeletedThreadIds: async () => (db.collection("DeletedThreads"), []),
 }));
 vi.mock("#root/services/DmCampaignService.ts", () => ({ default: {} }));
 vi.mock("#root/services/PrismService.ts", () => ({
@@ -220,7 +221,13 @@ describe("while the bot is starting", () => {
   );
 });
 
-describe("what a requester may see", () => {
+describe("what a requester may see, while the database throws", () => {
+  beforeEach(() => {
+    vi.spyOn(db, "collection").mockImplementation(() => {
+      throw new Error("no primary");
+    });
+  });
+
   it("/guild/channels lists only channels they can read, with its pictures", async () => {
     const scoped = await get(`/guild/channels?${GUILD_QUERY}&${AS_REQUESTER}`);
     expect(namesOf(scoped.body.channels)).toEqual(["general"]);
