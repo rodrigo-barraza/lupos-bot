@@ -5,7 +5,12 @@ import { MONGO_DB_NAME } from "#root/constants.ts";
 import { MODEL_IDS } from "@rodrigo-barraza/utilities-library/taxonomy";
 
 import utilities from "#root/utilities.ts";
-import { guardedFetch, readCapped } from "#root/utilities/GuardedFetch.ts";
+import BoundedMap from "#root/utilities/BoundedMap.ts";
+import {
+  guardedFetch,
+  readCapped,
+  RefusedUrlError,
+} from "#root/utilities/GuardedFetch.ts";
 import PromiseMemo from "#root/utilities/PromiseMemo.ts";
 import { traceIdOf } from "#root/utilities/traceIds.ts";
 
@@ -55,16 +60,29 @@ export interface CaptionOptions extends AskedFor {
   shown?: boolean;
 }
 
-export interface GenerateVisionOptions extends AskedFor {
+/** The member and the trace Prism books a request under. */
+export interface Booking {
+  username: string;
+  traceId: string;
+}
+
+export interface GenerateVisionOptions {
   model?: string;
   provider?: string;
+  booking?: Booking;
 }
+
+/**
+ * Why there is nothing to look at behind a link: its file is gone, broken
+ * or too large, or its address is one the guard will not open.
+ */
+export type PictureFailure = "unreadable" | "refused";
 
 export interface CaptionedImages {
   images: string[];
   imagesMap: Map<string, CaptionMapObject>;
-  /** URLs whose file is known not to open (gone, refused or too large). */
-  unreadable: string[];
+  /** The links known not to open. One still being looked up is in neither. */
+  failed: Map<string, PictureFailure>;
 }
 
 /**
@@ -82,6 +100,8 @@ interface CaptionResult {
 // download + lookup, and lets a prefetch and its real call share one
 // vision request. Failures are never kept (PromiseMemo).
 const captionMemo = new PromiseMemo<CaptionResult>(500, 5 * 60 * 1000);
+/** When each of them was begun. */
+const captionStarts = new BoundedMap<string, number>(500, 5 * 60 * 1000);
 
 /** A picture whose file could not be opened. */
 class UnreadableImageError extends Error {}
@@ -90,9 +110,9 @@ class UnreadableImageError extends Error {}
 // the picture goes without one, instead of the answer waiting on it.
 const CAPTION_LOOKUP_TIMEOUT_MS = 3_000;
 
-// How long an answer waits for descriptions: enough to find a kept one when
-// the picture is shown as well, enough to have one written when the words
-// are all he gets.
+// How long after it was begun a description is waited for: enough to find a
+// kept one when the picture is shown as well, enough to have one written
+// when the words are all he gets.
 const SHOWN_CAPTION_WAIT_MS = 1_500;
 const CAPTION_WAIT_MS = 10_000;
 
@@ -159,11 +179,22 @@ const AIService = {
       | undefined;
     return discordMessage?.author?.username || "lupos";
   },
+  /**
+   * Who pays for the work that starts now. Taken before its first await
+   * and handed on: by the time a slow download ends, the running turn can
+   * be somebody else's.
+   */
+  _bookingFor(askedBy?: Message): Booking {
+    return {
+      username: AIService._getDiscordUsername(askedBy),
+      ...AIService._getTraceParams(askedBy),
+    };
+  },
   // Base Image-to-Text Generation (Captioning) — via Prism
   async generateVision(
     imageUrl: string,
     text: string,
-    { model, provider, askedBy }: GenerateVisionOptions = {},
+    { model, provider, booking }: GenerateVisionOptions = {},
   ): Promise<{
     response: { choices: Array<{ message: { content: string } }> } | null;
     model: string;
@@ -171,15 +202,12 @@ const AIService = {
     error: Error | null;
   }> {
     try {
-      const discordUsername = AIService._getDiscordUsername(askedBy);
-
       const result = (await PrismService.captionImage({
         images: imageUrl,
         prompt: text || "What's in this image?",
         provider: provider || "google",
         model: model || MODEL_IDS.geminiFlash,
-        username: discordUsername,
-        ...AIService._getTraceParams(askedBy),
+        ...(booking ?? AIService._bookingFor()),
       })) as { text?: string; model?: string; provider?: string };
 
       return {
@@ -204,6 +232,7 @@ const AIService = {
     audioUrl: string,
     _messageId: string,
     _index: number,
+    booking: Booking = AIService._bookingFor(),
   ): Promise<string> {
     // Parse the URL to get just the filename without query parameters
     const url = new URL(audioUrl);
@@ -214,6 +243,7 @@ const AIService = {
       signal: AbortSignal.timeout(30_000),
     });
     if (!audioFile.ok) {
+      await audioFile.body?.cancel().catch(() => {});
       throw new Error(
         `Failed to download audio ${audioUrl}: HTTP ${audioFile.status}`,
       );
@@ -232,16 +262,12 @@ const AIService = {
     };
     const mimeType = mimeMap[ext as keyof typeof mimeMap] || "audio/wav";
 
-    // Get Discord context for tracking
-    const discordUsername = AIService._getDiscordUsername();
-
     // Transcribe via Prism
     const result = (await PrismService.transcribeAudio({
       audio: audioBuffer,
       mimeType,
       provider: "openai",
-      username: discordUsername,
-      ...AIService._getTraceParams(),
+      ...booking,
     })) as { text?: string };
 
     const transcription = (result.text || "").trim().replace(/\n+/g, " ");
@@ -262,13 +288,15 @@ const AIService = {
     const captioned: CaptionedImages = {
       images: [],
       imagesMap: new Map(),
-      unreadable: [],
+      failed: new Map(),
     };
     if (!(type in CAPTION_COLLECTION_MAP) || !imageUrls?.length) {
       return captioned;
     }
+    const booking = AIService._bookingFor(askedBy);
+    const waitMs = shown ? SHOWN_CAPTION_WAIT_MS : CAPTION_WAIT_MS;
     const describe = (imageUrl: string) =>
-      AIService._captionOneImage(imageUrl, localMongo, type, askedBy).catch(
+      AIService._captionOneImage(imageUrl, localMongo, type, booking).catch(
         (error: unknown) => {
           console.warn(
             `🖼️ [AIService] No ${type} caption for ${imageUrl}: ${(error as Error)?.message ?? error}`,
@@ -279,19 +307,25 @@ const AIService = {
     // Process all images in parallel — each checks cache first,
     // then fires vision call only for uncached images
     const results = await Promise.all(
-      imageUrls.map((imageUrl) =>
-        answerWithin(
-          shown ? SHOWN_CAPTION_WAIT_MS : CAPTION_WAIT_MS,
-          captionMemo.get(`${type}\u0000${imageUrl}`, () =>
-            describe(imageUrl),
-          ),
-        ).catch((error: unknown) => {
-          if (error instanceof UnreadableImageError) {
-            captioned.unreadable.push(imageUrl);
-          }
-          return null;
-        }),
-      ),
+      imageUrls.map((imageUrl) => {
+        const key = `${type}\u0000${imageUrl}`;
+        const caption = captionMemo.get(key, () => {
+          captionStarts.set(key, Date.now());
+          return describe(imageUrl);
+        });
+        // Every step of a turn that asks for it shares the one wait.
+        const waitedMs = Date.now() - (captionStarts.get(key) ?? Date.now());
+        return answerWithin(Math.max(0, waitMs - waitedMs), caption).catch(
+          (error: unknown) => {
+            if (error instanceof UnreadableImageError) {
+              captioned.failed.set(imageUrl, "unreadable");
+            } else if (error instanceof RefusedUrlError) {
+              captioned.failed.set(imageUrl, "refused");
+            }
+            return null;
+          },
+        );
+      }),
     );
     for (const result of results) {
       if (result) {
@@ -306,7 +340,7 @@ const AIService = {
     imageUrl: string,
     localMongo: MongoClient,
     type: string,
-    askedBy?: Message,
+    booking: Booking,
   ): Promise<CaptionResult> {
     const collection = localMongo
       .db(MONGO_DB_NAME)
@@ -344,7 +378,7 @@ const AIService = {
     // Uncached — fire vision call
     const prompt = `Describe this ${type.toLowerCase()}. Make no mention about the quality, resolution, or pixelation.`;
     const { response, model, provider, error } =
-      await AIService.generateVision(imageUrl, prompt, { askedBy });
+      await AIService.generateVision(imageUrl, prompt, { booking });
     const caption = response?.choices[0]?.message?.content;
     if (!caption) {
       throw error ?? new Error("the vision model answered nothing");
@@ -369,9 +403,11 @@ const AIService = {
     audioUrls: string[],
     messageId: string,
     localMongo: MongoClient,
+    { askedBy }: AskedFor = {},
   ): Promise<{
     transcriptionsMap: Map<string, TranscriptionMapObject>;
   }> {
+    const booking = AIService._bookingFor(askedBy);
     const transcriptionsMap = new Map<string, TranscriptionMapObject>();
     const db = localMongo.db(MONGO_DB_NAME);
     const collection = db.collection("AudioTranscriptions");
@@ -382,7 +418,9 @@ const AIService = {
       let index = 0;
       for (const audioUrl of audioUrls) {
         index++;
-        const hashResult = await utilities.generateFileHash(audioUrl);
+        const hashResult = await utilities
+          .generateFileHash(audioUrl)
+          .catch(() => null);
         if (!hashResult) continue;
         const { hash, fileType } = hashResult;
         existingAudio = await collection.findOne({ hash });
@@ -392,6 +430,7 @@ const AIService = {
             audioUrl,
             messageId,
             index,
+            booking,
           );
           // Kept for the next time; this answer has its words either way.
           await collection

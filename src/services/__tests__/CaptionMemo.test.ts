@@ -12,7 +12,7 @@ vi.mock("#root/utilities/GuardedFetch.ts", async (importOriginal) => ({
 }));
 
 vi.mock("../PrismService", () => ({
-  default: { captionImage: vi.fn() },
+  default: { captionImage: vi.fn(), transcribeAudio: vi.fn() },
 }));
 vi.mock("../DiscordUtilityService", () => ({ default: {} }));
 
@@ -20,6 +20,7 @@ const AIService = (await import("../AIService.ts")).default;
 const PrismService = (await import("../PrismService.ts")).default;
 const CurrentService = (await import("../CurrentService.ts")).default;
 const { clearNetMemos } = await import("#root/utilities/net.ts");
+const { RefusedUrlError } = await import("#root/utilities/GuardedFetch.ts");
 const { traceIdOf } = await import("#root/utilities/traceIds.ts");
 
 const IMAGE_URL = "https://cdn.discordapp.com/attachments/1/2/cat.png";
@@ -140,7 +141,7 @@ describe("AIService.captionImages — shared captions", () => {
     });
     const unseen = AIService.captionImages([url], client, "IMAGE");
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(await shown).toMatchObject({ images: [], unreadable: [] });
+    expect(await shown).toMatchObject({ images: [], failed: new Map() });
     // Written all the same, for whoever has only the words.
     describe({ text: "a cat", model: "m", provider: "p" });
     expect((await unseen).images).toEqual(["a cat"]);
@@ -174,7 +175,7 @@ describe("AIService.captionImages — shared captions", () => {
       client,
       "EMOJI",
     );
-    expect(failed).toMatchObject({ images: [], unreadable: [] });
+    expect(failed).toMatchObject({ images: [], failed: new Map() });
 
     collection.findOne.mockReturnValueOnce(new Promise<null>(() => {}));
     const hung = AIService.captionImages(
@@ -223,27 +224,90 @@ describe("AIService.captionImages — shared captions", () => {
     expect(own).toEqual({ username: "alice", traceId: "alice-trace" });
   });
 
+  /** Hold every download until the returned function lets it through. */
+  function holdDownloads(): () => void {
+    const open = vi.mocked(fetch).getMockImplementation()!;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    vi.mocked(fetch).mockImplementation(async (...request) => {
+      await held;
+      return open(...request);
+    });
+    return release;
+  }
+
+  it("books slow work under whoever's turn began it", async () => {
+    const { client } = fakeMongo();
+    vi.mocked(PrismService.transcribeAudio).mockResolvedValue({
+      text: "hello",
+    } as never);
+    const startTurn = (username: string) => {
+      CurrentService.setMessage({ author: { username } });
+      CurrentService.setTraceId(`${username}-trace`);
+    };
+    const release = holdDownloads();
+    startTurn("alice");
+    const work = [
+      AIService.captionImages([`${IMAGE_URL}?case=slow`], client, "IMAGE"),
+      AIService.transcribeAudioUrls(
+        ["https://example.org/voice.ogg"],
+        "1",
+        client,
+      ),
+    ];
+    startTurn("bob");
+    release();
+    await Promise.all(work);
+    CurrentService.setMessage(null);
+    CurrentService.clearTraceId();
+    const alices = { username: "alice", traceId: "alice-trace" };
+    expect(vi.mocked(PrismService.captionImage).mock.calls).toMatchObject([
+      [alices],
+    ]);
+    expect(vi.mocked(PrismService.transcribeAudio).mock.calls).toMatchObject([
+      [alices],
+    ]);
+  });
+
+  it("lets go of a recording it was refused", async () => {
+    const cancelled = vi.fn();
+    vi.mocked(fetch).mockResolvedValue(
+      new Response(new ReadableStream({ cancel: cancelled }), { status: 403 }),
+    );
+    await expect(
+      AIService.transcribeSpeech("https://example.org/voice.ogg", "1", 1),
+    ).rejects.toThrow("HTTP 403");
+    expect(cancelled).toHaveBeenCalledOnce();
+  });
+
   it("returns captions in URL order, naming the files it could not open", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const { client } = fakeMongo();
     const good = `${IMAGE_URL}?case=order-a`;
     const bad = "https://cdn.discordapp.com/attachments/1/2/missing.png";
+    const internal = "http://192.168.1.20/camera.png";
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (url: string) =>
-        url === bad
+      vi.fn(async (url: string) => {
+        if (url === internal) throw new RefusedUrlError("internal");
+        return url === bad
           ? new Response("", { status: 404 })
           : new Response(`bytes of ${url}`, {
               headers: { "content-type": "image/png" },
-            }),
-      ),
+            });
+      }),
     );
-    const { images, imagesMap, unreadable } = await AIService.captionImages(
-      [bad, good],
+    const { images, imagesMap, failed } = await AIService.captionImages(
+      [bad, good, internal],
       client,
       "EMOJI",
     );
-    expect(unreadable).toEqual([bad]);
+    expect(failed).toEqual(
+      new Map([
+        [bad, "unreadable"],
+        [internal, "refused"],
+      ]),
+    );
     expect(images).toEqual(["a cat"]);
     expect([...imagesMap.values()].map((entry) => entry.url)).toEqual([good]);
   });

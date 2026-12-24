@@ -194,7 +194,7 @@ describe("extractContentFromMessages — concurrency", () => {
       ["https://x.example.com/3"],
       {},
       "IMAGE",
-      { shown: true },
+      { askedBy: messages[4], shown: true },
     );
     expect(
       vi
@@ -394,7 +394,7 @@ describe("buildAndGenerateReply — prep work", () => {
       }),
     );
     expect(vi.mocked(AIService.captionImages).mock.calls).toEqual([
-      [[emojiUrl], {}, "EMOJI", { shown: true }],
+      [[emojiUrl], {}, "EMOJI", { askedBy: trigger, shown: true }],
     ]);
     const sent = vi.mocked(PrismService.generateAgentResponse).mock.calls[0][0];
     const lastUser = sent.messages
@@ -416,8 +416,34 @@ describe("buildAndGenerateReply — prep work", () => {
       [imageUrl],
       {},
       "IMAGE",
-      { shown: true },
+      { askedBy: trigger, shown: true },
     );
+  });
+
+  it("draws everyone tagged by the picture this server knows them by", async () => {
+    const trigger = fakeMessage({ content: "lupos draw these three" });
+    const guild = { id: trigger.guildId };
+    const [here, account, faceless] = [
+      { id: "800000000000000011", avatar: null },
+      { id: "800000000000000012", avatar: "a_account" },
+      { id: "800000000000000013", avatar: null },
+    ];
+    for (const user of [here, account, faceless]) {
+      trigger.mentions.users.set(user.id, user as never);
+    }
+    const member = (user: { id: string }, avatar: string | null) =>
+      ({ id: user.id, user, guild, avatar }) as never;
+    trigger.mentions.members.set(here.id, member(here, "a_server"));
+    trigger.mentions.members.set(faceless.id, member(faceless, null));
+    await buildAndGenerateReply(input(trigger, [trigger]));
+    const sent = vi.mocked(PrismService.generateAgentResponse).mock.calls[0][0];
+    const asked = sent.messages.findLast(
+      ({ role }: { role: string }) => role === "user",
+    );
+    expect(asked.images).toEqual([
+      `https://cdn.discordapp.com/guilds/${guild.id}/users/${here.id}/avatars/a_server.png?size=512`,
+      `https://cdn.discordapp.com/avatars/${account.id}/a_account.png?size=512`,
+    ]);
   });
 
   it("logs one ⏱️ [prep] line with its stages right before calling /agent", async () => {
@@ -474,6 +500,19 @@ describe("messagesSeen", () => {
       new Set([links.id, album.id]),
     );
   });
+
+  it("holds what the answer is about, whoever posted it and however old", () => {
+    const drawing = fakeMessage({
+      authorId: BOT_ID,
+      attachments: [picture("drawing")],
+    });
+    const album = fakeMessage({
+      attachments: Array.from({ length: 10 }, (_, n) => picture(`${n}`)),
+    });
+    expect(
+      messagesSeen([drawing, album] as never, BOT_ID, [drawing.id]),
+    ).toEqual(new Set([drawing.id, album.id]));
+  });
 });
 
 describe("prefetchRepliedImageCaption", () => {
@@ -505,7 +544,7 @@ describe("prefetchRepliedImageCaption", () => {
     start(new Set());
     await settle();
     expect(AIService.captionImages).toHaveBeenCalledExactlyOnceWith(
-      ["https://media.discordapp.net/attachments/1/9/r.png"],
+      ["https://cdn.discordapp.com/attachments/1/9/r.png"],
       {},
       "IMAGE",
       { askedBy: trigger },

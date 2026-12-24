@@ -2,7 +2,11 @@
 // Network utilities — URL fetching helpers.
 // ============================================================
 
-import { guardedFetch, hashCapped } from "#root/utilities/GuardedFetch.ts";
+import {
+  guardedFetch,
+  hashCapped,
+  RefusedUrlError,
+} from "#root/utilities/GuardedFetch.ts";
 import PromiseMemo from "#root/utilities/PromiseMemo.ts";
 
 // Every turn re-reads its channel window, and every image, emoji and
@@ -72,6 +76,7 @@ async function downloadFileHash(url: string) {
       `❌ [utilities:generateFileHash] Error generating hash:\n`,
       `${error}`,
     );
+    if (error instanceof RefusedUrlError) throw error;
     return null;
   }
 }
@@ -79,7 +84,8 @@ async function downloadFileHash(url: string) {
 /**
  * Fetch a URL and return the SHA-256 hash of its contents plus
  * its content-type. Returns null on 404 (stale Discord CDN URLs)
- * or on any error. Immutable media URLs are hashed once an hour.
+ * or on any error, but a RefusedUrlError is thrown on: nobody else may
+ * open that link either. Immutable media URLs are hashed once an hour.
  */
 export async function generateFileHash(url: string) {
   if (!isImmutableMediaUrl(url)) return downloadFileHash(url);

@@ -10,11 +10,19 @@
 // ============================================================
 
 import type { Attachment, Embed, Message } from "discord.js";
+import type { MongoClient } from "mongodb";
 
-import type { ChatMessage } from "#root/services/AIService.ts";
+import type { AskedFor, ChatMessage } from "#root/services/AIService.ts";
 import { buildReferenceImagesBlock } from "#root/services/discord/MessageEnvelope.ts";
-import type { MessagePicture } from "#root/services/discord/MessagePictures.ts";
-import { allPicturesOf } from "#root/services/discord/MessagePictures.ts";
+import {
+  allPicturesOf,
+  canBeShown,
+  describePictures,
+} from "#root/services/discord/MessagePictures.ts";
+import type {
+  MessagePicture,
+  PicturesByMessage,
+} from "#root/services/discord/MessagePictures.ts";
 import { earlierChainImages } from "#root/services/discord/ReplyChainImages.ts";
 import type { KnownMessages } from "#root/services/discord/ReplyChainImages.ts";
 import {
@@ -28,24 +36,16 @@ const CLIP_MAX_BYTES = 25 * 1024 * 1024;
 /** A caption beside its picture names it; the picture says the rest. */
 const CAPTION_MAX_CHARS = 200;
 
-export interface ReferenceImage {
-  /** What the model is shown: a link, or a data: URI. */
-  url: string;
+/**
+ * One picture the turn is about; `url` is what the model is shown, a link
+ * or a data: URI. One that cannot be shown (canBeShown) stays in the list,
+ * so nothing adds it back, but is neither named nor sent.
+ */
+export interface ReferenceImage extends MessagePicture {
   label: string;
-  caption?: string;
   /** The link image tools can open, when `url` is a data: URI. */
   handle?: string;
 }
-
-/** The pictures looked up for each message of the turn, by message id. */
-export type PicturesByMessage = {
-  get(messageId: string):
-    | {
-        values(): Iterable<MessagePicture>;
-        size: number;
-      }
-    | undefined;
-};
 
 /** Add a reference unless its picture is already in the list. */
 export function addReference(
@@ -72,15 +72,16 @@ function ownReferences(
   const attachments = [...(message.attachments?.values() ?? [])];
   const attached = new Set(attachments.map(({ url }) => url));
   return [
-    ...allPicturesOf(message, pictures.get(message.id) as never)
-      .filter(({ unreadable }) => !unreadable)
-      .map(({ url, caption }) => ({
+    ...allPicturesOf(message, pictures.get(message.id)).map(
+      ({ url, caption, outcome }) => ({
         url,
         caption,
+        outcome,
         label: attached.has(url)
           ? "Attached image from message"
           : "Image linked in message",
-      })),
+      }),
+    ),
     ...attachments
       .filter(isVideo)
       .map(({ url }) => ({ url, label: "Attached video from message" })),
@@ -156,17 +157,10 @@ async function repliedToReference(
     reference.author?.id === botId
       ? "THE IMAGE BEING DISCUSSED (from the replied-to message, posted by you)"
       : "THE IMAGE BEING DISCUSSED (from the replied-to message)";
-  for (const picture of pictures.get(reference.id)?.values() ?? []) {
-    if (picture.unreadable) continue;
-    return { url: picture.url, caption: picture.caption, label };
-  }
-  // Older than the messages looked up for this turn.
-  const attachments = [...(reference.attachments?.values() ?? [])];
-  const image = attachments.find((attachment) =>
-    attachment.contentType?.startsWith("image/"),
-  );
-  if (image) return { url: image.proxyURL || image.url, label };
-  const video = attachments.find(isVideo);
+  const { url, caption, outcome } =
+    allPicturesOf(reference, pictures.get(reference.id)).find(canBeShown) ?? {};
+  if (url) return { url, caption, outcome, label };
+  const video = [...(reference.attachments?.values() ?? [])].find(isVideo);
   if (video) {
     return {
       url: video.proxyURL || video.url,
@@ -204,16 +198,40 @@ export async function messageReferences({
   if (repliedTo) {
     const replied = await repliedToReference(repliedTo, pictures, botId);
     if (replied) add(replied);
-    for (const { url, label, messageId } of await earlierChainImages(
+    for (const { messageId, ...picture } of await earlierChainImages(
       repliedTo,
       botId,
       history,
+      pictures,
     )) {
       sourceIds.push(messageId);
-      add({ url, label });
+      add(picture);
     }
   }
   return { references, sourceIds };
+}
+
+/**
+ * Look up the references nobody has looked up yet: each gets its caption,
+ * or the reason it has none.
+ */
+export async function lookUpReferences(
+  references: ReferenceImage[],
+  localMongo: MongoClient,
+  askedFor: AskedFor,
+): Promise<void> {
+  const unknown = references.filter(
+    ({ caption, outcome }) => !caption && !outcome,
+  );
+  const found = await describePictures(
+    unknown.map(({ url }) => url),
+    localMongo,
+    { ...askedFor, shown: true },
+  );
+  for (const [index, reference] of unknown.entries()) {
+    const { caption, outcome }: MessagePicture = found[index];
+    Object.assign(reference, { caption, outcome });
+  }
 }
 
 /** Text that keeps to its own line of the numbered block. */
@@ -229,7 +247,7 @@ function oneLine(text: string, maxChars = Infinity): string {
  */
 export function referencesBlock(references: ReferenceImage[]): string | null {
   return buildReferenceImagesBlock(
-    references.map(({ url, label, caption, handle }) => ({
+    references.filter(canBeShown).map(({ url, label, caption, handle }) => ({
       label: oneLine(label),
       caption: caption && oneLine(caption, CAPTION_MAX_CHARS),
       url: handle ?? url,
@@ -253,9 +271,10 @@ export function attachReferences(
   for (const url of turn.images ?? []) {
     addReference(listed, { url, label: "Image from message" });
   }
+  const block = referencesBlock(listed);
   return conversation.with(index, {
     ...turn,
-    images: listed.map(({ url }) => url),
-    content: `${turn.content}\n\n${referencesBlock(listed)}`,
+    images: listed.filter(canBeShown).map(({ url }) => url),
+    content: block ? `${turn.content}\n\n${block}` : turn.content,
   });
 }

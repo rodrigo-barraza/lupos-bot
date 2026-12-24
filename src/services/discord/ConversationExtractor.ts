@@ -40,12 +40,17 @@ import { withLentContent } from "#root/services/discord/LentMessages.ts";
 import {
   allPicturesOf,
   avatarUrlOf,
+  canBeShown,
   collectStickerPart,
   describePictures,
   messagesSeen,
   extractEmojisFromAllMessage,
 } from "#root/services/discord/MessagePictures.ts";
 import type { MessagePicture } from "#root/services/discord/MessagePictures.ts";
+import {
+  chainIdsOf,
+  REPLY_CHAIN_DEPTH,
+} from "#root/services/discord/ReplyChainImages.ts";
 import { prefetch } from "#root/utilities/PromiseMemo.ts";
 import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
 
@@ -231,7 +236,15 @@ export async function extractContentFromMessages(
   // are network round trips; they run concurrently and each message's
   // captions start as soon as its own links are resolved.
   const linkProbes: Promise<string[]>[] = [];
-  const seen = messagesSeen(recentXMessages, client.user!.id);
+  // Whoever's turn runs by the time a slow caption is asked for, the work
+  // of this one is booked under its asker.
+  const askedFor = { askedBy: message };
+  const seen = messagesSeen(
+    recentXMessages,
+    client.user!.id,
+    // The one he answers and the links above it come with it (ReferenceImages).
+    chainIdsOf(message, (id) => recentMessages.get(id), REPLY_CHAIN_DEPTH + 1),
+  );
   const firstPassStartedAt = performance.now();
   /** Queue IMAGE captions for a message once its image URLs are known. */
   const queueImageCaptions = (recentMessage: Message) => {
@@ -242,6 +255,7 @@ export async function extractContentFromMessages(
       message: recentMessage,
       promise: imageUrlsPromise.then((imageUrls) =>
         describePictures(imageUrls, localMongo, {
+          ...askedFor,
           shown: seen.has(recentMessage.id),
         }),
       ),
@@ -389,13 +403,14 @@ export async function extractContentFromMessages(
         }
 
         // Start the sticker caption now; the envelope step below joins it.
-        prefetch(() => collectStickerPart(recentMessage, localMongo));
+        prefetch(() => collectStickerPart(recentMessage, localMongo, askedFor));
 
         // Queue emoji extraction
         allPromises.emojis.push({
           messageId: recentMessage.id,
           // The emojis of the message he answers are shown to him as well.
           promise: extractEmojisFromAllMessage(recentMessage, localMongo, {
+            ...askedFor,
             shown: isLastMessage,
           }),
         });
@@ -412,6 +427,7 @@ export async function extractContentFromMessages(
               audioUrls,
               recentMessage.id,
               localMongo,
+              askedFor,
             ),
           });
         }
@@ -481,30 +497,10 @@ export async function extractContentFromMessages(
     );
     // Execute all promises in parallel
     const results = await Promise.allSettled([
-      ...allPromises.emojis.map(
-        (item: {
-          messageId: string;
-          promise: Promise<Collection<string, unknown>>;
-        }) => item.promise,
-      ),
-      ...allPromises.audio.map(
-        (item: {
-          message: Message;
-          promise: Promise<{
-            transcriptionsMap: Map<string, TranscriptionMapObject>;
-          }>;
-        }) => item.promise,
-      ),
-      ...allPromises.images.map(
-        (item: { promise: ReturnType<typeof describePictures> }) => item.promise,
-      ),
-      ...allPromises.replies.map(
-        (item: {
-          messageId: string;
-          referenceId: string;
-          promise: Promise<Message | void | null>;
-        }) => item.promise,
-      ),
+      ...allPromises.emojis.map(({ promise }) => promise),
+      ...allPromises.audio.map(({ promise }) => promise),
+      ...allPromises.images.map(({ promise }) => promise),
+      ...allPromises.replies.map(({ promise }) => promise),
     ]);
 
     // Process results
@@ -601,17 +597,9 @@ export async function extractContentFromMessages(
     // in-window part of the chain from the trigger; from the first message
     // whose parent lies outside the window, quote up to REPLY_CHAIN_DEPTH
     // earlier links nested inside its <replying-to>.
-    const triggerMessage = message as Message;
-    const chainIds = new Set([triggerMessage.id]);
-    for (
-      let link: Message | undefined = triggerMessage;
-      link?.reference?.messageId &&
-      inContextMessageIds.has(link.reference.messageId) &&
-      !chainIds.has(link.reference.messageId);
-    ) {
-      link = recentMessages.get(link.reference.messageId);
-      if (link) chainIds.add(link.id);
-    }
+    const chainIds = chainIdsOf(message, (id) =>
+      inContextMessageIds.has(id) ? recentMessages.get(id) : undefined,
+    );
     const earlierLinks = async (
       from: Message,
       depth: number,
@@ -628,7 +616,7 @@ export async function extractContentFromMessages(
           contentWithheld: known ? isMessageContentWithheld(known) : undefined,
         };
       }
-      const channel = from.channel ?? triggerMessage.channel;
+      const channel = from.channel ?? message.channel;
       const found: Message | null | undefined =
         known ??
         channel?.messages.cache.get(id) ??
@@ -885,9 +873,6 @@ export async function extractContentFromMessages(
 }
 
 /** Display name of a message's author: server nickname > global name > username. */
-/** How many links before the quoted parent a reply chain is followed. */
-export const REPLY_CHAIN_DEPTH = 4;
-
 /** A message's embeds as envelope parts (title, text, fields, footer). */
 export function embedPartsOf(message: Message): EmbedPart[] {
   return (message.embeds ?? []).map((embed: import("discord.js").Embed) => ({
@@ -983,14 +968,14 @@ export async function collectMessageBodyParts(
     message,
     messagesImagesCollection.get(message.id),
   );
-  for (const { url, caption, name, unreadable } of pictures) {
+  for (const { url, caption, name, outcome } of pictures) {
     attachments.push({
       kind: "image",
       ...(caption ? { caption } : { description: name }),
       // http(s) only — data: URIs are pixels-only context, no text handle
       ...(url?.startsWith("http") ? { url } : {}),
     });
-    if (!unreadable) messageImageUrls.push(url);
+    if (canBeShown({ outcome })) messageImageUrls.push(url);
   }
 
   // Video/audio/file attachments get envelope parts with URL handles so

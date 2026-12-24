@@ -8,17 +8,13 @@
 // ============================================================
 
 import { Collection } from "discord.js";
-import type {
-  Message,
-  GuildMember,
-  User,
-  Collection as DiscordCollection,
-} from "discord.js";
+import type { Message, GuildMember, User } from "discord.js";
 
 import AIService from "#root/services/AIService.ts";
 import type {
   CaptionMapObject,
   CaptionOptions,
+  PictureFailure,
 } from "#root/services/AIService.ts";
 import type { StickerPart } from "#root/services/discord/MessageEnvelope.ts";
 import utilities from "#root/utilities.ts";
@@ -28,8 +24,27 @@ export interface MessagePicture {
   url: string;
   /** Missing when it could not be described. */
   caption?: string;
-  /** Its file could not be opened: it has a link, but nothing to look at. */
-  unreadable?: boolean;
+  /**
+   * How its lookup ended when that brought no caption: there is nothing to
+   * look at behind the link, or it was not described in time. Absent when
+   * nobody has looked it up.
+   */
+  outcome?: PictureFailure | "undescribed";
+}
+
+/** The pictures looked up for each message of the turn, by message id. */
+export type PicturesByMessage = {
+  get(messageId: string):
+    | {
+        values(): Iterable<MessagePicture>;
+        size: number;
+      }
+    | undefined;
+};
+
+/** Whether there is something to look at behind the picture's link. */
+export function canBeShown({ outcome }: Pick<MessagePicture, "outcome">) {
+  return outcome !== "unreadable" && outcome !== "refused";
 }
 
 /** One message's pictures with their captions, in the order given. */
@@ -39,7 +54,7 @@ export async function describePictures(
   options: CaptionOptions = {},
 ): Promise<(MessagePicture | CaptionMapObject)[]> {
   if (!imageUrls.length) return [];
-  const { imagesMap, unreadable } = await AIService.captionImages(
+  const { imagesMap, failed } = await AIService.captionImages(
     imageUrls,
     localMongo,
     "IMAGE",
@@ -52,7 +67,7 @@ export async function describePictures(
     (url) =>
       captioned.get(url) ?? {
         url,
-        ...(unreadable?.includes(url) && { unreadable: true }),
+        outcome: failed?.get(url) ?? "undescribed",
       },
   );
 }
@@ -64,12 +79,17 @@ export async function describePictures(
 const PICTURES_SEEN = 10;
 
 /**
- * The members' messages, newest first, whose pictures he will see for
- * himself and not only read about. His own are never sent back to him. A
- * link counts as a picture, since nobody has opened it yet.
+ * The messages whose pictures he will see for himself and not only read
+ * about: the ones his answer is `about`, whoever posted them, and the
+ * members' newest. His other own are never sent back to him. A link counts
+ * as a picture, since nobody has opened it yet.
  */
-export function messagesSeen(messages: Message[], botId: string): Set<string> {
-  const seen = new Set<string>();
+export function messagesSeen(
+  messages: Message[],
+  botId: string,
+  about: Iterable<string> = [],
+): Set<string> {
+  const seen = new Set<string>(about);
   let pictures = 0;
   for (const { id, author, attachments, content } of messages.toReversed()) {
     if (author?.id === botId) continue;
@@ -89,7 +109,7 @@ export function messagesSeen(messages: Message[], botId: string): Set<string> {
  */
 export function allPicturesOf(
   message: Message,
-  lookedUp: DiscordCollection<string, MessagePicture> | undefined,
+  lookedUp: { values(): Iterable<MessagePicture> } | undefined,
 ): (MessagePicture & { name?: string })[] {
   const pictures = new Map<string, MessagePicture & { name?: string }>(
     [...(lookedUp?.values() ?? [])].map((picture) => [picture.url, picture]),
@@ -142,7 +162,7 @@ export async function extractEmojisFromAllMessage(
   if (emojiMapping.size > 0) {
     const emojiUrls = [...emojiMapping.keys()];
     // Caption all images at once
-    const { imagesMap, unreadable } = await AIService.captionImages(
+    const { imagesMap, failed } = await AIService.captionImages(
       emojiUrls,
       localMongo,
       "EMOJI",
@@ -152,7 +172,7 @@ export async function extractEmojisFromAllMessage(
       [...imagesMap.values()].map((emojiData) => [emojiData.url, emojiData]),
     );
     for (const [url, emoji] of emojiMapping) {
-      if (unreadable?.includes(url)) continue;
+      if (failed?.has(url)) continue;
       messageEmojisCollection.set(emoji, captioned.get(url) ?? { url });
     }
   }
@@ -184,8 +204,8 @@ export async function collectStickerPart(
   };
 }
 
-/** A participant's picture: their avatar for this server, else their own. */
-export function avatarUrlOf(user: User, member: GuildMember | null) {
+/** Someone's picture: their avatar for this server, else their own. */
+export function avatarUrlOf(user: User, member?: GuildMember | null) {
   if (!user.avatar && !member?.avatar) return null;
   return utilities.getDiscordAvatarUrl(
     user.id,
@@ -195,4 +215,12 @@ export function avatarUrlOf(user: User, member: GuildMember | null) {
       ? { guildId: member.guild.id, avatarHash: member.avatar }
       : null,
   );
+}
+
+/**
+ * The same picture as a still, for the image model: Discord serves an
+ * animated avatar as a PNG too.
+ */
+export function stillAvatarUrlOf(user: User, member?: GuildMember | null) {
+  return avatarUrlOf(user, member)?.replace(/\.gif(?=\?)/, ".png") ?? null;
 }

@@ -8,8 +8,13 @@ vi.mock("#root/utilities/GuardedFetch.ts", async (original) => ({
 }));
 
 import type { ReferenceImage } from "../ReferenceImages.ts";
-const { attachReferences, messageReferences, referencesBlock } =
-  await import("../ReferenceImages.ts");
+const {
+  attachReferences,
+  lookUpReferences,
+  messageReferences,
+  referencesBlock,
+} = await import("../ReferenceImages.ts");
+const AIService = (await import("#root/services/AIService.ts")).default;
 const { RefusedUrlError } = await import("#root/utilities/GuardedFetch.ts");
 
 const BOT_ID = "900000000000000001";
@@ -50,7 +55,10 @@ const png = (name: string): FakeAttachment => ({
 
 /** The pictures the extraction looked up, by message. */
 const lookedUp = (
-  entries: [{ id: string }, { url: string; caption?: string }[]][],
+  entries: [
+    { id: string },
+    { url: string; caption?: string; outcome?: string }[],
+  ][],
 ) =>
   new Map(
     entries.map(([{ id }, pictures]) => [
@@ -63,12 +71,13 @@ const referencesOf = (
   message: object,
   repliedTo: object | null,
   pictures: object = new Map(),
+  history: object = new Map(),
 ) =>
   messageReferences({
     message: message as never,
     repliedTo: repliedTo as never,
     pictures: pictures as never,
-    history: new Map() as never,
+    history: history as never,
     botId: BOT_ID,
   });
 
@@ -140,6 +149,111 @@ describe("messageReferences", () => {
     const { references } = await referencesOf(message, repliedTo);
     expect(references.map(({ url }) => url)).toEqual([video]);
     expect(guardedFetch.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+  });
+});
+
+describe("a picture there is nothing to look at behind", () => {
+  /** What is sent and listed once the references have been looked up. */
+  async function sentFor(
+    references: ReferenceImage[],
+    failed: [string, string][] = [],
+    images: string[] = [],
+  ) {
+    const looked = vi.spyOn(AIService, "captionImages").mockResolvedValue({
+      images: [],
+      imagesMap: new Map(),
+      failed: new Map(failed),
+    } as never);
+    const askedBy = said() as never;
+    await lookUpReferences(references, {} as never, { askedBy });
+    const [turn] = attachReferences(
+      [{ role: "user", content: "draw us", images }],
+      references,
+    );
+    return {
+      images: turn.images,
+      lines: numbered(turn.content).length,
+      lookedUp: looked.mock.calls.flatMap(([urls]) => urls),
+    };
+  }
+
+  it("is left out when the lookup of the replied-to message or the chain found it so", async () => {
+    const first = said({ attachments: [png("first")], authorId: BOT_ID });
+    const repliedTo = said({
+      attachments: [png("expired")],
+      repliesTo: first.id,
+    });
+    const message = said({
+      attachments: [png("own"), png("broken")],
+      repliesTo: repliedTo.id,
+    });
+    const { references } = await referencesOf(
+      message,
+      repliedTo,
+      lookedUp([
+        [
+          message,
+          [
+            { url: `${CDN}/own.png`, caption: "a hat" },
+            { url: `${CDN}/broken.png`, outcome: "unreadable" },
+          ],
+        ],
+        [repliedTo, [{ url: `${CDN}/expired.png`, outcome: "unreadable" }]],
+        [first, [{ url: `${CDN}/first.png`, outcome: "refused" }]],
+      ]),
+      new Map([[first.id, first]]),
+    );
+    expect(await sentFor(references)).toEqual({
+      images: [`${CDN}/own.png`],
+      lines: 1,
+      lookedUp: [],
+    });
+  });
+
+  it("is left out when it is only found so now: a refused embed, an expired upload", async () => {
+    const refused = "http://192.168.1.20/still.png";
+    const above = said({ embeds: [{ thumbnail: { url: refused } }] });
+    const repliedTo = said({
+      embeds: [{ image: { url: "https://i.example.com/gone.png" } }],
+      repliesTo: above.id,
+    });
+    const message = said({
+      attachments: [png("own")],
+      repliesTo: repliedTo.id,
+    });
+    const { references } = await referencesOf(
+      message,
+      repliedTo,
+      new Map(),
+      new Map([[above.id, above]]),
+    );
+    expect(references).toHaveLength(3);
+    const sent = await sentFor(
+      references,
+      [
+        [`${CDN}/own.png`, "unreadable"],
+        ["https://i.example.com/gone.png", "unreadable"],
+        [refused, "refused"],
+      ],
+      [`${CDN}/own.png`],
+    );
+    expect(sent).toMatchObject({ images: [], lines: 0 });
+  });
+
+  it("is not the same as one not described in time, which is shown and not asked for again", async () => {
+    const message = said({ attachments: [png("late")] });
+    const { references } = await referencesOf(
+      message,
+      null,
+      lookedUp([
+        [message, [{ url: `${CDN}/late.png`, outcome: "undescribed" }]],
+      ]),
+    );
+    expect(await sentFor(references)).toEqual({
+      images: [`${CDN}/late.png`],
+      lines: 1,
+      lookedUp: [],
+    });
   });
 });
 

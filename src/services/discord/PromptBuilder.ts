@@ -75,14 +75,15 @@ import { prefetch } from "#root/utilities/PromiseMemo.ts";
 import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
 import { presenceVisible } from "#root/services/discord/PresenceVisibility.ts";
 import {
+  stillAvatarUrlOf,
+  type PicturesByMessage,
+} from "#root/services/discord/MessagePictures.ts";
+import {
   addReference,
   attachReferences,
+  lookUpReferences,
   messageReferences,
   referencesBlock,
-} from "#root/services/discord/ReferenceImages.ts";
-import type {
-  PicturesByMessage,
-  ReferenceImage,
 } from "#root/services/discord/ReferenceImages.ts";
 
 import utilities from "#root/utilities.ts";
@@ -178,14 +179,6 @@ async function ensureMentionPopulated(
       );
     }
   }
-}
-
-/**
- * Resolve a Discord member/user to their avatar URL with consistent sizing.
- * Returns null if the source doesn't support displayAvatarURL.
- */
-function resolveAvatarUrl(source: User | GuildMember) {
-  return source?.displayAvatarURL?.({ extension: "png", size: 512 }) || null;
 }
 
 // Canonical Lupos reference for self-portraits: a pinned still of the bot's
@@ -637,7 +630,7 @@ export function prefetchRepliedImageCaption({
     );
     if (!image) return;
     await AIService.captionImages(
-      [image.proxyURL || image.url],
+      [image.url],
       localMongo,
       "IMAGE",
       { askedBy: message },
@@ -777,32 +770,6 @@ function carriesMedia(agentResponse: {
   );
 }
 
-/**
- * Caption the references that have none yet and return their numbered
- * block, null when there are none.
- */
-async function describeReferences(
-  references: ReferenceImage[],
-  localMongo: import("mongodb").MongoClient,
-): Promise<string | null> {
-  const undescribed = references.filter(({ caption }) => !caption);
-  if (undescribed.length) {
-    const { imagesMap } = await AIService.captionImages(
-      undescribed.map(({ url }) => url),
-      localMongo,
-      "IMAGE",
-      { shown: true },
-    );
-    const captions = new Map(
-      [...imagesMap.values()].map(({ url, caption }) => [url, caption]),
-    );
-    for (const reference of undescribed) {
-      reference.caption = captions.get(reference.url);
-    }
-  }
-  return referencesBlock(references);
-}
-
 export async function buildAndGenerateReply({
   conversation,
   memberMentionsCollection,
@@ -914,7 +881,7 @@ export async function buildAndGenerateReply({
   const emojisInMessagePromise = extractEmojisFromAllMessage(
     message,
     localMongo,
-    { shown: true },
+    { askedBy: message, shown: true },
   );
   emojisInMessagePromise.catch(() => {}); // surfaces at its await below
   try {
@@ -1448,7 +1415,8 @@ export async function buildAndGenerateReply({
     }
 
     // Caption attached/replied images and describe them in the context
-    const imageContext = await describeReferences(references, localMongo);
+    await lookUpReferences(references, localMongo, { askedBy: message });
+    const imageContext = referencesBlock(references);
     endStage("refs");
 
     // If it mentions a user with an avatar, use that avatar as the image
@@ -1458,37 +1426,14 @@ export async function buildAndGenerateReply({
     if (message.mentions && message.mentions.users.size > 0) {
       const repliedUserId = cachedMessageReference?.author?.id;
 
-      let mentionedMembersOrUsersWithAvatars:
-        | import("discord.js").Collection<string, GuildMember>
-        | import("discord.js").Collection<string, User> = (
-        message.mentions.members || new Collection<string, GuildMember>()
-      ).filter((member: GuildMember) => {
-        // Exclude bot and the replied-to user (if this is a reply)
-        return (
-          member.id !== bot.id &&
-          member.id !== repliedUserId &&
-          member.user.avatar
-        );
-      });
-
-      if (mentionedMembersOrUsersWithAvatars.size === 0) {
-        mentionedMembersOrUsersWithAvatars = message.mentions.users.filter(
-          (user: User) => {
-            // Exclude bot and the replied-to user (if this is a reply)
-            return (
-              user.id !== bot.id && user.id !== repliedUserId && user.avatar
-            );
-          },
-        );
+      for (const [id, user] of message.mentions.users) {
+        // Not the bot, nor the replied-to user (if this is a reply)
+        if (id === bot.id || id === repliedUserId) continue;
+        const url = stillAvatarUrlOf(user, message.mentions.members?.get(id));
+        if (url) mentionsImageUrls.push({ userId: id, url });
       }
 
-      if (mentionedMembersOrUsersWithAvatars.size > 0) {
-        for (const memberOrUser of mentionedMembersOrUsersWithAvatars.values()) {
-          const avatarUrl = resolveAvatarUrl(memberOrUser);
-          if (avatarUrl) {
-            mentionsImageUrls.push({ userId: memberOrUser.id, url: avatarUrl });
-          }
-        }
+      if (mentionsImageUrls.length > 0) {
         // Attach avatar images as base64 references for generate_image
         // (no text injection — avatar URLs are already per-participant in the system prompt)
         for (const mentionImg of mentionsImageUrls) {
@@ -1539,13 +1484,8 @@ export async function buildAndGenerateReply({
         const matchedUser =
           participantsUsersCollection.get(matchedId) ||
           (matchedId === message.author?.id ? message.author : null);
-        const avatarSource = matchedMember || matchedUser;
-
-        const avatarUrl = resolveAvatarUrl(
-          avatarSource as
-            | import("discord.js").User
-            | import("discord.js").GuildMember,
-        );
+        const pictured = matchedMember?.user ?? matchedUser;
+        const avatarUrl = pictured && stillAvatarUrlOf(pictured, matchedMember);
         if (avatarUrl) {
           mentionsImageUrls.push({ userId: matchedId, url: avatarUrl });
         }
@@ -1687,7 +1627,7 @@ export async function buildAndGenerateReply({
     // faithful to it and fold his current somatic state into the prompt.
     if (isBotSelfPortraitRequest) {
       const canonicalReference =
-        loadCanonicalSelfPortraitReference() || resolveAvatarUrl(bot);
+        loadCanonicalSelfPortraitReference() || stillAvatarUrlOf(bot);
       if (canonicalReference) {
         addReference(references, {
           url: canonicalReference,

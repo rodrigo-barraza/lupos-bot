@@ -12,21 +12,43 @@
 
 import type { Message } from "discord.js";
 
-import { REPLY_CHAIN_DEPTH } from "#root/services/discord/ConversationExtractor.ts";
+import {
+  allPicturesOf,
+  canBeShown,
+  type MessagePicture,
+  type PicturesByMessage,
+} from "#root/services/discord/MessagePictures.ts";
 
-export interface ChainImage {
-  url: string;
+/** How many links before the quoted parent a reply chain is followed. */
+export const REPLY_CHAIN_DEPTH = 4;
+
+export interface ChainImage extends MessagePicture {
   label: string;
   /** The message that carried the picture, so its rules can be found. */
   messageId: string;
 }
 
-/** A message's first still picture: an image attachment, else an embed's. */
+/**
+ * A message's first still picture that can be shown, with what the turn's
+ * lookup found of it: one it carries, else an embed's.
+ */
+function firstShownPictureOf(
+  message: Message,
+  pictures?: PicturesByMessage,
+): MessagePicture | null {
+  const { url, caption, outcome } =
+    allPicturesOf(message, pictures?.get(message.id)).find(canBeShown) ?? {};
+  if (url) return { url, caption, outcome };
+  const still = embeddedStillOf(message);
+  return still ? { url: still } : null;
+}
+
+/** The link of a message's first still picture. */
 export function firstPictureOf(message: Message): string | null {
-  const attachment = message.attachments?.find((candidate) =>
-    Boolean(candidate.contentType?.startsWith("image/")),
-  );
-  if (attachment) return attachment.proxyURL || attachment.url;
+  return firstShownPictureOf(message)?.url ?? null;
+}
+
+function embeddedStillOf(message: Message): string | null {
   for (const embed of message.embeds ?? []) {
     const url =
       embed.image?.proxyURL ||
@@ -61,30 +83,50 @@ async function parentOf(
 }
 
 /**
+ * The ids of a message and of the links above it in its reply chain, as
+ * far up as `known` holds them.
+ */
+export function chainIdsOf(
+  message: Message,
+  known: (id: string) => Message | undefined,
+  depth = Infinity,
+): Set<string> {
+  const ids = new Set([message.id]);
+  let link: Message | undefined = message;
+  while (link && ids.size <= depth) {
+    const parentId: string | undefined = link.reference?.messageId;
+    link = parentId && !ids.has(parentId) ? known(parentId) : undefined;
+    if (link) ids.add(link.id);
+  }
+  return ids;
+}
+
+/**
  * The pictures above `replied` in its chain (not its own), nearest
- * first. `botId` names Lupos's own drawings as his.
+ * first. `botId` names Lupos's own drawings as his; `pictures` are the ones
+ * the turn has looked up.
  */
 export async function earlierChainImages(
   replied: Message | null | undefined,
   botId: string,
   known?: KnownMessages,
-  depth = REPLY_CHAIN_DEPTH,
+  pictures?: PicturesByMessage,
 ): Promise<ChainImage[]> {
   const images: ChainImage[] = [];
   const seen = new Set<string>();
   let link = replied ?? null;
-  for (let step = 1; link && step <= depth; step++) {
+  for (let step = 1; link && step <= REPLY_CHAIN_DEPTH; step++) {
     link = await parentOf(link, known);
     if (!link || seen.has(link.id)) break;
     seen.add(link.id);
-    const url = firstPictureOf(link);
-    if (!url) continue;
+    const picture = firstShownPictureOf(link, pictures);
+    if (!picture) continue;
     const whose =
       link.author?.id === botId
         ? "your own earlier drawing"
         : `posted by ${link.member?.displayName ?? link.author?.username ?? "someone"}`;
     images.push({
-      url,
+      ...picture,
       messageId: link.id,
       label: `EARLIER IN THE REPLY CHAIN (${step} ${step === 1 ? "link" : "links"} above the replied-to message, ${whose})`,
     });
