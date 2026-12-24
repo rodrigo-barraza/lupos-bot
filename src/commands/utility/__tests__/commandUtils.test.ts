@@ -13,12 +13,19 @@ import {
   EMBED_DESCRIPTION_LIMIT,
   MAX_TIMEOUT_DURATION_MS,
 } from "../commandUtils.ts";
+import { startOver } from "./support/gameHarness.ts";
+import type { FakeMember } from "./support/gameHarness.ts";
 import { SlashCommandBuilder } from "discord.js";
 import type {
   ChatInputCommandInteraction,
   Guild,
   GuildMember,
 } from "discord.js";
+
+vi.mock(
+  "#root/services/MongoService.ts",
+  async () => (await import("./support/gameHarness.ts")).mongoServiceMock,
+);
 
 describe("commandUtils", () => {
   describe("getServerAgeYears", () => {
@@ -272,6 +279,19 @@ describe("commandUtils", () => {
       expect(embed.data.description ?? "").not.toContain("💀");
     });
 
+    it("lists nobody both at the top and at the bottom", () => {
+      const embed = buildLeaderboardEmbed({
+        title: "Test Board",
+        color: 0x123456,
+        entries: entries.slice(0, 11),
+        topN: 10,
+        bottomN: 5,
+        formatLine,
+      });
+      const description = embed.data.description ?? "";
+      expect(description.match(/💀 #\d+/g)).toEqual(["💀 #11"]);
+    });
+
     it("includes preamble description and footer, truncated to the embed limit", () => {
       const embed = buildLeaderboardEmbed({
         title: "Test Board",
@@ -338,6 +358,49 @@ describe("commandUtils", () => {
 
       const result = await tryTimeoutMember(member, 60000, "test");
       expect(result).toEqual({ ok: false, error: "boom" });
+    });
+  });
+
+  describe("tryTimeoutMember on a member already timed out", () => {
+    const MINUTE = 60_000;
+    let bob: FakeMember;
+    const timeOut = (duration: number) =>
+      tryTimeoutMember(bob as unknown as GuildMember, duration, "game");
+
+    beforeEach(() => {
+      ({ bob } = startOver());
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("leaves a moderator's timeout alone, shorter or longer", async () => {
+      for (const duration of [MINUTE, 60 * MINUTE]) {
+        const until = bob.timeOutByModerator(duration);
+        expect((await timeOut(5 * MINUTE)).ok).toBe(false);
+        expect(bob.communicationDisabledUntilTimestamp).toBe(until);
+      }
+      expect(bob.timeouts).toEqual([]);
+    });
+
+    it("leaves it alone also when a game had timed them out before", async () => {
+      await timeOut(MINUTE);
+      bob.timeOutByModerator(30 * MINUTE);
+      expect((await timeOut(60 * MINUTE)).ok).toBe(false);
+    });
+
+    it("lengthens a game's timeout but never shortens it", async () => {
+      await timeOut(5 * MINUTE);
+      expect(await timeOut(MINUTE)).toEqual({ ok: true });
+      expect(await timeOut(10 * MINUTE)).toEqual({ ok: true });
+      expect(bob.timeouts).toEqual([5 * MINUTE, 10 * MINUTE]);
+    });
+
+    it("counts one that has run out as none", async () => {
+      bob.timeOutByModerator(MINUTE);
+      await vi.advanceTimersByTimeAsync(MINUTE);
+      expect(await timeOut(MINUTE)).toEqual({ ok: true });
     });
   });
 
