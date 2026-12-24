@@ -1,25 +1,25 @@
 /**
  * Persistence for Heist the Hoard: crash-safe snapshots (a restart
- * refunds every crew member's stake and voids the heist, or finishes the
- * payout of one that was over), the settlement of a finished heist, the
- * heist history, and the per-guild cooldown check.
+ * refunds every crew member's stake and voids the heist, or settles one
+ * that was over), the settlement of a finished heist, the heist history,
+ * and the per-guild cooldown check.
  */
 
 import type { Client } from "discord.js";
-import utilities from "#root/utilities.ts";
+import type { ClientSession } from "mongodb";
 import { getMongoDb } from "../commandUtils.ts";
 import {
-  completeTransfer,
-  returnAbandonedStakes,
-  returnStakes,
+  returnHold,
+  returnStake,
+  spendStake,
   takeStake,
-  useUpStakes,
+  transferGold,
 } from "../gold/goldEscrow.ts";
 import {
   closeInterruptedMessage,
   createSnapshotStore,
 } from "../gold/gameSnapshots.ts";
-import { adjustGold, fetchWallet } from "../gold/goldRepository.ts";
+import { creditGold, fetchWallet } from "../gold/goldRepository.ts";
 import { settleGold } from "../gold/settlement.ts";
 import {
   HEIST_COOLDOWN_MS,
@@ -32,27 +32,6 @@ import type { HeistCrewMember, HeistState } from "./heistGame.ts";
 const ACTIVE_HEISTS_COLLECTION = "LuposActiveHeists";
 const HEIST_HISTORY_COLLECTION = "LuposHeistHistory";
 
-let heistIndexesEnsured = false;
-
-function getActiveHeistsCollection() {
-  const collection = getMongoDb().collection(ACTIVE_HEISTS_COLLECTION);
-  if (!heistIndexesEnsured) {
-    heistIndexesEnsured = true;
-    Promise.all([
-      collection.createIndex({ heistId: 1 }, { unique: true }),
-      getMongoDb()
-        .collection(HEIST_HISTORY_COLLECTION)
-        .createIndex({ guildId: 1, endedAt: -1 }),
-    ]).catch((err: unknown) =>
-      console.error(
-        "Failed to ensure heist indexes:",
-        utilities.errorMessage(err),
-      ),
-    );
-  }
-  return collection;
-}
-
 // ─── Snapshots ────────────────────────────────────────────────────────
 
 interface HeistSnapshot {
@@ -64,15 +43,15 @@ interface HeistSnapshot {
   buyin: number;
   phase: string;
   crew: HeistCrewMember[];
-  /** Set once the heist is over: what is left to pay, also after a restart. */
-  settlement?: HeistSettlement;
+  /** Set once the heist is over: it is settled by this, not refunded. */
+  ending?: HeistEnding;
   updatedAt: number;
 }
 
 const snapshots = createSnapshotStore<HeistSnapshot>(
   "heist",
   "heistId",
-  getActiveHeistsCollection,
+  ACTIVE_HEISTS_COLLECTION,
 );
 
 function buildHeistSnapshot(heistId: string, state: HeistState): HeistSnapshot {
@@ -115,25 +94,36 @@ export function takeCrewStake(
 /** Gives one stake back. Resolves with whether it went through. */
 export function returnCrewStake(
   state: HeistState,
-  member: HeistCrewMember,
+  { userId, stakeKey }: HeistCrewMember,
   heistId: string,
   cause: string,
 ) {
-  return settleGold(`heist stake ${member.stakeKey ?? member.userId}`, () =>
-    returnStakes(state.guildId, [member], state.buyin, "heist_refund", {
-      gameId: heistId,
-      cause,
-    }),
+  const stake = { userId, stakeKey, amount: state.buyin };
+  const meta = { gameId: heistId, cause };
+  return settleGold(`heist stake ${stakeKey}`, () =>
+    returnHold(state.guildId, stake, "heist_refund", meta),
   );
+}
+
+/** Returns the whole crew's stakes within a settlement. */
+async function returnCrewStakes(
+  session: ClientSession,
+  { guildId, crew, buyin }: Pick<HeistState, "guildId" | "crew" | "buyin">,
+  meta: Record<string, unknown>,
+) {
+  for (const member of crew) {
+    await returnStake(session, guildId, member, buyin, "heist_refund", meta);
+  }
 }
 
 // ─── Settlement ───────────────────────────────────────────────────────
 
-/** Everything a finished heist still has to move, decided once. */
-interface HeistSettlement {
+/** How a heist ended, which is all its settlement needs to know. */
+interface HeistEnding {
   wolfId: string;
   stakesReturned: boolean;
-  /** The history entry; its `loot` is what the hoard could give. */
+  hoardPct: number;
+  /** The history entry but for its loot. */
   record: {
     heistId: string;
     guildId: string;
@@ -142,7 +132,6 @@ interface HeistSettlement {
     buyin: number;
     crew: HeistCrewMember[];
     tier: HeistOutcome["tier"];
-    loot: number;
     successes: number;
     stageResults: { kind: string; pointId: string; success: boolean }[];
     startedAt: number;
@@ -158,18 +147,16 @@ export interface HeistPayout {
   hoardBalance: number;
 }
 
-/** Decides the loot by what the hoard holds now. */
-async function planSettlement(
+function describeEnding(
   heistId: string,
   state: HeistState,
   outcome: HeistOutcome,
   wolfId: string,
-): Promise<HeistSettlement> {
-  const wolfWallet =
-    outcome.hoardPct > 0 ? await fetchWallet(state.guildId, wolfId) : null;
+): HeistEnding {
   return {
     wolfId,
     stakesReturned: outcome.stakesReturned,
+    hoardPct: outcome.hoardPct,
     record: {
       heistId,
       guildId: state.guildId,
@@ -178,7 +165,6 @@ async function planSettlement(
       buyin: state.buyin,
       crew: state.crew,
       tier: outcome.tier,
-      loot: computeHeistLoot(wolfWallet?.balance ?? 0, outcome.hoardPct),
       successes: state.stageResults.filter((stage) => stage.success).length,
       stageResults: state.stageResults.map(({ kind, pointId, success }) => ({
         kind,
@@ -191,110 +177,111 @@ async function planSettlement(
   };
 }
 
-/** Moves the loot from the hoard to the crew, all of it or nothing. */
-async function payLoot({
-  wolfId,
-  record,
-}: HeistSettlement): Promise<HeistPayout> {
-  const { heistId, guildId, loot, crew, tier } = record;
+/** Moves the loot, by what the hoard holds now, from the wolf to the crew. */
+async function payLoot(
+  session: ClientSession,
+  { wolfId, hoardPct, record }: HeistEnding,
+): Promise<HeistPayout> {
+  const { heistId, guildId, crew, tier } = record;
+  const hoard = await fetchWallet(guildId, wolfId, session);
+  const hoardBalance = hoard?.balance ?? 0;
+  const loot = computeHeistLoot(hoardBalance, hoardPct);
+  if (loot <= 0) return { loot: 0, shares: [], hoardBalance };
+
   const shares = splitHeistLoot(loot, crew.length);
-  const hoardBalance =
-    loot > 0
-      ? await completeTransfer(
-          guildId,
-          wolfId,
-          "heist_loot",
-          `${heistId}:loot`,
-          crew.map(({ userId, username, displayName }, index) => ({
-            userId,
-            amount: shares[index],
-            reason: "heist_loot",
-            userInfo: { username, displayName },
-            meta: { heistId },
-          })),
-          { heistId, tier },
-        )
-      : null;
-  return hoardBalance === null
-    ? { loot: 0, shares: [], hoardBalance: 0 }
-    : { loot, shares, hoardBalance };
+  const { balance } = await transferGold(
+    session,
+    guildId,
+    { userId: wolfId },
+    "heist_loot",
+    crew.map(({ userId, username, displayName }, index) => ({
+      userId,
+      amount: shares[index],
+      reason: "heist_loot",
+      userInfo: { username, displayName },
+      meta: { heistId },
+    })),
+    { heistId, tier },
+  );
+  return { loot, shares, hoardBalance: balance };
 }
 
 /** Forfeited stakes flow into the hoard — closed loop. */
-async function forfeitStakes({ wolfId, record }: HeistSettlement) {
-  const { heistId, guildId, crew, buyin } = record;
-  await useUpStakes(guildId, crew, "heist_stake");
-  const hoard = await adjustGold(
-    guildId,
-    wolfId,
-    buyin * crew.length,
-    "heist_stake",
-    {
-      userInfo: { username: "Lupos", displayName: "Lupos" },
-      meta: { heistId, forfeited: true },
-      key: `${heistId}:forfeit`,
-    },
-  );
-  if (!hoard.ok) throw new Error("forfeited stakes not credited");
-  return { loot: 0, shares: [], hoardBalance: hoard.balance };
-}
-
-/**
- * Moves everything a finished heist owes, then records it (the history is
- * also the data source for the guild cooldown). Every step is safe to
- * repeat, and the snapshot goes last. Throws when Mongo did not take all.
- */
-async function executeSettlement(
-  settlement: HeistSettlement,
+async function forfeitStakes(
+  session: ClientSession,
+  { wolfId, record }: HeistEnding,
 ): Promise<HeistPayout> {
-  const { record } = settlement;
   const { heistId, guildId, crew, buyin } = record;
-  let payout: HeistPayout;
-  if (settlement.stakesReturned) {
-    payout = await payLoot(settlement);
-    await returnStakes(guildId, crew, buyin, "heist_refund", {
-      gameId: heistId,
-    });
-  } else {
-    payout = await forfeitStakes(settlement);
-  }
-  await getMongoDb()
-    .collection(HEIST_HISTORY_COLLECTION)
-    .updateOne(
-      { heistId },
-      { $set: { ...record, loot: payout.loot } },
-      { upsert: true },
-    );
-  await snapshots.remove(heistId);
-  return payout;
+  for (const member of crew) await spendStake(session, guildId, member);
+  const hoardBalance = await creditGold(session, guildId, {
+    userId: wolfId,
+    amount: buyin * crew.length,
+    reason: "heist_stake",
+    userInfo: { username: "Lupos", displayName: "Lupos" },
+    meta: { heistId, forfeited: true },
+  });
+  return { loot: 0, shares: [], hoardBalance };
 }
 
 /**
- * Settles a finished heist. What it owes is decided and written down before
- * any gold moves, so a restart in between finishes the payout instead of
- * refunding the crew. Resolves with what was paid, or with null when Mongo
- * did not take it yet and it is being retried.
+ * Moves everything a finished heist owes and records it, once. The history
+ * entry is what the guild's cooldown runs from.
+ */
+function payHeist(ending: HeistEnding): Promise<HeistPayout> {
+  const { record, stakesReturned } = ending;
+  const { heistId } = record;
+  return snapshots.settle(heistId, async (session) => {
+    const payout = await (stakesReturned ? payLoot : forfeitStakes)(
+      session,
+      ending,
+    );
+    if (stakesReturned) {
+      await returnCrewStakes(session, record, { gameId: heistId });
+    }
+    await getMongoDb()
+      .collection(HEIST_HISTORY_COLLECTION)
+      .insertOne({ ...record, loot: payout.loot }, { session });
+    return payout;
+  });
+}
+
+/**
+ * Settles a finished heist, then calls `onSettled`. Resolves with what was
+ * paid, or with null when Mongo did not take it yet: then it is retried,
+ * and the ending written down first lets a restart in between settle it
+ * instead of refunding the crew.
  */
 export async function settleHeist(
   heistId: string,
   state: HeistState,
   outcome: HeistOutcome,
   wolfId: string,
+  onSettled: () => void,
 ): Promise<HeistPayout | null> {
-  let settlement: HeistSettlement | null = null;
+  const ending = describeEnding(heistId, state, outcome, wolfId);
   let payout: HeistPayout | null = null;
   await settleGold(`heist ${heistId}`, async () => {
-    settlement ??= await planSettlement(heistId, state, outcome, wolfId);
-    const written = await snapshots.save(heistId, {
+    await snapshots.save(heistId, {
       ...buildHeistSnapshot(heistId, state),
       // The heist is over: there is nothing left on its message to interrupt.
       currentMessageId: null,
-      settlement,
+      ending,
     });
-    if (!written) throw new Error("settlement not written down");
-    payout = await executeSettlement(settlement);
+    payout = await payHeist(ending);
+    onSettled();
   });
   return payout;
+}
+
+/** Returns every stake of a heist that did not take place, once. */
+function voidStakes(
+  heistId: string,
+  heist: Pick<HeistState, "guildId" | "crew" | "buyin">,
+  cause: string,
+) {
+  return snapshots.settle(heistId, (session) =>
+    returnCrewStakes(session, heist, { gameId: heistId, cause }),
+  );
 }
 
 /**
@@ -303,96 +290,61 @@ export async function settleHeist(
  */
 export function refundHeist(
   heistId: string,
-  { guildId, crew, buyin }: Pick<HeistState, "guildId" | "crew" | "buyin">,
+  state: HeistState,
   cause: string,
 ): Promise<boolean> {
-  return settleGold(`voided heist ${heistId}`, async () => {
-    await returnStakes(guildId, crew, buyin, "heist_refund", {
-      gameId: heistId,
-      cause,
-    });
-    await snapshots.remove(heistId);
-  });
+  return settleGold(`voided heist ${heistId}`, () =>
+    voidStakes(heistId, state, cause),
+  );
 }
 
 // ─── Cooldown ─────────────────────────────────────────────────────────
 
 /**
- * Milliseconds until this guild may heist again (0 = ready now).
- * The cooldown runs from the END of the last completed heist.
+ * Milliseconds until this guild may heist again (0 = ready now). The
+ * cooldown runs from the END of the last heist, also of one that was over
+ * when the bot restarted and is still to be settled. Rejects when that
+ * cannot be read.
  */
 export async function getHeistCooldownRemaining(
   guildId: string,
 ): Promise<number> {
-  try {
-    const last = await getMongoDb()
-      .collection(HEIST_HISTORY_COLLECTION)
-      .find({ guildId })
-      .sort({ endedAt: -1 })
-      .limit(1)
-      .toArray();
-    if (last.length === 0) return 0;
-    const elapsed = Date.now() - (last[0].endedAt as number);
-    return Math.max(0, HEIST_COOLDOWN_MS - elapsed);
-  } catch (err: unknown) {
-    console.error(
-      "[heist] Cooldown check failed:",
-      utilities.errorMessage(err),
-    );
-    return 0;
-  }
+  const db = getMongoDb();
+  const [last] = await db
+    .collection(HEIST_HISTORY_COLLECTION)
+    .find({ guildId })
+    .sort({ endedAt: -1 })
+    .limit(1)
+    .toArray();
+  const unsettled = await db
+    .collection<HeistSnapshot>(ACTIVE_HEISTS_COLLECTION)
+    .findOne({ guildId, ending: { $exists: true } });
+  const endedAt = unsettled?.ending?.record.endedAt ?? last?.endedAt ?? 0;
+  return Math.max(0, HEIST_COOLDOWN_MS - (Date.now() - endedAt));
 }
 
 // ─── Boot Reconciliation ──────────────────────────────────────────────
 
-/** Resolves with whether the heist's gold is settled. */
-async function reconcileHeist(client: Client, doc: HeistSnapshot) {
-  const { heistId, settlement } = doc;
-  if (settlement) {
-    return settleGold(`heist ${heistId}`, async () => {
-      await executeSettlement(settlement);
-    });
-  }
-  const refunded = await refundHeist(heistId, doc, "restart");
+async function settleInterrupted(client: Client, doc: HeistSnapshot) {
+  if (doc.ending) return payHeist(doc.ending);
+  await voidStakes(doc.heistId, doc, "restart");
   await closeInterruptedMessage(
     client,
     doc,
-    `⚠️ The heist was interrupted by a bot restart — all stakes ${refunded ? "refunded" : "are on their way back"}. The wolf stirs, none the wiser.`,
+    "⚠️ The heist was interrupted by a bot restart — all stakes refunded. The wolf stirs, none the wiser.",
   );
-  if (!refunded) await snapshots.markAnnounced(heistId);
-  return refunded;
 }
 
 /**
- * On boot: refund every crew member of an interrupted heist (a restart
- * voids it — nobody loses gold to a redeploy), finish paying one that was
- * over, then return the stakes no snapshot accounts for. One bad doc never
- * aborts the loop.
+ * Settles the heists an earlier process left: a restart voids a heist
+ * (nobody loses gold to a redeploy) unless it was over. Rejects while one
+ * is left.
  */
-export async function reconcileInterruptedHeists(client: Client) {
-  await settleGold("the interrupted heists", async () => {
-    const docs = await snapshots.fetchInterrupted();
-    if (docs.length > 0) {
-      console.log(
-        `🏦 [heist] Reconciling ${docs.length} interrupted heist${docs.length !== 1 ? "s" : ""} after restart`,
-      );
-    }
-    const unpaid = new Set<string>();
-    for (const doc of docs) {
-      const settled = await reconcileHeist(client, doc).catch(
-        (err: unknown) => {
-          console.error(
-            `[heist] Error reconciling ${doc.heistId}:`,
-            utilities.errorMessage(err),
-          );
-          return false;
-        },
-      );
-      if (settled) continue;
-      for (const { stakeKey } of doc.crew) {
-        if (stakeKey) unpaid.add(stakeKey);
-      }
-    }
-    await returnAbandonedStakes("heist_stake", "heist_refund", unpaid);
+export function recoverHeists(client: Client) {
+  return snapshots.recover({
+    settleOne: (doc) => settleInterrupted(client, doc),
+    stakesOf: ({ crew }) => crew,
+    reason: "heist_stake",
+    refundReason: "heist_refund",
   });
 }

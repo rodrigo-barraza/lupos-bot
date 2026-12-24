@@ -1,12 +1,19 @@
 /**
  * Crash snapshots of the games in flight, one document per game: what
  * deathroll, royale and heist need to finish or void a game after a
- * restart. A snapshot is deleted only once its game's gold is settled.
+ * restart. A game's settlement deletes its snapshot in the transaction
+ * that moves the gold, so a snapshot that is still there is still owed.
  */
 
-import type { Client, Guild, GuildTextBasedChannel } from "discord.js";
-import type { Collection, Document } from "mongodb";
-import { PROCESS_STARTED_AT, writeInOrder } from "./settlement.ts";
+import type { Client, GuildTextBasedChannel } from "discord.js";
+import type { ClientSession, Document } from "mongodb";
+import utilities from "#root/utilities.ts";
+import { getMongoDb } from "../commandUtils.ts";
+import { returnAbandonedStakes } from "./goldEscrow.ts";
+import type { Stake } from "./goldEscrow.ts";
+import type { GoldReason } from "./goldRepository.ts";
+import { GOLD_TIMEOUT_MS, inTransaction, once } from "./goldTransaction.ts";
+import { PROCESS_STARTED_AT } from "./settlement.ts";
 
 interface InterruptedGame {
   guildId: string;
@@ -17,60 +24,107 @@ interface InterruptedGame {
 export function createSnapshotStore<Snapshot extends InterruptedGame>(
   label: string,
   idField: "gameId" | "heistId",
-  getCollection: () => Collection,
+  collectionName: string,
 ) {
-  const inOrder = (id: string, action: string, write: () => Promise<unknown>) =>
-    writeInOrder(
-      `${label}:${id}`,
-      `[${label}] Failed to ${action} the snapshot of ${id}`,
-      write,
-    );
+  const snapshots = () => getMongoDb().collection(collectionName);
+  /** The latest write of each game that is not through yet. */
+  const lastWrites = new Map<string, Promise<void>>();
 
-  return {
-    /** Never rejects: resolves with whether the snapshot was written. */
-    save(id: string, fields: Partial<Snapshot>, unset: string[] = []) {
-      const update: Document = { $set: { ...fields, [idField]: id } };
-      if (unset.length > 0) {
-        update.$unset = Object.fromEntries(unset.map((name) => [name, ""]));
+  /** Upserts a snapshot, behind its earlier writes. Never rejects. */
+  function save(
+    id: string,
+    fields: Partial<Snapshot>,
+    unset: string[] = [],
+  ): Promise<void> {
+    const update: Document = { $set: { ...fields, [idField]: id } };
+    if (unset.length > 0) {
+      update.$unset = Object.fromEntries(unset.map((name) => [name, ""]));
+    }
+    const write = async () => {
+      try {
+        await snapshots().updateOne({ [idField]: id }, update, {
+          upsert: true,
+          timeoutMS: GOLD_TIMEOUT_MS,
+        });
+      } catch (error: unknown) {
+        console.error(
+          `[${label}] Failed to write the snapshot of ${id}:`,
+          utilities.errorMessage(error),
+        );
       }
-      return inOrder(id, "write", () =>
-        getCollection().updateOne({ [idField]: id }, update, { upsert: true }),
-      );
-    },
+    };
+    const current = (lastWrites.get(id) ?? Promise.resolve()).then(write);
+    lastWrites.set(id, current);
+    void current.then(() => {
+      if (lastWrites.get(id) === current) lastWrites.delete(id);
+    });
+    return current;
+  }
 
-    /**
-     * The interruption has been announced (and whatever else `unset`
-     * stands for done): a later start must not do it again while the
-     * game's gold is still to be settled.
-     */
-    markAnnounced(id: string, unset: string[] = []) {
-      return inOrder(id, "mark", () =>
-        getCollection().updateOne(
-          { [idField]: id },
-          {
-            $set: { currentMessageId: null },
-            ...(unset.length > 0
-              ? { $unset: Object.fromEntries(unset.map((name) => [name, ""])) }
-              : {}),
-          },
-        ),
-      );
-    },
+  /**
+   * Settles a game for good: `work` moves its gold, paid out or returned,
+   * and the snapshot goes with it. A game has one outcome: settling it
+   * again, in whatever way, returns the first. Rejects when Mongo did not
+   * take it or did not answer.
+   */
+  async function settle<Outcome>(
+    id: string,
+    work: (session: ClientSession) => Promise<Outcome>,
+  ): Promise<Outcome> {
+    // A write still on its way would bring the snapshot back.
+    await lastWrites.get(id);
+    return inTransaction(async (session) => {
+      const outcome = await once(session, `${label}:${id}`, work);
+      await snapshots().deleteOne({ [idField]: id }, { session });
+      return outcome;
+    });
+  }
 
-    /** Never rejects: resolves with whether the snapshot is gone. */
-    remove(id: string) {
-      return inOrder(id, "delete", () =>
-        getCollection().deleteOne({ [idField]: id }),
+  /**
+   * After a restart: settles every game an earlier process left behind,
+   * then returns the stakes no snapshot accounts for. One game in trouble
+   * does not keep the others waiting. Rejects while any of it is left.
+   */
+  async function recover(games: {
+    settleOne: (game: Snapshot) => Promise<unknown>;
+    stakesOf: (game: Snapshot) => Stake[];
+    reason: GoldReason;
+    refundReason: GoldReason;
+  }) {
+    const interrupted = (await snapshots()
+      .find({ updatedAt: { $not: { $gte: PROCESS_STARTED_AT } } })
+      .toArray()) as unknown as Snapshot[];
+    if (interrupted.length > 0) {
+      console.log(
+        `[${label}] Settling ${interrupted.length} interrupted games`,
       );
-    },
+    }
+    const unsettled: Snapshot[] = [];
+    for (const game of interrupted) {
+      try {
+        await games.settleOne(game);
+      } catch (error: unknown) {
+        unsettled.push(game);
+        console.error(
+          `[${label}] Could not settle an interrupted game:`,
+          utilities.errorMessage(error),
+        );
+      }
+    }
+    const claimed = unsettled
+      .flatMap(games.stakesOf)
+      .flatMap(({ stakeKey }) => stakeKey ?? []);
+    await returnAbandonedStakes(
+      games.reason,
+      games.refundReason,
+      new Set(claimed),
+    );
+    if (unsettled.length > 0) {
+      throw new Error(`${unsettled.length} interrupted games not settled`);
+    }
+  }
 
-    /** The games an earlier process left behind, never one of this one's. */
-    async fetchInterrupted() {
-      return (await getCollection()
-        .find({ updatedAt: { $not: { $gte: PROCESS_STARTED_AT } } })
-        .toArray()) as unknown as Snapshot[];
-    },
-  };
+  return { save, settle, recover };
 }
 
 /** Adds a notice to an interrupted game's message and takes its buttons. */
@@ -78,18 +132,17 @@ export async function closeInterruptedMessage(
   client: Client,
   game: InterruptedGame,
   notice: string,
-): Promise<Guild | null> {
+) {
+  if (!game.channelId || !game.currentMessageId) return;
   const guild = await client.guilds.fetch(game.guildId).catch(() => null);
-  if (!guild || !game.channelId || !game.currentMessageId) return guild;
-  const channel = (await guild.channels
+  const channel = (await guild?.channels
     .fetch(game.channelId)
-    .catch(() => null)) as GuildTextBasedChannel | null;
-  if (!channel?.isTextBased()) return guild;
+    .catch(() => null)) as GuildTextBasedChannel | null | undefined;
+  if (!channel?.isTextBased()) return;
   const message = await channel.messages
     .fetch(game.currentMessageId)
     .catch(() => null);
   await message
     ?.edit({ content: `${message.content}\n\n${notice}`, components: [] })
     .catch(() => {});
-  return guild;
 }

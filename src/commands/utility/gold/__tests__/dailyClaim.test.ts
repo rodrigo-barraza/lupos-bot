@@ -113,6 +113,17 @@ describe("a streak", () => {
   });
 });
 
+describe("a streak that chat kept alive", () => {
+  it("is on the leaderboard too", async () => {
+    claimedAgo(72);
+    chatted("2030-03-08");
+    chatted("2030-03-09");
+    const { entries } = await fetchGoldLeaderboard(guild.id);
+    expect(entries.find(({ userId }) => userId === "11")?.dailyStreak).toBe(5);
+    expect(await claim("11")).toMatchObject({ claimed: true, streak: 6 });
+  });
+});
+
 describe("the starting hoard", () => {
   const seed = () => seedHoard(guild.id, BOT_ID, 100, NAMES);
 

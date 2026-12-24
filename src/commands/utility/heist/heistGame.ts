@@ -18,6 +18,7 @@ import type {
   ChatInputCommandInteraction,
   Collection,
   Guild,
+  GuildMember,
   GuildTextBasedChannel,
   Message,
 } from "discord.js";
@@ -29,6 +30,7 @@ import {
 } from "../deathroll/posting.ts";
 import type { Stake } from "../gold/goldEscrow.ts";
 import { formatGold } from "../gold/goldMath.ts";
+import { userInfoFromMember } from "../gold/goldRepository.ts";
 import { ensureWolfWallet } from "../gold/luposAgentGold.ts";
 import {
   HEIST_BIG_SCORE_PCT,
@@ -65,9 +67,8 @@ import {
   takeCrewStake,
 } from "./heistPersistence.ts";
 import type { HeistPayout } from "./heistPersistence.ts";
-
-/** The end reason of a collector this module stopped itself. */
-const STOPPED = "manually stopped";
+import { STOPPED, playStage, stopWithMessage } from "./stage.ts";
+import type { StageOutcome } from "./stage.ts";
 
 // ─── State ────────────────────────────────────────────────────────────
 
@@ -256,7 +257,18 @@ export async function executeHeist(interaction: ChatInputCommandInteraction) {
 
 /** Why the hoard cannot be hit now, or what it holds when it can. */
 async function scoutHoard(guildId: string, wolfId: string) {
-  const cooldownRemaining = await getHeistCooldownRemaining(guildId);
+  const cooldownRemaining = await getHeistCooldownRemaining(guildId).catch(
+    (error: unknown) => {
+      console.error("[heist] Cooldown check failed:", error);
+      return null;
+    },
+  );
+  if (cooldownRemaining === null) {
+    return {
+      refusal:
+        "🏦 I can't tell how long ago the hoard was last hit — try again in a bit.",
+    };
+  }
   if (cooldownRemaining > 0) {
     const readyAtUnix = Math.floor((Date.now() + cooldownRemaining) / 1000);
     return {
@@ -296,8 +308,7 @@ async function openLobby(
   const host = {
     userId: interaction.user.id,
     stakeKey: interaction.id,
-    username: interaction.user.username,
-    displayName: hostMember?.displayName ?? interaction.user.username,
+    ...userInfoFromMember(hostMember, interaction.user),
   };
   const state = createHeistState({
     guildId: guild.id,
@@ -443,10 +454,7 @@ async function handleJoin(
   const member = {
     userId,
     stakeKey: bi.id,
-    username: bi.user.username,
-    displayName:
-      (bi.member as { displayName?: string } | null)?.displayName ??
-      bi.user.username,
+    ...userInfoFromMember(bi.member as GuildMember | null, bi.user),
   };
   state.joining.add(userId);
   const stake = await takeCrewStake(state, member, heistId);
@@ -587,64 +595,6 @@ async function runHeist(
   await finishHeist(bi.guild!, channel, heistId, state);
 }
 
-interface StageOutcome {
-  success: boolean;
-  detail: string;
-  /** What the stage's message says about it. */
-  note: string;
-}
-
-/** The part of a collector a stage uses, whatever it collects. */
-interface StageCollector<Item> {
-  stop(reason?: string): void;
-  on(event: "collect", listener: (item: Item) => void): unknown;
-  on(
-    event: "end",
-    listener: (collected: unknown, reason: string) => void,
-  ): unknown;
-}
-
-/**
- * Plays one stage until `judge` returns an outcome or time runs out. Only
- * running out of time is the crew's failure: a stage whose message or
- * channel was taken away rejects, which voids the heist.
- */
-function playStage<Item>(stage: {
-  message: Message;
-  collector: StageCollector<Item>;
-  judge: (item: Item) => Promise<StageOutcome | null>;
-  timeUp: StageOutcome;
-}): Promise<{ success: boolean; detail: string }> {
-  const { message, collector, judge, timeUp } = stage;
-  const content = message.content;
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const settle = async ({ success, detail, note }: StageOutcome) => {
-      if (settled) return;
-      settled = true;
-      collector.stop(STOPPED);
-      await message
-        .edit({ content: `${content}\n\n${note}`, components: [] })
-        .catch(() => {});
-      resolve({ success, detail });
-    };
-
-    collector.on("collect", async (item: Item) => {
-      try {
-        const outcome = await judge(item);
-        if (outcome) await settle(outcome);
-      } catch (error: unknown) {
-        console.error("Error in heist stage:", error);
-      }
-    });
-    collector.on("end", (_collected: unknown, reason: string) => {
-      if (settled || reason === STOPPED) return;
-      if (reason === "time") void settle(timeUp);
-      else reject(new Error(`stage ended by ${reason}`));
-    });
-  });
-}
-
 function buildStageButton(
   customId: string,
   label: string,
@@ -718,9 +668,9 @@ async function runSneakStage(
       .catch(() => {});
   }, delay);
 
-  const judge = async (bi: ButtonInteraction): Promise<StageOutcome | null> => {
+  const judge = (bi: ButtonInteraction): StageOutcome | null => {
     if (bi.user.id !== pointId) {
-      await replyPrivately(
+      void replyPrivately(
         bi,
         "🤫 You're not on point — don't blow this for the crew!",
       );
@@ -728,7 +678,7 @@ async function runSneakStage(
     }
     const verdict = judgeSneakClick(Date.now(), goSignalAt ?? Infinity);
     clearTimeout(flipTimer);
-    await bi.deferUpdate().catch(() => {});
+    void bi.deferUpdate().catch(() => {});
     if (verdict === "too_early") {
       return {
         success: false,
@@ -784,13 +734,13 @@ async function runLockStage(
     ),
   );
 
-  const judge = async (bi: ButtonInteraction): Promise<StageOutcome | null> => {
+  const judge = (bi: ButtonInteraction): StageOutcome | null => {
     if (bi.user.id !== pointId) {
-      await replyPrivately(bi, "🔓 Not your lock — hands off!");
+      void replyPrivately(bi, "🔓 Not your lock — hands off!");
       return null;
     }
     const roll = Math.floor(Math.random() * 101);
-    await bi.deferUpdate().catch(() => {});
+    void bi.deferUpdate().catch(() => {});
     return roll >= LOCKPICK_THRESHOLD
       ? {
           success: true,
@@ -839,18 +789,18 @@ async function runRiddleStage(
   );
 
   let guesses = 0;
-  const judge = async (guess: Message): Promise<StageOutcome | null> => {
+  const judge = (guess: Message): StageOutcome | null => {
     guesses++;
     const guessNumber = guesses;
     if (matchesRiddleAnswer(guess.content, answers)) {
-      await guess.react("✅").catch(() => {});
+      void guess.react("✅").catch(() => {});
       return {
         success: true,
         detail: `answered in ${guessNumber} guess${guessNumber !== 1 ? "es" : ""}`,
         note: `🧩 <@${guess.author.id}> answers **${answers[0]}** — the dream-wolf nods. **Clean!**`,
       };
     }
-    await guess.react("❌").catch(() => {});
+    void guess.react("❌").catch(() => {});
     if (guessNumber < RIDDLE_MAX_GUESSES) return null;
     return {
       success: false,
@@ -859,12 +809,15 @@ async function runRiddleStage(
     };
   };
 
+  const collector = channel.createMessageCollector({
+    time: RIDDLE_TIME_MS,
+    filter: (m: Message) => crewIds.has(m.author.id) && !m.author.bot,
+  });
+  stopWithMessage(collector, message);
+
   return playStage({
     message,
-    collector: channel.createMessageCollector({
-      time: RIDDLE_TIME_MS,
-      filter: (m: Message) => crewIds.has(m.author.id) && !m.author.bot,
-    }),
+    collector,
     judge,
     timeUp: {
       success: false,
@@ -876,14 +829,14 @@ async function runRiddleStage(
 
 // ─── Finale ───────────────────────────────────────────────────────────
 
-/** Said instead of figures while Mongo has not taken the settlement yet. */
-const SETTLEMENT_PENDING = "-# 🪙 The gold is still changing hands.";
+/** Said instead of figures while Mongo has not taken the settlement. */
+const SETTLEMENT_PENDING = "-# 🪙 The gold could not change hands yet.";
 
 function describeScore(
   state: HeistState,
   outcome: HeistOutcome,
   payout: HeistPayout | null,
-) {
+): string {
   if (payout?.loot === 0) {
     return `🏦 The vault was somehow empty — stakes returned, nothing gained.`;
   }
@@ -903,31 +856,39 @@ function describeScore(
   );
 }
 
+/** `mauled`: whether the wolf's timeout stands for anyone on the crew. */
 function describeBust(
   state: HeistState,
   outcome: HeistOutcome,
   payout: HeistPayout | null,
+  mauled: boolean,
 ) {
   const forfeited = formatGold(state.buyin * state.crew.length);
   const bust = outcome.mauled
-    ? `🩸 **MAULED.** The wolf was awake the whole time. He takes the crew's stakes (**${forfeited}**) and a minute of their dignity.\n` +
-      `-# 💰 Anyone can /gold ransom them out. The wolf finds this funny.\n`
+    ? `🩸 **MAULED.** The wolf was awake the whole time. He takes the crew's stakes (**${forfeited}**)${mauled ? " and a minute of their dignity" : ""}.\n` +
+      (mauled
+        ? `-# 💰 Anyone can /gold ransom them out. The wolf finds this funny.\n`
+        : "")
     : `🚨 **BUSTED!** One slip too many — the crew scatters empty-handed and the wolf keeps the stakes (**${forfeited}**).\n`;
   return payout
     ? `${bust}The hoard swells to **${formatGold(payout.hoardBalance)}**.`
     : bust + SETTLEMENT_PENDING;
 }
 
-async function maulCrew(guild: Guild, state: HeistState) {
+/** Times the crew out. Resolves with whether it stands for any of them. */
+async function maulCrew(guild: Guild, state: HeistState): Promise<boolean> {
+  let mauled = false;
   for (const { userId } of state.crew) {
     const member = await guild.members.fetch(userId).catch(() => null);
     if (!member) continue;
-    await tryTimeoutMember(
+    const { ok } = await tryTimeoutMember(
       member,
       MAULED_TIMEOUT_MS,
       "Mauled by the wolf guarding his hoard (failed heist)",
     );
+    mauled ||= ok;
   }
+  return mauled;
 }
 
 async function finishHeist(
@@ -940,9 +901,11 @@ async function finishHeist(
   const successes = successCount(state);
   const outcome = computeHeistOutcome(successes);
   const wolfId = guild.client.user!.id;
-  const payout = await settleHeist(heistId, state, outcome, wolfId);
-  releaseGuild(heistId, state.guildId);
-  if (outcome.mauled) await maulCrew(guild, state);
+  // Until it is settled, only this process knows that the cooldown runs.
+  const payout = await settleHeist(heistId, state, outcome, wolfId, () =>
+    releaseGuild(heistId, state.guildId),
+  );
+  const mauled = outcome.mauled && (await maulCrew(guild, state));
 
   const recap = state.stageResults
     .map(
@@ -952,6 +915,6 @@ async function finishHeist(
     .join("\n");
   const describe = outcome.stakesReturned ? describeScore : describeBust;
   await postInChannel(channel, {
-    content: `🏦 **HEIST COMPLETE — ${successes}/3**\n${recap}\n\n${describe(state, outcome, payout)}`,
+    content: `🏦 **HEIST COMPLETE — ${successes}/3**\n${recap}\n\n${describe(state, outcome, payout, mauled)}`,
   });
 }

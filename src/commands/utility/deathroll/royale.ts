@@ -27,7 +27,7 @@ import type {
 } from "discord.js";
 import { shuffleArray, tryTimeoutMember } from "../commandUtils.ts";
 import type { Stake } from "../gold/goldEscrow.ts";
-import { fetchWallet } from "../gold/goldRepository.ts";
+import { fetchWallet, userInfoFromMember } from "../gold/goldRepository.ts";
 import { HOUSE_RAKE, computeRoyalePot, formatGold } from "../gold/goldMath.ts";
 import { BASE_TIMEOUT, BASE_TIMEOUT_MINUTES } from "./mmr.ts";
 import {
@@ -431,8 +431,7 @@ export async function executeDeathrollRoyale(
   const host = {
     userId: interaction.user.id,
     stakeKey: interaction.id,
-    username: interaction.user.username,
-    displayName: member.displayName,
+    ...userInfoFromMember(member, interaction.user),
   };
   const state = createRoyaleState({
     guildId: interaction.guild!.id,
@@ -578,8 +577,7 @@ async function handleJoin(
   const player = {
     userId,
     stakeKey: buttonInteraction.id,
-    username: buttonInteraction.user.username,
-    displayName: member.displayName,
+    ...userInfoFromMember(member, buttonInteraction.user),
   };
   state.joining.add(userId);
   const entry = await takeEntry(state, player, gameId);
@@ -802,6 +800,7 @@ async function forfeitTurn(
     await finishRoyale(guild, post, state, gameId, event);
     return;
   }
+  // The turn that was not taken already says enough: no timeout is named.
   await applyEliminationSting(guild, afkPlayerId, true, false);
   const banner = `⏱️ ${playerMention(afkPlayerId)} took too long and forfeits! 💀 Number resets to **${state.startingNumber}**.`;
   await postRoyaleTurn(post, message.channel, guild, gameId, state, banner);
@@ -851,8 +850,8 @@ async function handleRoyaleRoll(
 
   let banner: string | null = null;
   if (event.type === "eliminated") {
-    await applyEliminationSting(guild, event.userId, false, false);
-    banner = `💥 ${playerMention(event.userId)} rolled **0** and is ELIMINATED! (1min timeout) Number resets to **${state.startingNumber}**.`;
+    const stung = await applyEliminationSting(guild, event.userId, false, false);
+    banner = `💥 ${playerMention(event.userId)} rolled **0** and is ELIMINATED!${stung ? " (1min timeout)" : ""} Number resets to **${state.startingNumber}**.`;
   }
   await postRoyaleTurn(
     post,
@@ -866,16 +865,17 @@ async function handleRoyaleRoll(
 
 /**
  * Times out an eliminated player: 1 minute for a mid-game death, the
- * full 1v1 timeout for the final loser.
+ * full 1v1 timeout for the final loser. Resolves with whether a game's
+ * timeout now stands; a moderator's is left alone, and is not ours to name.
  */
 async function applyEliminationSting(
   guild: Guild,
   userId: string,
   forfeit: boolean,
   isFinalLoser: boolean,
-) {
+): Promise<boolean> {
   const member = await guild.members.fetch(userId).catch(() => null);
-  if (!member) return;
+  if (!member) return false;
   const duration = isFinalLoser ? BASE_TIMEOUT : ELIMINATION_TIMEOUT_MS;
   const reason = isFinalLoser
     ? `Lost a deathroll royale (final loser, ${duration / 60000}min)`
@@ -886,6 +886,7 @@ async function applyEliminationSting(
   if (!result.ok) {
     console.warn(`[royale] Could not time out ${userId}: ${result.error}`);
   }
+  return result.ok;
 }
 
 async function finishRoyale(
@@ -898,7 +899,12 @@ async function finishRoyale(
   const { winnerId, finalLoserId, finalForfeit } = event;
   closeRoyale(gameId, state);
   const paid = await settleRoyale(gameId, state, winnerId);
-  await applyEliminationSting(guild, finalLoserId, finalForfeit, true);
+  const stung = await applyEliminationSting(
+    guild,
+    finalLoserId,
+    finalForfeit,
+    true,
+  );
 
   const placements = [
     winnerId,
@@ -915,8 +921,10 @@ async function finishRoyale(
   let content = formatRoyaleGame({ ...state, currentTurn: winnerId }, null);
   // Strip the "it's your turn" tail — the game is over.
   content = content.substring(0, content.lastIndexOf("\nCurrent number:"));
-  content += `\n\n💀 ${playerMention(finalLoserId)} ${finalForfeit ? "forfeited" : "rolled **0**"} and has been timed out for ${BASE_TIMEOUT_MINUTES} minutes!\n`;
-  content += `-# 💰 Feeling generous? /gold ransom can buy them out early.\n`;
+  content += `\n\n💀 ${playerMention(finalLoserId)} ${finalForfeit ? "forfeited" : "rolled **0**"}${stung ? ` and has been timed out for ${BASE_TIMEOUT_MINUTES} minutes` : ""}!\n`;
+  if (stung) {
+    content += `-# 💰 Feeling generous? /gold ransom can buy them out early.\n`;
+  }
   content += `🏆 **${playerMention(winnerId)} WINS THE ROYALE** and takes the pot: **${formatGold(computeRoyalePot(state.wager, state.players.length))}**!\n`;
   content += await describePayout(state.guildId, winnerId, paid);
   content += `\n**Final Standings:**\n${placementLines}`;
@@ -925,7 +933,7 @@ async function finishRoyale(
 }
 
 async function describePayout(guildId: string, winnerId: string, paid: boolean) {
-  if (!paid) return "-# The pot is still on its way to them.\n";
+  if (!paid) return "-# The pot could not be paid yet.\n";
   const wallet = await fetchWallet(guildId, winnerId).catch(() => null);
   return wallet ? `-# New balance: ${formatGold(wallet.balance)}\n` : "";
 }

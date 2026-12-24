@@ -3,7 +3,8 @@
 // ============================================================
 // Beside services/__tests__/support/fakeMongo.ts, because gold needs what
 // that one leaves out: paths into arrays ($push, $pull, "held.key"), unique
-// indexes from the start, and calls that fail before or after the write.
+// indexes from the start, transactions that take back their writes, and
+// calls that are slow, or fail before or after the write.
 // ============================================================
 
 export type Document = Record<string, any>; // allow-escape: a Mongo document has no schema here
@@ -130,13 +131,59 @@ type Fault = "before" | "after";
 interface WriteOptions {
   upsert?: boolean;
   returnDocument?: "before" | "after";
+  session?: WalletSession;
 }
+
+// ─── Transactions ─────────────────────────────────────────────────────
+
+/** How the next commits end: well, or with one of these. */
+const commits: (Fault | null)[] = [];
+
+/** Makes a commit fail, once `skip` of them have not. */
+export function failCommit(fault: Fault = "before", skip = 0) {
+  commits.push(...Array<null>(skip).fill(null), fault);
+}
+
+/** The transaction before: Mongo makes conflicting ones wait or retry. */
+let running: Promise<unknown> = Promise.resolve();
+
+class WalletSession {
+  /** Takes back what the transaction wrote, in the order it was written. */
+  undo: (() => void)[] = [];
+
+  withTransaction<Result>(
+    work: (session: WalletSession) => Promise<Result>,
+  ): Promise<Result> {
+    const transaction = running.then(() => this.#run(work));
+    running = transaction.catch(() => {});
+    return transaction;
+  }
+
+  async #run<Result>(work: (session: WalletSession) => Promise<Result>) {
+    this.undo = [];
+    try {
+      const result = await work(this);
+      const fault = commits.shift();
+      if (fault === "after") this.undo = [];
+      if (fault) throw new Error("simulated commit failure");
+      return result;
+    } catch (error: unknown) {
+      for (const takeBack of this.undo.reverse()) takeBack();
+      throw error;
+    }
+  }
+
+  async endSession() {}
+}
+
+// ─── Collections ──────────────────────────────────────────────────────
 
 export class WalletCollection {
   documents: Document[] = [];
   /** The filters of every find and aggregate, for what a query leaves out. */
   queries: Document[] = [];
   faults: { on: string; fault: Fault; skip: number }[] = [];
+  delays: { on: string; ms: number }[] = [];
   #unique: string[][];
   #nextId = 1;
 
@@ -151,7 +198,17 @@ export class WalletCollection {
     }
   }
 
+  /** Makes the next `times` calls of `method` take so long. */
+  delay(method: string, ms: number, times = 1) {
+    for (let i = 0; i < times; i++) this.delays.push({ on: method, ms });
+  }
+
   async #run<Result>(method: string, operation: () => Result): Promise<Result> {
+    const slow = this.delays.findIndex((entry) => entry.on === method);
+    if (slow >= 0) {
+      const [{ ms }] = this.delays.splice(slow, 1);
+      await new Promise((resolve) => setTimeout(resolve, ms));
+    }
     const index = this.faults.findIndex((entry) => entry.on === method);
     if (index === -1 || this.faults[index].skip-- > 0) {
       return structuredClone(operation());
@@ -161,20 +218,34 @@ export class WalletCollection {
     throw new Error("simulated Mongo failure");
   }
 
-  #insert(document: Document) {
+  #insert(document: Document, session?: WalletSession) {
     const taken = this.#unique.some((keys) =>
       this.documents.some((other) =>
         keys.every((key) => other[key] === document[key]),
       ),
     );
     if (taken) throw Object.assign(new Error("E11000"), { code: 11000 });
-    this.documents.push({ _id: this.#nextId++, ...document });
+    const inserted = { _id: this.#nextId++, ...document };
+    this.documents.push(inserted);
+    session?.undo.push(() => this.#remove(inserted));
   }
 
-  #update(filter: Document, update: Document, upsert = false) {
+  #remove(document: Document) {
+    this.documents.splice(this.documents.indexOf(document), 1);
+  }
+
+  #update(
+    filter: Document,
+    update: Document,
+    { upsert, session }: WriteOptions,
+  ) {
     const target = this.documents.find((document) => matches(document, filter));
     if (target) {
       const before = structuredClone(target);
+      session?.undo.push(() => {
+        for (const key of Object.keys(target)) delete target[key];
+        Object.assign(target, before);
+      });
       applyUpdate(target, update, false);
       return { before, after: target, matchedCount: 1, upsertedCount: 0 };
     }
@@ -186,7 +257,7 @@ export class WalletCollection {
       ),
     );
     applyUpdate(inserted, update, true);
-    this.#insert(inserted);
+    this.#insert(inserted, session);
     return { ...missed, after: inserted, upsertedCount: 1 };
   }
 
@@ -196,9 +267,9 @@ export class WalletCollection {
 
   async createIndex() {}
 
-  insertOne(document: Document) {
+  insertOne(document: Document, { session }: WriteOptions = {}) {
     return this.#run("insertOne", () =>
-      this.#insert(structuredClone(document)),
+      this.#insert(structuredClone(document), session),
     );
   }
 
@@ -253,29 +324,34 @@ export class WalletCollection {
     options: WriteOptions = {},
   ) {
     return this.#run("findOneAndUpdate", () => {
-      const { before, after } = this.#update(filter, update, options.upsert);
+      const { before, after } = this.#update(filter, update, options);
       return options.returnDocument === "after" ? after : before;
     });
   }
 
   updateOne(filter: Document, update: Document, options: WriteOptions = {}) {
     return this.#run("updateOne", () => {
-      const result = this.#update(filter, update, options.upsert);
+      const result = this.#update(filter, update, options);
       const { matchedCount, upsertedCount } = result;
       return { matchedCount, upsertedCount };
     });
   }
 
-  deleteOne(filter: Document) {
+  deleteOne(filter: Document, { session }: WriteOptions = {}) {
     return this.#run("deleteOne", () => {
-      const index = this.documents.findIndex((item) => matches(item, filter));
-      if (index >= 0) this.documents.splice(index, 1);
-      return { deletedCount: index >= 0 ? 1 : 0 };
+      const [target] = this.#select(filter);
+      if (!target) return { deletedCount: 0 };
+      this.#remove(target);
+      session?.undo.push(() => this.documents.push(target));
+      return { deletedCount: 1 };
     });
   }
 }
 
 const UNIQUE_INDEXES: Record<string, string[][]> = {
+  GoldReceipts: [["_id"]],
+  GuessWhoGameScore: [["userId", "guildId"]],
+  ShockGameStatistics: [["userId", "guildId"]],
   GoldWallets: [["userId", "guildId"]],
   GoldActivityDaily: [["guildId", "userId", "day"]],
   GameTimeouts: [["userId", "guildId"]],
@@ -300,13 +376,19 @@ export function collection(name: string): WalletCollection {
 }
 
 export function resetMongo() {
-  for (const { documents, faults, queries } of collections.values()) {
+  for (const { documents, faults, delays, queries } of collections.values()) {
     documents.length = 0;
     faults.length = 0;
+    delays.length = 0;
     queries.length = 0;
   }
+  commits.length = 0;
+  running = Promise.resolve();
 }
 
-export const mongoServiceMock = {
-  default: { getClient: () => ({ db: () => ({ collection }) }) },
+const client = {
+  startSession: () => new WalletSession(),
+  db: () => ({ collection, client }),
 };
+
+export const mongoServiceMock = { default: { getClient: () => client } };

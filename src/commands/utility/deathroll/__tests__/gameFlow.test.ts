@@ -4,6 +4,7 @@ import {
   click,
   collection,
   discordFailures,
+  failCommit,
   goldSupply,
   lastPosted,
   ledger,
@@ -29,7 +30,8 @@ vi.mock(
 );
 
 const { executeDeathroll } = await import("../commands.ts");
-const { reconcileInterruptedGames } = await import("../persistence.ts");
+const { recoverDeathrolls } = await import("../persistence.ts");
+const { settleGold } = await import("../../gold/settlement.ts");
 
 const MINUTE = 60_000;
 const WAGER = 50;
@@ -176,12 +178,39 @@ describe("the challenge", () => {
     expect(snapshots()).toEqual([]);
   });
 
-  it("keeps no stake when Mongo took it but did not say so", async () => {
-    collection("GoldWallets").fail("findOneAndUpdate", 1, "after");
+  it("stands when Mongo took the stake and only its answer was lost", async () => {
+    failCommit("after");
+    const message = await challenge();
+    expect(message.content).not.toMatch(/Couldn't take your wager/);
+    expect(balance("11")).toBe(50);
+    expect(openHolds()).toHaveLength(1);
+  });
+
+  it("gives a stake back when nobody could tell whether it was taken", async () => {
+    failCommit("after");
+    collection("GoldReceipts").fail("insertOne", 1, "before", 1);
     const message = await challenge();
     expect(message.content).toMatch(/Couldn't take your wager/);
     await settle();
     expect(balance("11")).toBe(100);
+    expect(openHolds()).toEqual([]);
+  });
+
+  it("starts no game when it is deleted while someone accepts", async () => {
+    const message = await challenge();
+    collection("GoldWallets").delay("findOneAndUpdate", 1_000);
+    rigRandom(0);
+    click(bob, message, "engage");
+    await settle();
+    await message.delete();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(lastPosted().content).toMatch(/called off.*50g wager refunded/);
+    expect([balance("11"), balance("12")]).toEqual([100, 100]);
+
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(bob.timeouts).toEqual([]);
+    expect(history()).toEqual([]);
+    expect(openHolds()).toEqual([]);
   });
 });
 
@@ -249,12 +278,52 @@ describe("a turn that is not taken", () => {
     await accept(await challenge(), 40);
     collection("DeathRollGameHistory").fail("insertOne");
     await vi.advanceTimersByTimeAsync(5 * MINUTE);
-    expect(lastPosted().content).toContain("still on its way");
+    expect(lastPosted().content).toContain("could not be paid yet");
     expect(balance("12")).toBe(50);
 
     await vi.advanceTimersByTimeAsync(5_000);
     expect(balance("12")).toBe(50 + POT + winGold());
     expect(openHolds()).toEqual([]);
+  });
+});
+
+describe("a free deathroll", () => {
+  it("saves its result and the house's gold together", async () => {
+    await lostByBob(0);
+    collection("GoldTransactions").fail("insertOne");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(posted.at(-1)!.content).toContain("could not be paid yet");
+    expect(history()).toEqual([]);
+    expect(balance("11")).toBe(100);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(history()).toHaveLength(1);
+    expect(winGold()).toBeGreaterThan(0);
+    expect(balance("11")).toBe(100 + winGold());
+  });
+
+  it("counts once when its loser finished another before the retry", async () => {
+    const stats = collection("DeathRollUserStats");
+    await lostByBob(0);
+    // The loser's statistics are written, the winner's are not.
+    stats.fail("updateOne", 1, "before", 1);
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    const second = await runCommand(executeDeathroll, carol, {
+      integers: { wager: 0 },
+    });
+    await accept(second, 0);
+    const offer = lastPosted();
+    carol.moderatable = false;
+    click(bob, offer, "don_agree");
+    click(carol, offer, "don_agree");
+    await settle();
+    expect(history()).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(history()).toHaveLength(2);
+    const loser = stats.documents.find(({ userId }) => userId === "12")!;
+    expect(loser.currentStreak).toBe(-2);
   });
 });
 
@@ -339,8 +408,27 @@ describe("Double or Nothing", () => {
   });
 });
 
+describe("the way out of a timeout", () => {
+  it("is offered once the game's own timeout stands", async () => {
+    const offer = await lostByBob();
+    expect(offer.content).not.toContain("ransom");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(offer.content).toContain("has been timed out for 5 minutes");
+    expect(offer.content).toContain("/gold ransom");
+  });
+
+  it("is not offered for a moderator's timeout", async () => {
+    const offer = await lostByBob();
+    bob.timeOutByModerator(60 * MINUTE);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(offer.content).toContain("The result stands.");
+    expect(offer.content).not.toContain("ransom");
+  });
+});
+
 describe("after a restart", () => {
-  const restart = () => reconcileInterruptedGames(guild.asClient());
+  const restart = () =>
+    settleGold("interrupted games", () => recoverDeathrolls(guild.asClient()));
 
   it("returns both wagers of an unfinished game", async () => {
     await playBeforeRestart(async () => accept(await challenge(), 40));
@@ -361,31 +449,41 @@ describe("after a restart", () => {
 
   it("keeps the snapshot until the refund went through", async () => {
     await playBeforeRestart(async () => accept(await challenge(), 40));
-    collection("GoldWallets").fail("findOneAndUpdate", 2);
+    collection("GoldWallets").fail("findOneAndUpdate", 1, "before", 1);
     await restart();
     expect(snapshots()).toHaveLength(1);
-    expect(balance("11") + balance("12")).toBeLessThan(200);
+    expect(lastPosted().content).not.toContain("interrupted");
+    expect([balance("11"), balance("12")]).toEqual([50, 50]);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(snapshots()).toEqual([]);
     expect(balance("11")).toBe(100);
     expect(balance("12")).toBe(100);
   });
 
-  it("completes a payout that stopped half way, paying nothing twice", async () => {
+  it("pays all of a payout that stopped half way, once", async () => {
+    const stats = collection("DeathRollUserStats");
     await playBeforeRestart(async () => {
       await lostByBob();
-      collection("DeathRollUserStats").fail("updateOne", 9);
+      stats.fail("updateOne", 1, "before", 1);
       await vi.advanceTimersByTimeAsync(10_000);
     });
-    collection("DeathRollUserStats").faults.length = 0;
-    const paid = balance("11");
+    expect(balance("11")).toBe(50);
+    expect([...history(), ...stats.documents]).toEqual([]);
     await restart();
-    expect(balance("11")).toBe(paid);
+    await restart();
+    expect(balance("11")).toBe(50 + POT + winGold());
     expect(history()).toHaveLength(1);
-    expect(history()[0].settled).toBe(true);
-    expect(
-      collection("DeathRollUserStats").documents.map((s) => s.lastGameResult),
-    ).toHaveLength(2);
+    expect(stats.documents.map((s) => s.lastGameResult)).toEqual([
+      "loss",
+      "win",
+    ]);
+  });
+
+  it("pays a free game that was already decided", async () => {
+    await playBeforeRestart(() => lostByBob(0));
+    await restart();
+    expect(winGold()).toBeGreaterThan(0);
+    expect(balance("11")).toBe(100 + winGold());
   });
 
   it("returns a wager taken before its game was written down", async () => {

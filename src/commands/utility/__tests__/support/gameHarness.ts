@@ -7,13 +7,13 @@
 // ============================================================
 
 import { EventEmitter } from "node:events";
-import { ChannelType } from "discord.js";
+import { ChannelType, Events } from "discord.js";
 import type { ChatInputCommandInteraction, Client, Guild } from "discord.js";
 import { vi } from "vitest";
 import { collection, resetMongo } from "./walletMongo.ts";
 import type { Document } from "./walletMongo.ts";
 
-export { collection, mongoServiceMock } from "./walletMongo.ts";
+export { collection, failCommit, mongoServiceMock } from "./walletMongo.ts";
 
 export const CHANNEL_ID = "900000000000000002";
 export const BOT_ID = "900000000000000003";
@@ -38,6 +38,12 @@ function discordCall(kind: keyof typeof discordFailures) {
   discordFailures[kind]--;
   throw new Error(`Discord refused ${kind}`);
 }
+
+/** The calls Discord does not answer at all. */
+export const discordStalls = new Set<"react" | "deferUpdate">();
+
+const unlessStalled = (kind: "react" | "deferUpdate") =>
+  discordStalls.has(kind) ? new Promise<void>(() => {}) : Promise.resolve();
 
 // ─── Collectors ───────────────────────────────────────────────────────
 
@@ -138,9 +144,24 @@ export class FakeMessage {
     return Object.assign(this, changes);
   }
 
-  async delete() {
+  get client() {
+    return this.channel.client;
+  }
+
+  #vanish() {
     this.deleted = true;
     for (const collector of this.collectors) collector.stop("messageDelete");
+  }
+
+  async delete() {
+    this.#vanish();
+    this.client.emit(Events.MessageDelete, this);
+  }
+
+  /** A moderator deletes it together with others. */
+  purge() {
+    this.#vanish();
+    this.client.emit(Events.MessageBulkDelete, new Map([[this.id, this]]));
   }
 
   createMessageComponentCollector(options: CollectorOptions) {
@@ -152,8 +173,14 @@ export class FakeMessage {
 
 // ─── Channels and Members ─────────────────────────────────────────────
 
+/** The bot's own client: who it is, and what the gateway tells it. */
+class FakeClient extends EventEmitter {
+  user = { id: BOT_ID };
+}
+
 export class FakeChannel {
   id: string;
+  client: FakeClient;
   type = ChannelType.GuildText;
   /** Whether @everyone can read it. */
   isPublic: boolean;
@@ -161,9 +188,10 @@ export class FakeChannel {
   /** Who wrote the channel's latest messages. */
   talkers: FakeMember[] = [];
 
-  constructor(id: string, isPublic: boolean) {
+  constructor(id: string, isPublic: boolean, client: FakeClient) {
     this.id = id;
     this.isPublic = isPublic;
+    this.client = client;
   }
 
   isTextBased = () => true;
@@ -202,7 +230,11 @@ export class FakeChannel {
 
   /** `member` writes in the channel. */
   say(member: FakeMember, content: string) {
-    const message = { author: member.user, content, react: async () => {} };
+    const message = {
+      author: member.user,
+      content,
+      react: () => unlessStalled("react"),
+    };
     for (const collector of this.collectors) collector.collect(message);
   }
 }
@@ -244,6 +276,7 @@ export class FakeMember {
     this.communicationDisabledUntilTimestamp = duration
       ? Date.now() + duration
       : null;
+    return this;
   }
 
   /** What a moderator does: the bot has no record of it. */
@@ -257,9 +290,9 @@ export class FakeGuild {
   id = guildId;
   ownerId = "1";
   createdTimestamp = Date.now() - 1000;
-  client = { user: { id: BOT_ID } };
+  client = new FakeClient();
   roles = { everyone: {} };
-  channel = new FakeChannel(CHANNEL_ID, true);
+  channel = new FakeChannel(CHANNEL_ID, true, this.client);
   #members = new Map<string, FakeMember>();
 
   channels = {
@@ -284,7 +317,7 @@ export class FakeGuild {
   }
 
   addChannel(id: string, isPublic: boolean) {
-    this.channels.cache.set(id, new FakeChannel(id, isPublic));
+    this.channels.cache.set(id, new FakeChannel(id, isPublic, this.client));
   }
 
   /** The guild and the client as the bot's own code takes them. */
@@ -348,6 +381,9 @@ export async function runCommand(
   return reply;
 }
 
+/** How long Discord waits for the first answer to a click. */
+const ANSWER_MS = 3_000;
+
 /**
  * Clicks the button whose custom id contains `button`. Returns what the
  * clicker alone was told, or null when nothing listens any more.
@@ -367,6 +403,16 @@ export function click(
   const { guild } = member;
   const answers: string[] = [];
   const answer = (payload: Payload) => answers.push(payload.content ?? "");
+  const clickedAt = Date.now();
+  const acknowledge = (how: "replied" | "deferred") => {
+    if (interaction.replied || interaction.deferred) {
+      throw new Error("Interaction has already been acknowledged.");
+    }
+    if (Date.now() - clickedAt > ANSWER_MS) {
+      throw new Error("Unknown interaction");
+    }
+    interaction[how] = true;
+  };
   const interaction = {
     id: newId(),
     guild,
@@ -381,16 +427,17 @@ export function click(
     replied: false,
     deferred: false,
     async reply(payload: Payload) {
-      interaction.replied = true;
+      acknowledge("replied");
       answer(payload);
     },
     async update(payload: Payload) {
       discordCall("update");
-      interaction.replied = true;
+      acknowledge("replied");
       await message.edit(payload);
     },
     async deferUpdate() {
-      interaction.deferred = true;
+      acknowledge("deferred");
+      await unlessStalled("deferUpdate");
     },
     async followUp(payload: Payload) {
       if (payload.ephemeral) return void answer(payload);
@@ -478,6 +525,7 @@ export function startOver() {
   }
   resetMongo();
   posted.length = 0;
+  discordStalls.clear();
   Object.assign(discordFailures, {
     update: 0,
     followUp: 0,

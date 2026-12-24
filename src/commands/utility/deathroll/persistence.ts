@@ -2,26 +2,22 @@
  * Crash-safe persistence for in-flight deathroll games.
  *
  * Every state change upserts a compact snapshot to the
- * `DeathrollActiveGames` collection; the doc is deleted when the game
- * resolves (result saved, declined, or expired). On boot,
- * `reconcileInterruptedGames` sweeps leftover docs: it marks the game
- * message as interrupted, applies any pending timeout, and saves the
- * result when the outcome was already determined (DoN-pending phase) or
- * returns the wagers when it was not.
+ * `DeathrollActiveGames` collection; the doc is deleted by the transaction
+ * that settles the game, paid out or refunded. After a restart
+ * `recoverDeathrolls` settles what was left: it saves the result when the
+ * outcome was already determined (DoN-pending phase) and returns the
+ * wagers when it was not.
  */
 
 import type { Client } from "discord.js";
-import utilities from "#root/utilities.ts";
 import { tryTimeoutMember } from "../commandUtils.ts";
-import { returnAbandonedStakes, returnStakes } from "../gold/goldEscrow.ts";
+import { returnStake } from "../gold/goldEscrow.ts";
 import type { Stake } from "../gold/goldEscrow.ts";
 import {
   closeInterruptedMessage,
   createSnapshotStore,
 } from "../gold/gameSnapshots.ts";
-import { settleGold } from "../gold/settlement.ts";
-import { saveGameResult } from "./gameResult.ts";
-import { getDeathrollDb } from "./repository.ts";
+import { recordGameResult } from "./gameResult.ts";
 import type {
   DeathrollGameSnapshot,
   GamePhase,
@@ -30,30 +26,10 @@ import type {
   PendingTimeoutData,
 } from "./types.ts";
 
-const ACTIVE_GAMES_COLLECTION = "DeathrollActiveGames";
-
-let activeGamesIndexEnsured = false;
-
-function getActiveGamesCollection() {
-  const collection = getDeathrollDb().collection(ACTIVE_GAMES_COLLECTION);
-  if (!activeGamesIndexEnsured) {
-    activeGamesIndexEnsured = true;
-    collection
-      .createIndex({ gameId: 1 }, { unique: true })
-      .catch((err: unknown) =>
-        console.error(
-          "Failed to ensure DeathrollActiveGames index:",
-          utilities.errorMessage(err),
-        ),
-      );
-  }
-  return collection;
-}
-
 const snapshots = createSnapshotStore<DeathrollGameSnapshot>(
   "deathroll",
   "gameId",
-  getActiveGamesCollection,
+  "DeathrollActiveGames",
 );
 
 // ─── Snapshot Building & Writing ──────────────────────────────────────
@@ -101,18 +77,14 @@ export function buildGameSnapshot(
   return snapshot;
 }
 
-/**
- * Upserts the snapshot for a game. Never rejects and need not be awaited;
- * resolves with whether it was written, for the caller whose next step
- * depends on it.
- */
+/** Upserts the snapshot for a game. Never rejects; need not be awaited. */
 export function persistGameSnapshot(
   gameId: string,
   guildId: string,
   game: GameState,
   phase: GamePhase,
   extras: OutcomeExtras = {},
-): Promise<boolean> {
+): Promise<void> {
   // pendingTimeout/pendingResult are cleared unless re-provided so a
   // phase rollback (e.g. DoN accepted) can't leave stale outcome data.
   const stale = (["pendingTimeout", "pendingResult"] as const).filter(
@@ -125,18 +97,46 @@ export function persistGameSnapshot(
   );
 }
 
-/**
- * Deletes the snapshot for a resolved game (result saved, declined, or
- * expired). Never rejects.
- */
-export function deleteGameSnapshot(gameId: string): Promise<boolean> {
-  return snapshots.remove(gameId);
+// ─── Settlement ───────────────────────────────────────────────────────
+
+/** Saves a won game and pays it, once. Rejects when Mongo did not take it. */
+export function payGame(
+  gameId: string,
+  guildId: string,
+  game: GameState,
+  result: GameResult,
+) {
+  return snapshots.settle(gameId, (session) =>
+    recordGameResult(session, guildId, game, result),
+  );
+}
+
+/** Returns the wagers of a game nobody won, once. Rejects like payGame. */
+export function refundGame(
+  gameId: string,
+  guildId: string,
+  { stakes = [], wager }: Pick<GameState, "stakes" | "wager">,
+  cause: string,
+) {
+  return snapshots.settle(gameId, async (session) => {
+    const meta = { gameId, cause };
+    for (const stake of stakes) {
+      await returnStake(
+        session,
+        guildId,
+        stake,
+        wager,
+        "deathroll_refund",
+        meta,
+      );
+    }
+  });
 }
 
 // ─── Boot Reconciliation ──────────────────────────────────────────────
 
 /**
- * Rebuilds a GameState from a snapshot so saveGameResult can record it.
+ * Rebuilds a GameState from a snapshot so payGame can record it.
  */
 function snapshotToGameState(doc: DeathrollGameSnapshot): GameState {
   return {
@@ -187,12 +187,15 @@ async function applyInterruptedTimeout(
   }
 }
 
-/**
- * Closes one interrupted game. Resolves with whether its gold is settled;
- * when not, the snapshot stays for the retries and the next start.
- */
-async function reconcileGame(client: Client, doc: DeathrollGameSnapshot) {
+async function settleInterrupted(client: Client, doc: DeathrollGameSnapshot) {
   const { gameId, guildId, pendingTimeout } = doc;
+  const game = snapshotToGameState(doc);
+  if (doc.phase === "don_pending" && doc.pendingResult) {
+    const result = { endReason: "interrupted", ...doc.pendingResult };
+    await payGame(gameId, guildId, game, result);
+  } else {
+    await refundGame(gameId, guildId, game, "restart");
+  }
   await closeInterruptedMessage(
     client,
     doc,
@@ -201,54 +204,14 @@ async function reconcileGame(client: Client, doc: DeathrollGameSnapshot) {
   if (pendingTimeout) {
     await applyInterruptedTimeout(client, guildId, pendingTimeout);
   }
-  await snapshots.markAnnounced(gameId, ["pendingTimeout"]);
-
-  return settleGold(`interrupted deathroll ${gameId}`, async () => {
-    if (doc.phase === "don_pending" && doc.pendingResult) {
-      await saveGameResult(guildId, snapshotToGameState(doc), {
-        endReason: "interrupted",
-        ...doc.pendingResult,
-      });
-    } else {
-      await returnStakes(
-        guildId,
-        snapshotStakes(doc),
-        doc.wager || 0,
-        "deathroll_refund",
-        { gameId, restart: true },
-      );
-    }
-    await deleteGameSnapshot(gameId);
-  });
 }
 
-/**
- * On boot: sweep leftover DeathrollActiveGames docs from before a restart,
- * then return the wagers no doc accounts for. One bad doc never aborts the
- * loop.
- */
-export async function reconcileInterruptedGames(client: Client) {
-  await settleGold("the interrupted deathrolls", async () => {
-    const docs = await snapshots.fetchInterrupted();
-    if (docs.length > 0) {
-      console.log(
-        `🎲 [deathroll] Reconciling ${docs.length} interrupted game${docs.length !== 1 ? "s" : ""} after restart`,
-      );
-    }
-    const unpaid = new Set<string>();
-    for (const doc of docs) {
-      const settled = await reconcileGame(client, doc).catch((err: unknown) => {
-        console.error(
-          `[deathroll] Error reconciling game ${doc.gameId}:`,
-          utilities.errorMessage(err),
-        );
-        return false;
-      });
-      if (settled) continue;
-      for (const { stakeKey } of doc.stakes ?? []) {
-        if (stakeKey) unpaid.add(stakeKey);
-      }
-    }
-    await returnAbandonedStakes("deathroll_wager", "deathroll_refund", unpaid);
+/** Settles the games an earlier process left. Rejects while one is left. */
+export function recoverDeathrolls(client: Client) {
+  return snapshots.recover({
+    settleOne: (doc) => settleInterrupted(client, doc),
+    stakesOf: snapshotStakes,
+    reason: "deathroll_wager",
+    refundReason: "deathroll_refund",
   });
 }

@@ -6,6 +6,7 @@ import {
   discordFailures,
   goldSupply,
   lastPosted,
+  ledger,
   openHolds,
   playBeforeRestart,
   rigRandom,
@@ -26,7 +27,8 @@ vi.mock(
 );
 
 const { executeDeathrollRoyale } = await import("../royale.ts");
-const { reconcileInterruptedRoyales } = await import("../royalePersistence.ts");
+const { recoverRoyales } = await import("../royalePersistence.ts");
+const { settleGold } = await import("../../gold/settlement.ts");
 
 const MINUTE = 60_000;
 const WAGER = 50;
@@ -57,6 +59,16 @@ async function duel() {
   click(alice, message, "start");
   await settle();
   return lastPosted();
+}
+
+/** All three, with the first turn on the table. */
+async function trio(wager = WAGER) {
+  const message = await lobby({ wager });
+  click(bob, message, "join");
+  click(carol, message, "join");
+  await settle();
+  click(alice, message, "start");
+  await settle();
 }
 
 /** The member whose turn the newest message shows. */
@@ -177,12 +189,7 @@ describe("a royale", () => {
   });
 
   it("pings the player on turn, never one who is out, and the winner", async () => {
-    const message = await lobby();
-    click(bob, message, "join");
-    click(carol, message, "join");
-    await settle();
-    click(alice, message, "start");
-    await settle();
+    await trio();
     expect(lastPosted().allowedMentions).toEqual({ users: [onTurn().id] });
 
     const out = await rollZero();
@@ -233,11 +240,11 @@ describe("a royale", () => {
     expect(lastPosted().content).toContain("forfeited");
   });
 
-  it("says the pot is on its way when Mongo fails, then pays it", async () => {
+  it("says that the pot is not paid when Mongo fails, then pays it", async () => {
     await duel();
     collection("GoldWallets").fail("findOneAndUpdate");
     await rollZero();
-    expect(lastPosted().content).toContain("still on its way");
+    expect(lastPosted().content).toContain("could not be paid yet");
     await vi.advanceTimersByTimeAsync(5_000);
     expect(balance("11") + balance("12")).toBe(100 + POT);
     expect(openHolds()).toEqual([]);
@@ -245,9 +252,79 @@ describe("a royale", () => {
   });
 });
 
-describe("after a restart", () => {
-  const restart = () => reconcileInterruptedRoyales(guild.asClient());
+describe("a free royale", () => {
+  /** Who won it, once two of the three are out. */
+  async function wonBy() {
+    await trio(0);
+    await rollZero();
+    await rollZero();
+    const [, id] = lastPosted().content.match(/<@(\d+)> WINS/)!;
+    return id;
+  }
 
+  it("pays its winner the prize it announces", async () => {
+    const winnerId = await wonBy();
+    expect(lastPosted().content).toContain("takes the pot: **🪙 6g**");
+    expect(lastPosted().content).toContain("New balance: 🪙 106g");
+    expect(balance(winnerId)).toBe(106);
+    expect(wallet(winnerId)?.lifetimeEarned).toBe(6);
+    expect(goldSupply()).toBe(306);
+    expect(history()[0]).toMatchObject({ winnerId, pot: 6, wager: 0 });
+  });
+
+  it("pays its prize once when the bot restarts before it did", async () => {
+    let winnerId = "";
+    await playBeforeRestart(async () => {
+      collection("GoldWallets").fail("findOneAndUpdate");
+      winnerId = await wonBy();
+    });
+    expect(balances()).toEqual([100, 100, 100]);
+    await restart();
+    await restart();
+    expect(balance(winnerId)).toBe(106);
+    expect(ledger("royale_pot")).toHaveLength(1);
+    expect(snapshots()).toEqual([]);
+  });
+
+  it("takes and returns nothing when it is called off", async () => {
+    await trio(0);
+    await lastPosted().delete();
+    await settle();
+    expect(lastPosted().content).toMatch(/was called off\.$/);
+    expect(balances()).toEqual([100, 100, 100]);
+    expect(collection("GoldTransactions").documents).toEqual([]);
+  });
+});
+
+describe("a loser a moderator has timed out", () => {
+  const byModerator = () => onTurn().timeOutByModerator(60 * MINUTE);
+
+  it("is not said to serve the game's timeout, nor offered for ransom", async () => {
+    await trio();
+    byModerator();
+    await rollZero();
+    expect(lastPosted().content).toContain("is ELIMINATED! Number resets");
+
+    byModerator();
+    const loser = await rollZero();
+    expect(lastPosted().content).toContain(`<@${loser.id}> rolled **0**!`);
+    expect(lastPosted().content).not.toMatch(/timed out|ransom/);
+  });
+
+  it("hears of both when the timeout is the game's", async () => {
+    await trio();
+    await rollZero();
+    expect(lastPosted().content).toContain("ELIMINATED! (1min timeout)");
+    await rollZero();
+    expect(lastPosted().content).toContain("timed out for 5 minutes!");
+    expect(lastPosted().content).toContain("/gold ransom");
+  });
+});
+
+const restart = () =>
+  settleGold("interrupted royales", () => recoverRoyales(guild.asClient()));
+
+describe("after a restart", () => {
   it("returns every entry of an unfinished royale", async () => {
     await playBeforeRestart(duel);
     await restart();
@@ -271,10 +348,11 @@ describe("after a restart", () => {
 
   it("keeps the snapshot until the refund went through", async () => {
     await playBeforeRestart(duel);
-    collection("GoldWallets").fail("findOneAndUpdate", 2);
+    collection("GoldWallets").fail("findOneAndUpdate", 1, "before", 1);
     await restart();
     expect(snapshots()).toHaveLength(1);
-    expect(lastPosted().content).toContain("on their way back");
+    expect(balances()).toEqual([50, 50, 100]);
+    expect(lastPosted().content).not.toContain("refunded");
     await vi.advanceTimersByTimeAsync(5_000);
     expect(snapshots()).toEqual([]);
     expect(balances()).toEqual([100, 100, 100]);

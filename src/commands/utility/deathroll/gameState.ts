@@ -29,21 +29,21 @@ import {
   fetchHeadToHead,
   fetchMidGameStats,
 } from "./repository.ts";
-import { saveGameResult } from "./gameResult.ts";
 import {
   buildDoubleOrNothingRow,
   buildRollRow,
   formatGameMessage,
 } from "./render.ts";
-import { deleteGameSnapshot, persistGameSnapshot } from "./persistence.ts";
+import { payGame, persistGameSnapshot, refundGame } from "./persistence.ts";
 import {
   postGameMessage,
   postInChannel,
   replyPrivately,
   updateClicked,
 } from "./posting.ts";
-import { returnStakes, takeStake } from "../gold/goldEscrow.ts";
+import { takeStake } from "../gold/goldEscrow.ts";
 import { formatGold } from "../gold/goldMath.ts";
+import { userInfoFromMember } from "../gold/goldRepository.ts";
 import { settleGold } from "../gold/settlement.ts";
 import type { GameResult, GameRoll, GameState } from "./types.ts";
 
@@ -117,7 +117,7 @@ function takeTurn(
 /**
  * Ends a game without a result: it closes at once, and everyone who staked
  * gold gets it back. Resolves with whether the refund went through; when
- * not, it is retried, and the snapshot stays until it has.
+ * not, it is retried.
  */
 export function voidGame(
   gameId: string,
@@ -127,16 +127,9 @@ export function voidGame(
 ): Promise<boolean> {
   activeGames.delete(gameId);
   stopCollector(gameId);
-  return settleGold(`voided deathroll ${gameId}`, async () => {
-    await returnStakes(
-      guildId,
-      game.stakes ?? [],
-      game.wager,
-      "deathroll_refund",
-      { gameId, cause },
-    );
-    await deleteGameSnapshot(gameId);
-  });
+  return settleGold(`voided deathroll ${gameId}`, () =>
+    refundGame(gameId, guildId, game, cause),
+  );
 }
 
 /** " (Xg wager refunded)" suffix for end-of-game notices, or "". */
@@ -226,9 +219,9 @@ async function timeOutLoser(
 }
 
 /**
- * Saves a result and pays the winner. The outcome is written down before
- * any gold moves: a restart in between then finishes the payment instead
- * of returning wagers that were already paid out.
+ * Saves a result and pays the winner. Resolves with whether it went
+ * through; when not, it is retried, and the result written down first lets
+ * a restart in between finish the payment instead of refunding the wagers.
  */
 function settleResult(
   gameId: string,
@@ -240,21 +233,19 @@ function settleResult(
   stopCollector(gameId);
   return settleGold(`deathroll ${gameId}`, async () => {
     // Without its message: there is nothing left on it to interrupt.
-    const written = await persistGameSnapshot(
-      gameId,
-      guildId,
-      { ...game, currentMessageId: null },
-      "don_pending",
-      { pendingResult: result },
-    );
-    if (!written) throw new Error("result not written down");
-    await saveGameResult(guildId, game, result);
-    await deleteGameSnapshot(gameId);
+    const ended = { ...game, currentMessageId: null };
+    const outcome = { pendingResult: result };
+    await persistGameSnapshot(gameId, guildId, ended, "don_pending", outcome);
+    await payGame(gameId, guildId, game, result);
   });
 }
 
-/** Said when a result stands but its gold has not been paid yet. */
-const PAYMENT_PENDING = "\n-# 🪙 The winner's gold is still on its way.";
+/** Said when a result stands but its gold has not been paid. */
+const NOT_PAID = "\n-# 🪙 The winner's gold could not be paid yet.";
+
+/** Said once a game's own timeout stands: only that one can be bought off. */
+const RANSOM_HINT =
+  "\n-# 💰 /gold ransom can buy the loser out of their timeout";
 
 /**
  * Concludes a finished game on its own message: the loser is timed out,
@@ -274,7 +265,7 @@ async function concludeGame(
   await message.edit({ content, components: [] }).catch(() => {});
   const paid = await settleResult(gameId, guild.id, game, result);
   if (!paid) {
-    await message.edit({ content: content + PAYMENT_PENDING }).catch(() => {});
+    await message.edit({ content: content + NOT_PAID }).catch(() => {});
   }
 }
 
@@ -423,7 +414,7 @@ export function createDoubleOrNothingCollector(
       (timedOut) =>
         `${baseContent}\n-# ${reason} ` +
         (timedOut
-          ? `<@${loserId}> has been timed out for ${(game.timeoutMultiplier || 1) * BASE_TIMEOUT_MINUTES} minutes.`
+          ? `<@${loserId}> has been timed out for ${(game.timeoutMultiplier || 1) * BASE_TIMEOUT_MINUTES} minutes.${RANSOM_HINT}`
           : "The result stands."),
       how,
     );
@@ -658,11 +649,15 @@ export function createEngageCollector(
     async (_collected: Collection<string, ButtonInteraction>, reason: string) => {
       const game = activeGames.get(gameId);
       if (reason === STOPPED || !game) return;
-      // Someone accepted at the last moment: if they get in, the game is on.
-      if ((await game.acceptance) || !activeGames.has(gameId)) return;
+      // Someone accepted at the last moment: if they get in, the game is
+      // on. Not when the challenge itself was taken away: then their stake
+      // goes back with the initiator's.
+      game.withdrawn = reason !== "idle";
+      const accepted = await game.acceptance;
+      if (!activeGames.has(gameId)) return;
 
       const guildId = interaction.guild!.id;
-      if (reason !== "idle") {
+      if (game.withdrawn) {
         await callOffGame(
           gameId,
           guildId,
@@ -672,6 +667,7 @@ export function createEngageCollector(
         );
         return;
       }
+      if (accepted) return;
       const refunded = await voidGame(
         gameId,
         guildId,
@@ -742,6 +738,7 @@ async function handleEngageButton(
 
   game.acceptance = admitOpponent(buttonInteraction, gameId, game);
   const admitted = await game.acceptance;
+  if (game.withdrawn) return;
   if (!admitted) {
     game.acceptance = null;
     return;
@@ -809,10 +806,7 @@ async function admitOpponent(
     "deathroll_wager",
     "deathroll_refund",
     {
-      userInfo: {
-        username: buttonInteraction.user.username,
-        displayName: opponentMember!.displayName,
-      },
+      userInfo: userInfoFromMember(opponentMember, buttonInteraction.user),
       meta: { gameId },
     },
   );

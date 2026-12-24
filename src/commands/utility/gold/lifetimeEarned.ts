@@ -1,5 +1,5 @@
 /**
- * What counts toward a wallet's "Lifetime Earned". Pure: adjustGold applies
+ * What counts toward a wallet's "Lifetime Earned". Pure: creditGold applies
  * it to every credit, and the recompute script applies it to the ledger, so
  * the two can never disagree about what an earning is.
  */

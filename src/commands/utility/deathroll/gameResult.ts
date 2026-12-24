@@ -1,11 +1,10 @@
 /**
- * Saving a finished deathroll: its history record, the winner's gold and
- * both players' stats, as one settlement that can be repeated until all of
- * it went through.
+ * Recording a finished deathroll within the transaction that settles it:
+ * its history, the winner's gold and both players' stats.
  */
 
 import config from "#root/config.ts";
-import type { Collection, Document, ObjectId } from "mongodb";
+import type { ClientSession, Document } from "mongodb";
 import { computeLossStatsUpdate, computeWinStatsUpdate } from "./mmr.ts";
 import {
   computeDeathrollWinGold,
@@ -14,67 +13,7 @@ import {
 import type { GameResult, GameState, UserStats } from "./types.ts";
 import { payPot } from "../gold/goldEscrow.ts";
 import { computeWagerPot } from "../gold/goldMath.ts";
-import { adjustGold } from "../gold/goldRepository.ts";
-
-/**
- * Applies one game to a player's stats with optimistic concurrency:
- * reads the current doc, computes the update from it, then writes with a
- * filter pinned to the previously-read MMR value. On a lost race (another
- * game ended for the same player in between) it re-reads and retries once.
- * A game that is already counted there is not counted again.
- */
-async function updatePlayerStatsAtomic(
-  statsCollection: Collection,
-  player: { userId: string; guildId: string },
-  gameId: string,
-  buildUpdate: (current: Partial<UserStats> | null) => {
-    $set: Document;
-    $setOnInsert: Document;
-  },
-) {
-  const readStats = async () =>
-    (await statsCollection.findOne(player)) as
-      | (Partial<UserStats> & { _id: ObjectId })
-      | null;
-  const writeStats = (
-    filter: Document,
-    current: Partial<UserStats> | null,
-    upsert: boolean,
-  ) => {
-    const { $set, $setOnInsert } = buildUpdate(current);
-    return statsCollection.updateOne(
-      filter,
-      { $set: { ...$set, lastGameId: gameId }, $setOnInsert },
-      { upsert },
-    );
-  };
-
-  const current = await readStats();
-  if (current?.lastGameId === gameId) return;
-  if (current) {
-    const mmrGuard =
-      current.mmr === undefined ? { $exists: false } : current.mmr;
-    const result = await writeStats(
-      { _id: current._id, mmr: mmrGuard },
-      current,
-      false,
-    );
-    if (result.matchedCount > 0) return;
-  } else {
-    try {
-      await writeStats(player, null, true);
-      return;
-    } catch (error: unknown) {
-      if ((error as { code?: number }).code !== 11000) throw error;
-      // Concurrent insert beat our upsert — recompute against the new doc.
-    }
-  }
-
-  // Lost the race — re-read, recompute from fresh state, write once more.
-  const fresh = await readStats();
-  if (fresh?.lastGameId === gameId) return;
-  await writeStats(player, fresh, true);
-}
+import { creditGold } from "../gold/goldRepository.ts";
 
 function buildGameRecord(
   gameId: string,
@@ -111,34 +50,31 @@ function buildGameRecord(
 
 /** Pays the house's win gold and, in a wagered game, the pot. */
 async function payWinner(
+  session: ClientSession,
   gameId: string,
   guildId: string,
   game: GameState,
   { winnerId, winnerInfo }: GameResult,
 ) {
-  const win = await adjustGold(
-    guildId,
-    winnerId,
-    computeDeathrollWinGold(game.timeoutMultiplier || 1),
-    "deathroll_win",
-    { userInfo: winnerInfo, meta: { gameId }, key: `${gameId}:win` },
-  );
-  if (!win.ok) throw new Error("win gold not paid");
-  if (game.wager > 0) {
-    await payPot(
-      guildId,
-      game.stakes ?? [],
-      { userId: winnerId, userInfo: winnerInfo },
-      computeWagerPot(game.wager, 2),
-      "deathroll_pot",
-      { gameId, wager: game.wager },
-    );
+  const { wager } = game;
+  const winner = { userId: winnerId, userInfo: winnerInfo };
+  await creditGold(session, guildId, {
+    ...winner,
+    amount: computeDeathrollWinGold(game.timeoutMultiplier || 1),
+    reason: "deathroll_win",
+    meta: { gameId },
+  });
+  if (wager > 0) {
+    const pot = computeWagerPot(wager, 2);
+    const meta = { gameId, wager };
+    const stakes = game.stakes ?? [];
+    await payPot(session, guildId, stakes, winner, pot, "deathroll_pot", meta);
   }
 }
 
 /** Updates MMR, RD, streaks & metadata of both players. */
 async function updateBothStats(
-  gameId: string,
+  session: ClientSession,
   guildId: string,
   game: GameState,
   result: GameResult,
@@ -147,57 +83,64 @@ async function updateBothStats(
   const { statsCollection } = getDeathrollCollections();
   const { winnerId, loserId, winnerInfo, loserInfo } = result;
   const multiplier = game.timeoutMultiplier || 1;
-  const played = {
-    lastPlayedAt: now,
-    lastStartingNumber: game.startingNumber,
-    mmrSeason: config.DEATHROLL_SEASON,
+
+  const update = async (
+    userId: string,
+    computeStats: typeof computeWinStatsUpdate | typeof computeLossStatsUpdate,
+    names: Document,
+    onInsert: Document,
+  ) => {
+    const player = { userId, guildId };
+    const current = (await statsCollection.findOne(player, {
+      session,
+    })) as Partial<UserStats> | null;
+    const $set = {
+      lastPlayedAt: now,
+      lastStartingNumber: game.startingNumber,
+      mmrSeason: config.DEATHROLL_SEASON,
+      ...computeStats(current, multiplier),
+      ...names,
+    };
+    const $setOnInsert = { createdAt: now, ...onInsert };
+    await statsCollection.updateOne(
+      player,
+      { $set, $setOnInsert },
+      { session, upsert: true },
+    );
   };
 
-  await updatePlayerStatsAtomic(
-    statsCollection,
-    { userId: loserId, guildId },
-    gameId,
-    (current) => ({
-      $set: {
-        ...played,
-        ...computeLossStatsUpdate(current, multiplier),
-        username: loserInfo.username,
-        displayName: loserInfo.displayName,
-        lastOpponentId: winnerId,
-        lastOpponentName: winnerInfo.username,
-        lastGameResult: "loss",
-      },
-      $setOnInsert: { createdAt: now, bestStreak: 0 },
-    }),
+  await update(
+    loserId,
+    computeLossStatsUpdate,
+    {
+      username: loserInfo.username,
+      displayName: loserInfo.displayName,
+      lastOpponentId: winnerId,
+      lastOpponentName: winnerInfo.username,
+      lastGameResult: "loss",
+    },
+    { bestStreak: 0 },
   );
-  await updatePlayerStatsAtomic(
-    statsCollection,
-    { userId: winnerId, guildId },
-    gameId,
-    (current) => ({
-      $set: {
-        ...played,
-        ...computeWinStatsUpdate(current, multiplier),
-        username: winnerInfo.username,
-        displayName: winnerInfo.displayName,
-        lastOpponentId: loserId,
-        lastOpponentName: loserInfo.username,
-        lastGameResult: "win",
-      },
-      $setOnInsert: { createdAt: now },
-    }),
+  await update(
+    winnerId,
+    computeWinStatsUpdate,
+    {
+      username: winnerInfo.username,
+      displayName: winnerInfo.displayName,
+      lastOpponentId: loserId,
+      lastOpponentName: loserInfo.username,
+      lastGameResult: "win",
+    },
+    {},
   );
 }
 
 /**
- * Saves a game's result and pays its winner. MMR uses a Glicko-2 inspired
+ * Records a game's result and pays its winner. MMR uses a Glicko-2 inspired
  * system with K-factor scaled by Rating Deviation.
- *
- * Throws when Mongo did not take all of it. Repeating it completes what is
- * missing and nothing twice: the record's unique gameId says the game is
- * known, its `settled` flag that everything after it went through.
  */
-export async function saveGameResult(
+export async function recordGameResult(
+  session: ClientSession,
   guildId: string,
   game: GameState,
   result: GameResult,
@@ -206,24 +149,13 @@ export async function saveGameResult(
   const now = Date.now();
   const gameId = `${guildId}_${game.messageId}`;
 
-  try {
-    await gamesCollection.insertOne({
-      ...buildGameRecord(gameId, guildId, game, result, now),
-      settled: false,
-    });
-  } catch (error: unknown) {
-    if ((error as { code?: number }).code !== 11000) throw error;
-    const saved = await gamesCollection.findOne({ gameId });
-    // Records from before the flag were written along with their payout.
-    if (saved?.settled !== false) {
-      console.warn(
-        `[deathroll] Game ${gameId} already saved — skipping duplicate save`,
-      );
-      return;
-    }
-  }
-
-  await payWinner(gameId, guildId, game, result);
-  await updateBothStats(gameId, guildId, game, result, now);
-  await gamesCollection.updateOne({ gameId }, { $set: { settled: true } });
+  // A game in the history without a receipt was recorded, and paid, before
+  // there were receipts.
+  if (await gamesCollection.findOne({ gameId }, { session })) return;
+  await gamesCollection.insertOne(
+    buildGameRecord(gameId, guildId, game, result, now),
+    { session },
+  );
+  await payWinner(session, gameId, guildId, game, result);
+  await updateBothStats(session, guildId, game, result, now);
 }

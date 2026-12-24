@@ -26,6 +26,7 @@ import {
 } from "./repository.ts";
 import { takeStake } from "../gold/goldEscrow.ts";
 import { HOUSE_RAKE, computeWagerPot, formatGold } from "../gold/goldMath.ts";
+import { userInfoFromMember } from "../gold/goldRepository.ts";
 import type { RankedPlayer } from "./repository.ts";
 import { buildEngageDeclineRow } from "./render.ts";
 import { createEngageCollector, createGame, voidGame } from "./gameState.ts";
@@ -134,10 +135,10 @@ export async function executeDeathroll(
       "deathroll_wager",
       "deathroll_refund",
       {
-        userInfo: {
-          username: interaction.user.username,
-          displayName: (interaction.member as GuildMember).displayName,
-        },
+        userInfo: userInfoFromMember(
+          interaction.member as GuildMember,
+          interaction.user,
+        ),
         meta: { gameId },
       },
     );

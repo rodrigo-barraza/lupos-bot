@@ -5,6 +5,7 @@ import {
   click,
   collection,
   discordFailures,
+  discordStalls,
   giveWallet,
   goldSupply,
   lastPosted,
@@ -32,7 +33,8 @@ vi.mock(
 );
 
 const { executeHeist } = await import("../heistGame.ts");
-const { reconcileInterruptedHeists } = await import("../heistPersistence.ts");
+const { recoverHeists } = await import("../heistPersistence.ts");
+const { settleGold } = await import("../../gold/settlement.ts");
 
 const MINUTE = 60_000;
 const BUYIN = 20;
@@ -70,6 +72,18 @@ function onPoint(stage: FakeMessage) {
   return [alice, bob, carol].find((member) => member.id === id)!;
 }
 
+/** The answer to the riddle on the table. */
+const answerTo = (stage: FakeMessage) =>
+  HEIST_RIDDLES.find(({ riddle }) => stage.content.includes(riddle))!
+    .answers[0];
+
+/** Plays a job up to the stage of that name. */
+async function jobAt(name: string) {
+  await job();
+  while (!lastPosted().content.includes(name)) await playStage(true);
+  return lastPosted();
+}
+
 /** Plays the stage on the table, whichever it is. */
 async function playStage(success: boolean) {
   const stage = lastPosted();
@@ -81,11 +95,8 @@ async function playStage(success: boolean) {
     rigRandom(success ? 0.99 : 0);
     click(point, stage, "lock");
   } else {
-    const { answers } = HEIST_RIDDLES.find(({ riddle }) =>
-      stage.content.includes(riddle),
-    )!;
     for (let guess = 0; guess < 5; guess++) {
-      guild.channel.say(point, success ? answers[0] : "no idea");
+      guild.channel.say(point, success ? answerTo(stage) : "no idea");
     }
   }
   rigRandom();
@@ -243,9 +254,10 @@ describe("a heist", () => {
   it("pays once, however often Mongo fails in between", async () => {
     await job();
     await playAll(true, true);
-    collection("LuposHeistHistory").fail("updateOne", 2);
+    collection("LuposHeistHistory").fail("insertOne", 2);
     await playStage(true);
-    expect(lastPosted().content).toContain("still changing hands");
+    expect(lastPosted().content).toContain("could not change hands yet");
+    expect(balance(BOT_ID)).toBe(HOARD);
     await vi.advanceTimersByTimeAsync(40_000);
     expect(balance(BOT_ID)).toBe(150);
     expect(goldSupply()).toBe(ALL_GOLD);
@@ -254,8 +266,125 @@ describe("a heist", () => {
   });
 });
 
+describe("the riddle", () => {
+  it.each(["delete", "purge"] as const)(
+    "voids the heist when a moderator's %s takes it away",
+    async (how) => {
+      const riddle = await jobAt("THE RIDDLE");
+      await riddle[how]();
+      await settle();
+      expect(lastPosted().content).toContain("voided and all stakes are");
+      expect(crewBalances()).toEqual([100, 100, 100]);
+      expect(history()).toEqual([]);
+      expect(guild.client.eventNames()).toEqual([]);
+    },
+  );
+
+  it("stops watching for its deletion once it is answered", async () => {
+    await jobAt("THE RIDDLE");
+    expect(guild.client.eventNames()).toHaveLength(2);
+    await playStage(true);
+    expect(guild.client.eventNames()).toEqual([]);
+  });
+
+  it("counts an answer given in time, however slow Discord is", async () => {
+    const riddle = await jobAt("THE RIDDLE");
+    discordStalls.add("react");
+    await vi.advanceTimersByTimeAsync(MINUTE - 1);
+    guild.channel.say(onPoint(riddle), answerTo(riddle));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(riddle.content).toContain("the dream-wolf nods");
+  });
+
+  it("reads no more guesses than it promises", async () => {
+    const riddle = await jobAt("THE RIDDLE");
+    discordStalls.add("react");
+    const point = onPoint(riddle);
+    for (let guess = 0; guess < 5; guess++) guild.channel.say(point, "no idea");
+    guild.channel.say(point, answerTo(riddle));
+    await settle();
+    expect(riddle.content).not.toContain("the dream-wolf nods");
+    expect(riddle.collectors.concat(guild.channel.collectors)).toSatisfy(
+      (collectors: { ended: boolean }[]) =>
+        collectors.every(({ ended }) => ended),
+    );
+  });
+});
+
+describe("a click on a stage", () => {
+  it("rolls the lock once when it comes twice", async () => {
+    const lock = await jobAt("THE LOCK");
+    discordStalls.add("deferUpdate");
+    rigRandom(0, 0.99);
+    click(onPoint(lock), lock, "lock");
+    click(onPoint(lock), lock, "lock");
+    await settle();
+    expect(lock.content).toContain("the pick snaps");
+    expect(lock.content).not.toContain("clicks open");
+  });
+
+  it("is judged when it is made, not when Discord has answered it", async () => {
+    const sneak = await jobAt("THE SNEAK");
+    discordStalls.add("deferUpdate");
+    click(onPoint(sneak), sneak, "sneak");
+    await settle();
+    expect(sneak.components).toEqual([]);
+  });
+});
+
+describe("the time between two heists", () => {
+  it("runs from a heist whose gold could not change hands yet", async () => {
+    await job();
+    await playAll(true, true);
+    collection("GoldWallets").fail("findOneAndUpdate");
+    await playStage(true);
+    expect((await lobby()).content).not.toContain("assembling a crew");
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(balance(BOT_ID)).toBe(150);
+    expect((await lobby()).content).toContain("on high alert");
+  });
+
+  it("runs from a heist that a restart left unpaid", async () => {
+    await job();
+    await playAll(true, true);
+    collection("GoldWallets").fail("findOneAndUpdate");
+    await playStage(true);
+    vi.clearAllTimers();
+    const { getHeistCooldownRemaining } =
+      await import("../heistPersistence.ts");
+    expect(await getHeistCooldownRemaining(guild.id)).toBeGreaterThan(0);
+  });
+
+  it("opens no lobby when nobody can say how long it has been", async () => {
+    collection("LuposHeistHistory").fail("find");
+    expect((await lobby()).content).toContain("can't tell how long ago");
+    expect(balance("11")).toBe(100);
+    expect((await lobby()).content).toContain("assembling a crew");
+  });
+});
+
+describe("a mauled crew", () => {
+  it("is offered no ransom for a moderator's timeouts", async () => {
+    await job();
+    for (const member of [alice, bob]) member.timeOutByModerator(60 * MINUTE);
+    await playAll(false, false, false);
+    expect(lastPosted().content).toContain("MAULED");
+    expect(lastPosted().content).not.toMatch(/ransom|a minute of/);
+  });
+
+  it("is offered one for the game's", async () => {
+    await job();
+    await playAll(false, false, false);
+    expect(lastPosted().content).toMatch(
+      /a minute of their dignity.*\n.*ransom/,
+    );
+  });
+});
+
 describe("after a restart", () => {
-  const restart = () => reconcileInterruptedHeists(guild.asClient());
+  const restart = () =>
+    settleGold("interrupted heists", () => recoverHeists(guild.asClient()));
 
   it("returns the stakes of an unfinished heist", async () => {
     await playBeforeRestart(job);
@@ -282,7 +411,7 @@ describe("after a restart", () => {
 
   it("keeps the snapshot until the refund went through", async () => {
     await playBeforeRestart(job);
-    collection("GoldWallets").fail("findOneAndUpdate", 2);
+    collection("GoldWallets").fail("findOneAndUpdate", 1, "before", 1);
     await restart();
     expect(snapshots()).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(5_000);

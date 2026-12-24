@@ -1,13 +1,10 @@
 /**
- * MongoDB data access for deathroll: collections, indexes, aggregation
- * pipelines, stats fetches, game persistence, and leaderboard queries.
+ * MongoDB data access for deathroll: aggregation pipelines, stats fetches
+ * and leaderboard queries.
  */
 
-import MongoService from "#root/services/MongoService.ts";
 import config from "#root/config.ts";
-import { MONGO_DB_NAME } from "#root/constants.ts";
-import utilities from "#root/utilities.ts";
-import type { Collection } from "mongodb";
+import { getMongoDb } from "../commandUtils.ts";
 import {
   applyTimeDecayRD,
   computePlayerProfile,
@@ -33,70 +30,14 @@ export function computeDeathrollWinGold(timeoutMultiplier: number) {
   return Math.round(DEATHROLL_WIN_GOLD * mmrMultiplier(timeoutMultiplier));
 }
 
-// ─── Collections & Indexes ────────────────────────────────────────────
-
-let deathrollIndexesEnsured = false;
-
-export function getDeathrollDb() {
-  const localMongo = MongoService.getClient("local");
-  if (!localMongo)
-    throw new Error("MongoService: local client not initialized");
-  return localMongo.db(MONGO_DB_NAME);
-}
+// ─── Collections ──────────────────────────────────────────────────────
 
 export function getDeathrollCollections() {
-  const db = getDeathrollDb();
-  const collections = {
+  const db = getMongoDb();
+  return {
     statsCollection: db.collection("DeathRollUserStats"),
     gamesCollection: db.collection("DeathRollGameHistory"),
   };
-
-  // Ensure indexes once on first access (lazy init)
-  if (!deathrollIndexesEnsured) {
-    deathrollIndexesEnsured = true;
-    ensureDeathrollIndexes(collections).catch((err: unknown) =>
-      console.error(
-        "Failed to ensure deathroll indexes:",
-        utilities.errorMessage(err),
-      ),
-    );
-  }
-
-  return collections;
-}
-
-/**
- * Create indexes on DeathRoll game collections.
- * Prevents full collection scans on findOne({ userId, guildId }),
- * aggregate({ guildId, season }), and leaderboard queries.
- * The unique gameId index makes double-saving a game a no-op.
- */
-async function ensureDeathrollIndexes({
-  statsCollection,
-  gamesCollection,
-}: {
-  statsCollection: Collection;
-  gamesCollection: Collection;
-}) {
-  await Promise.all([
-    // DeathRollUserStats — primary lookup pattern
-    statsCollection.createIndex({ userId: 1, guildId: 1 }, { unique: true }),
-    statsCollection.createIndex({ guildId: 1 }),
-    statsCollection.createIndex({ guildId: 1, mmr: -1 }),
-
-    // DeathRollGameHistory — idempotent saves + aggregation + H2H queries
-    gamesCollection.createIndex({ gameId: 1 }, { unique: true }),
-    gamesCollection.createIndex({ guildId: 1, season: 1 }),
-    gamesCollection.createIndex({
-      guildId: 1,
-      season: 1,
-      winnerId: 1,
-      loserId: 1,
-    }),
-    gamesCollection.createIndex({ guildId: 1, season: 1, loserId: 1 }),
-    gamesCollection.createIndex({ endedAt: -1 }),
-  ]);
-  console.log("📊 DeathRoll collection indexes ensured");
 }
 
 // ─── Game History Aggregation ─────────────────────────────────────────

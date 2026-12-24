@@ -36,13 +36,15 @@ export interface GameState {
   currentMessageId: string | null;
   timeoutMultiplier: number;
   /** Gold each player staked (0 = timeout-only game). Escrowed up front;
-   * paid out (minus rake) by saveGameResult, refunded if no result. */
+   * paid out (minus rake) to the winner, refunded if there is none. */
   wager: number;
   /** The holds on the players' wallets behind the wager. */
   stakes?: Stake[];
   /** Someone's attempt to accept the challenge, until it is decided:
    * resolves with whether they are in. */
   acceptance?: Promise<boolean> | null;
+  /** The challenge's message was taken away: nobody gets in any more. */
+  withdrawn?: boolean;
   h2h?: H2HStats | null;
 }
 
@@ -73,8 +75,6 @@ export interface UserStats {
   currentStreak: number;
   bestStreak: number;
   lastPlayedAt: number;
-  /** The last game counted here, so a repeated save counts it once. */
-  lastGameId?: string;
   wins?: number;
   losses?: number;
   totalGames?: number;
