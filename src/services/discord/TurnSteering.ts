@@ -18,7 +18,8 @@
 // A fold Prism took but the turn did not act on — acknowledged only as
 // the turn ended (`turn_end`), never acknowledged, or its turn failed,
 // was abandoned, or never got its reply posted — is handed back by
-// settle() to be queued as its own turn: 👀 never means "ignored".
+// settle() to be queued as its own turn: 👀 never means "ignored". One
+// deleted by its author is taken back out of the turn (AgentTurn).
 // ============================================================
 
 import { isContextAsk } from "#root/services/discord/ContextAsk.ts";
@@ -60,12 +61,20 @@ const ANSWERING_BOUNDARIES = new Set([
   "native_steer",
 ]);
 
+// Tools that only look something up, by the verb they start with. Any other
+// name, a new one included, counts as acting: a drawing, a reaction, a
+// reminder or a role is there for people to see, and is not done twice.
+const LOOKS_ONLY =
+  /^(?:calculate|check|compare|count|describe|discover|enable|fetch|find|get|list|read|search|think)(?:_|$)/;
+
 /** A follow-up handed to a running turn. */
 export interface FoldedMessage {
   message: Message;
   replyMode: ReplyMode;
   /** What Prism was handed, as the conversation turn it stands for. */
   turn: ChatMessage;
+  /** The pictures that go with it. */
+  images?: string[];
   /** Settles with Prism's input id, or null when the turn didn't take it. */
   posted: Promise<string | null>;
   /** The settled value of `posted` (undefined while in flight). */
@@ -102,6 +111,12 @@ export class SteerableTurn {
   readonly folds: FoldedMessage[] = [];
   /** Prism input id → the boundary it was applied at. */
   readonly applied = new Map<string, string>();
+  /** When the turn broke off: the inputs its finished replies are to. */
+  private answeredInputs = new Set<string>();
+  /** It did something people can see, which a second run would do again. */
+  private acted = false;
+  private startedOver = false;
+  private readonly drop = new AbortController();
 
   constructor(trigger: Message) {
     this.channelId = trigger.channelId;
@@ -116,6 +131,11 @@ export class SteerableTurn {
     if (event.type === "turn_input" && typeof event.id === "string") {
       this.applied.set(event.id, String(event.boundary ?? ""));
     }
+    this.acted ||=
+      event.type === "image" ||
+      (event.type === "tool_execution" &&
+        event.status === "calling" &&
+        !LOOKS_ONLY.test(event.tool?.name ?? ""));
     // The reply exists — nothing may join it any more.
     if (event.type === "done") this.close();
   }
@@ -127,21 +147,104 @@ export class SteerableTurn {
     if (activeTurns.get(key) === this) activeTurns.delete(key);
   }
 
-  /** Whether the model saw this fold before the pass that wrote its reply. */
+  /** Whether the model saw this fold before a pass that could answer it. */
+  private wasRead({ inputId }: FoldedMessage): boolean {
+    return ANSWERING_BOUNDARIES.has(this.applied.get(inputId ?? "") ?? "");
+  }
+
+  /** Whether the model is still going to see this fold. */
+  private isWaiting({ inputId }: FoldedMessage): boolean {
+    return !this.closed && !!inputId && !this.applied.has(inputId);
+  }
+
   private wasAnsweredInTurn(fold: FoldedMessage): boolean {
-    if (!fold.inputId) return false;
-    const boundary = this.applied.get(fold.inputId);
-    return boundary !== undefined && ANSWERING_BOUNDARIES.has(boundary);
+    return this.modelReplied
+      ? this.wasRead(fold)
+      : this.answeredInputs.has(fold.inputId ?? "");
+  }
+
+  /** Aborts when the run must be dropped for a deleted follow-up. */
+  get dropped(): AbortSignal {
+    return this.drop.signal;
   }
 
   /**
-   * Folds the model answered in this turn's reply, as conversation turns
+   * Whether a deleted follow-up is in what the model has read, or will be,
+   * and the turn can still be run again without it.
+   */
+  mustStartOver(): boolean {
+    if (this.acted || this.startedOver) return false;
+    return this.folds.some(
+      (fold) =>
+        DiscordState.isMessageCancelled(fold.message.id) &&
+        (this.wasRead(fold) || this.isWaiting(fold)),
+    );
+  }
+
+  /** One of its folds was deleted, or was taken when it already had been. */
+  reconsider(): void {
+    if (this.mustStartOver()) {
+      this.drop.abort(new Error("a follow-up was deleted"));
+    }
+  }
+
+  /**
+   * Begin again, once: the follow-ups that still stand are part of the new
+   * run from its start, and are returned for it.
+   */
+  startOver(): FoldedMessage[] {
+    this.startedOver = true;
+    this.conversationId = null;
+    this.applied.clear();
+    const standing = this.folds.filter(
+      ({ inputId, message }) =>
+        inputId && !DiscordState.isMessageCancelled(message.id),
+    );
+    for (const { inputId } of standing) {
+      this.applied.set(inputId!, "iteration_start");
+    }
+    return standing;
+  }
+
+  /**
+   * Take in how the turn ended. Returns the inputs of deleted follow-ups
+   * its answer still follows.
+   */
+  conclude({
+    text,
+    interrupted,
+    answeredInputs,
+  }: {
+    text?: string | null;
+    interrupted?: boolean;
+    answeredInputs?: string[];
+  }): Set<string> {
+    this.modelReplied = !interrupted;
+    this.answeredInputs = new Set(answeredInputs);
+    // Whatever it had finished answers what it was asked from the start.
+    if (text && this.startedOver) {
+      for (const { inputId } of this.folds) {
+        if (this.applied.get(inputId ?? "") === "iteration_start") {
+          this.answeredInputs.add(inputId!);
+        }
+      }
+    }
+    const deleted = this.folds.filter(
+      (fold) =>
+        this.wasRead(fold) && DiscordState.isMessageCancelled(fold.message.id),
+    );
+    if (deleted.length) this.quoteChanged = true;
+    return new Set(deleted.map(({ inputId }) => inputId!));
+  }
+
+  /**
+   * Folds the model answered in the reply it finished, as conversation turns
    * — the channel session freezes them ahead of the assistant turn, in
    * the order Discord shows them.
    */
   answeredFoldTurns(): { id: string; turn: ChatMessage; quotedId?: string }[] {
     return this.folds
-      .filter((fold) => this.wasAnsweredInTurn(fold))
+      .filter((fold) => this.wasRead(fold))
       .map((fold) => ({
         id: fold.message.id,
         turn: fold.turn,
@@ -160,9 +263,9 @@ export class SteerableTurn {
     inputIds.forEach((inputId, index) => {
       this.folds[index].inputId = inputId;
     });
-    const replied = this.modelReplied && this.delivered;
     return this.folds.filter(
-      (fold) => fold.inputId && !(replied && this.wasAnsweredInTurn(fold)),
+      (fold) =>
+        fold.inputId && !(this.delivered && this.wasAnsweredInTurn(fold)),
     );
   }
 }
@@ -360,7 +463,8 @@ export function buildFoldInput(
 
 /**
  * Hand an addressed follow-up to its author's running turn in the same
- * channel. True ⇒ folded (reacted 👀; the caller must NOT queue it).
+ * channel. True ⇒ folded (reacted 👀), or deleted meanwhile; the caller
+ * must NOT queue it.
  * False ⇒ no such turn, it can't take input yet or any more, or Prism
  * refused — queue it as today.
  */
@@ -382,8 +486,9 @@ export async function tryFoldIntoRunningTurn(
   let quoted = cachedQuoteOf(message);
   if (!quoted && message.reference?.messageId) {
     quoted = await quotedMessageOf(message);
-    if (turn.closed) return false;
   }
+  if (DiscordState.isMessageCancelled(message.id)) return true;
+  if (turn.closed) return false;
 
   let text: string;
   let images: string[];
@@ -407,6 +512,7 @@ export async function tryFoldIntoRunningTurn(
     replyMode,
     ...(quotedId && { quotedId }),
     turn: { role: "user", name, content: text },
+    images,
     // postAgentInput never throws — null is "not taken".
     posted: PrismService.postAgentInput(
       turn.conversationId,
@@ -420,11 +526,15 @@ export async function tryFoldIntoRunningTurn(
 
   if (!fold.inputId) {
     DiscordState.forgetAcceptedForReply(message.id);
-    return false;
+    return DiscordState.isMessageCancelled(message.id);
   }
   console.log(
     `🧵 [TurnSteering] Folded ${message.author.username}'s follow-up ${message.id} into running turn ${turn.conversationId} (input ${fold.inputId}).`,
   );
+  if (DiscordState.isMessageCancelled(message.id)) {
+    turn.reconsider();
+    return true;
+  }
   try {
     await message.react(FOLDED_REACTION);
   } catch (error: unknown) {
@@ -465,6 +575,7 @@ export function noteMessageChanged(channelId: string, messageId: string): void {
       )
     ) {
       turn.quoteChanged = true;
+      turn.reconsider();
     }
   }
 }

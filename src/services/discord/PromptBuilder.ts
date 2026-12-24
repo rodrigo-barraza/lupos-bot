@@ -71,6 +71,16 @@ import { withoutEmDashes } from "#root/services/discord/ChatVoice.ts";
 import type { ReplyMode } from "#root/services/discord/Addressee.ts";
 import type { SteerableTurn } from "#root/services/discord/TurnSteering.ts";
 import PrepTimings from "#root/services/discord/PrepTimings.ts";
+import {
+  runAgentTurn,
+  type AgentResponse,
+} from "#root/services/discord/AgentTurn.ts";
+import {
+  appendVerbatimCodeResults,
+  audioOf,
+  carriesMedia,
+  extractDisplayMediaUrl,
+} from "#root/services/discord/TurnMedia.ts";
 import { prefetch } from "#root/utilities/PromiseMemo.ts";
 import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
 import { presenceVisible } from "#root/services/discord/PresenceVisibility.ts";
@@ -206,75 +216,6 @@ function loadCanonicalSelfPortraitReference(): string | null {
     canonicalSelfPortraitDataUrl = null;
   }
   return canonicalSelfPortraitDataUrl;
-}
-
-/**
- * Append verbatim `kind: "code"` tool outputs (ASCII banners, hashes,
- * diffs — anything tagged with a self-describing code display by
- * tools-service) as fenced blocks when the reply text doesn't already
- * contain the exact payload. Small models corrupt whitespace-exact text
- * when retyping it; the tool result is the source of truth. Oversized
- * payloads are skipped — they wouldn't survive Discord's 2000-char
- * message limit inside a single fence anyway.
- */
-const MAX_INLINE_CODE_CHARS = 1500;
-export function appendVerbatimCodeResults(
-  text: string,
-  toolResults:
-    | Array<{ name?: string; result?: unknown; status?: string }>
-    | undefined,
-): string {
-  if (!toolResults?.length) return text;
-  let output = text;
-  for (const toolResult of toolResults) {
-    const resultObject =
-      toolResult.result && typeof toolResult.result === "object"
-        ? (toolResult.result as Record<string, unknown>)
-        : null;
-    const display = resultObject?.display as
-      | { kind?: string; sourceField?: string; language?: string }
-      | undefined;
-    if (display?.kind !== "code" || !display.sourceField) continue;
-    const codeText = resultObject?.[display.sourceField];
-    if (typeof codeText !== "string" || !codeText.trim()) continue;
-    // Already present verbatim (the model used the {{tool_output}} token
-    // and Prism substituted it, or copied it correctly) — nothing to add.
-    if (output.includes(codeText.trim())) continue;
-    if (codeText.length > MAX_INLINE_CODE_CHARS) continue;
-    const fenceLanguage =
-      display.language && display.language !== "text" ? display.language : "";
-    output = `${output}\n\`\`\`${fenceLanguage}\n${codeText.replace(/\s+$/, "")}\n\`\`\``;
-  }
-  return output;
-}
-
-/**
- * Pull a media URL out of tool results tagged with a self-describing
- * display envelope of the given kind — `video` (e.g. trim_video's MinIO
- * downloadUrl) or `image` (e.g. emoji kitchen, QR codes, GIF conversions).
- * The LAST match wins — Discord replies carry at most one attachment per
- * kind, and a second one is the first one corrected. The send path downloads the URL and attaches it, falling back to
- * posting the URL when the file exceeds the guild's upload cap.
- */
-export function extractDisplayMediaUrl(
-  toolResults:
-    | Array<{ name?: string; result?: unknown; status?: string }>
-    | undefined,
-  kind: "video" | "image",
-): string | null {
-  for (const toolResult of toolResults?.toReversed() ?? []) {
-    const resultObject =
-      toolResult.result && typeof toolResult.result === "object"
-        ? (toolResult.result as Record<string, unknown>)
-        : null;
-    const display = resultObject?.display as
-      | { kind?: string; url?: string }
-      | undefined;
-    if (display?.kind === kind && typeof display.url === "string") {
-      return display.url;
-    }
-  }
-  return null;
 }
 
 /**
@@ -638,10 +579,6 @@ export function prefetchRepliedImageCaption({
   });
 }
 
-type AgentResponse = Awaited<
-  ReturnType<typeof PrismService.generateAgentResponse>
->;
-
 /**
  * The picture a turn's reply carries: the last one made (an earlier one
  * is a draft he corrected), with the prompt and rules of the drawing it
@@ -679,19 +616,6 @@ export function pictureOf(
       extractGenerateImagePrompt(response.toolCalls),
     imageRules: rulesFromToolResults(drawings),
   };
-}
-
-/**
- * The recording a turn's reply carries: its own, else the last one a tool
- * made. Tracker sessions emit preview renders before the final one, and
- * the reply describes the most recent.
- */
-function audioOf({ audioRef, toolResults }: AgentResponse): string | null {
-  if (audioRef) return audioRef;
-  const made = (toolResults ?? [])
-    .map(({ result }) => (result as { audioRef?: string } | null)?.audioRef)
-    .filter((ref) => !!ref);
-  return made.at(-1) ?? null;
 }
 
 /** What an answer took, as Prism's reply states it. */
@@ -736,38 +660,6 @@ export interface GeneratedReply {
    * words, but make sure the reaction is there (ReactionOnlyReply).
    */
   reactionOnly?: boolean;
-}
-
-/**
- * Whether an agent response brought back something to post besides its
- * words: a drawing, audio, a clip, a display image or a code result. A reaction-only
- * answer never throws one away (a turn can finish a drawing and answer a
- * folded "thanks" with a reaction); the media goes out on its own.
- */
-function carriesMedia(agentResponse: {
-  images?: unknown[];
-  audioRef?: unknown;
-  toolResults?: { result?: unknown }[];
-}): boolean {
-  if ((agentResponse.images?.length ?? 0) > 0) return true;
-  if (agentResponse.audioRef) return true;
-  const results = (agentResponse.toolResults ?? []) as Parameters<
-    typeof extractDisplayMediaUrl
-  >[0];
-  if (
-    (agentResponse.toolResults ?? []).some(
-      (toolResult) =>
-        (toolResult.result as Record<string, unknown> | null)?.audioRef,
-    )
-  ) {
-    return true;
-  }
-  return (
-    !!extractDisplayMediaUrl(results, "video") ||
-    !!extractDisplayMediaUrl(results, "image") ||
-    // A finished code result (a diff, an ASCII banner) is posted verbatim.
-    appendVerbatimCodeResults("", results) !== ""
-  );
 }
 
 export async function buildAndGenerateReply({
@@ -1676,64 +1568,49 @@ export async function buildAndGenerateReply({
       isMessageContentWithheld(cachedMessageReference)
         ? { author: displayNameOf(cachedMessageReference) }
         : undefined;
-    const respondToTurn: ChatMessage = {
+    const respondToTurn = (followUpIds: string[]): ChatMessage => ({
       role: "system",
       content: buildRespondToDirective({
         id: (message as Message).id,
+        followUpIds,
         author: displayNameOf(message as Message) || message.author?.username,
         authorId: message.author?.id,
         ...(isAmbientTurn && { addressed: false }),
         contentWithheld: conversationHasWithheldContent(agentConversation),
         repliedToWithheld,
       }),
-    };
+    });
 
     timings.record("prompt", performance.now() - promptStartedAt);
     console.log(timings.line((message as Message).id));
 
-    // A trigger deleted mid-turn abandons the turn: the stream read stops
-    // and Prism is told to stop the (otherwise still running) turn.
-    const triggerWatch = DiscordState.watchCancellation(
-      (message as Message).id,
-    );
-    let agentResponse: AgentResponse;
-    try {
-      agentResponse = await PrismService.generateAgentResponse({
-        messages: [...agentConversation, respondToTurn],
-        type: config.LANGUAGE_MODEL_TYPE || "",
-        model: agentModel || "",
-        agentContext,
-        maxTokens: 16_384, // Lupos text is ~1 sentence, but tool-call JSON (generate_audio compositions) can be 3-5K tokens
-        // No temperature: agent turns leave sampling to Prism. Budget
-        // (maxIterations / maxCostDollars) comes from resolveAgentTurnBudget,
-        // the reasoning effort (thinkingLevel) from resolveAgentThinkingLevel.
-        thinkingEnabled: true,
-        username: message.author?.username || "unknown",
-        // One cache routing key per channel: its turns share the frozen
-        // session prefix but are a new Prism conversation each.
-        ...(messageChannelId && {
-          promptCacheKey: `lupos:${messageChannelId}`,
+    const agentResponse = await runAgentTurn({
+      triggerId: (message as Message).id,
+      conversation: agentConversation,
+      directive: respondToTurn,
+      steering,
+      onEvent:
+        statusTracker && ((event) => void statusTracker.handleEvent(event)),
+      ask: (run) =>
+        PrismService.generateAgentResponse({
+          ...run,
+          type: config.LANGUAGE_MODEL_TYPE || "",
+          model: agentModel || "",
+          agentContext,
+          maxTokens: 16_384, // Lupos text is ~1 sentence, but tool-call JSON (generate_audio compositions) can be 3-5K tokens
+          // No temperature: agent turns leave sampling to Prism. Budget
+          // (maxIterations / maxCostDollars) comes from resolveAgentTurnBudget,
+          // the reasoning effort (thinkingLevel) from resolveAgentThinkingLevel.
+          thinkingEnabled: true,
+          username: message.author?.username || "unknown",
+          // One cache routing key per channel: its turns share the frozen
+          // session prefix but are a new Prism conversation each.
+          ...(messageChannelId && {
+            promptCacheKey: `lupos:${messageChannelId}`,
+          }),
+          ...AIService._getTraceParams(),
         }),
-        ...AIService._getTraceParams(),
-        // Stream the agent SSE when a status tracker or a steerable turn is
-        // watching — presence shows live thinking/tool progress, and a
-        // follow-up can join once the stream names the conversation. The
-        // return shape is identical either way.
-        ...((statusTracker || steering) && {
-          onEvent: (event: PrismSseEvent) => {
-            steering?.observe(event);
-            statusTracker?.handleEvent(event);
-          },
-          signal: triggerWatch.signal,
-        }),
-      });
-      // A turn that broke off answered nobody's follow-up.
-      if (steering) steering.modelReplied = !agentResponse.interrupted;
-    } finally {
-      triggerWatch.dispose();
-      // The stream is over — a follow-up from now on is its own turn.
-      steering?.close();
-    }
+    });
 
     if (agentResponse.interrupted) {
       console.warn(

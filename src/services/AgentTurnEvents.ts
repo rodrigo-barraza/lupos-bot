@@ -7,11 +7,12 @@
 //
 // A turn that broke off (an `error` event, a lost connection, a stream
 // that closed without `done`) still hands back what it had FINISHED: a
-// picture or track whose tool completed, and a reply completed before a
-// follow-up joined. The text it was writing is dropped: a sentence cut in
+// picture, track or code whose tool completed, and a reply completed before
+// a follow-up joined. The text it was writing is dropped: a sentence cut in
 // the middle, or planning between two tools, is not an answer.
 // ============================================================
 
+import { carriesMedia } from "#root/services/discord/TurnMedia.ts";
 import type {
   AgentImage,
   AgentUsage,
@@ -40,6 +41,15 @@ export interface AgentTurnResult {
   estimatedCost: number | null;
   /** The turn broke off; only what it had finished is here. */
   interrupted?: boolean;
+  /** The follow-ups (input ids) the replies it had finished are to. */
+  answeredInputs?: string[];
+}
+
+/** A stretch of the reply between two tool calls or follow-ups. */
+interface Segment {
+  text: string;
+  /** It was complete before the turn went on. */
+  finished: boolean;
 }
 
 /**
@@ -47,26 +57,37 @@ export interface AgentTurnResult {
  * content on earlier passes, and a pass after a trailing tool call (a
  * reaction) may be silent.
  *
- * A follow-up applied at `before_end` is the exception: the pass before it
- * had already finished the reply to the trigger, so both answers are the
- * reply. The other boundaries follow a tool call or land inside one pass.
+ * A follow-up applied at `before_end` is the exception: the last thing
+ * written before it was already the finished reply to what came earlier, so
+ * both answers are the reply. The other boundaries follow a tool call or
+ * land inside one pass.
  *
- * A turn that broke off has no last pass, only those finished replies.
+ * A turn that broke off has no last pass, only those finished replies: they
+ * answer the follow-ups that had joined by then, and no later one.
  */
-function replyTextOf(
+function replyOf(
   events: PrismSseEvent[],
   interrupted: boolean,
-): string | null {
-  const segments = [{ text: "", finished: false }];
+): { text: string | null; answeredInputs: string[] } {
+  const segments: Segment[] = [{ text: "", finished: false }];
+  const joined: string[] = [];
+  let answeredInputs: string[] = [];
   for (const event of events) {
     const current = segments[segments.length - 1];
     if (event.type === "chunk") {
       current.text += event.content ?? "";
     } else if (event.type === "tool_execution" && event.status === "calling") {
       segments.push({ text: "", finished: false });
-    } else if (event.type === "turn_input" && event.boundary === "before_end") {
-      current.finished = true;
-      segments.push({ text: "", finished: false });
+    } else if (event.type === "turn_input") {
+      if (event.boundary === "before_end") {
+        const lastSpoken = segments.findLast(({ text }) => text.trim());
+        if (lastSpoken && !lastSpoken.finished) {
+          lastSpoken.finished = true;
+          answeredInputs = [...joined];
+        }
+        segments.push({ text: "", finished: false });
+      }
+      joined.push(String(event.id));
     }
   }
   const spoken = segments.filter((segment) => segment.text.trim());
@@ -74,7 +95,10 @@ function replyTextOf(
     (segment, index) =>
       segment.finished || (!interrupted && index === spoken.length - 1),
   );
-  return reply.map((segment) => segment.text).join("\n\n") || null;
+  return {
+    text: reply.map((segment) => segment.text).join("\n\n") || null,
+    answeredInputs,
+  };
 }
 
 /**
@@ -119,25 +143,6 @@ function toolResultOf(event: PrismSseEvent) {
   };
 }
 
-/** Whether a broken-off turn finished anything a member can be given. */
-function hasSomethingToGive(turn: AgentTurnResult): boolean {
-  return (
-    !!turn.text ||
-    turn.images.length > 0 ||
-    turn.toolResults.some(({ result }) => {
-      const { audioRef, display } = (result ?? {}) as {
-        audioRef?: unknown;
-        display?: { kind?: unknown; url?: unknown };
-      };
-      return (
-        !!audioRef ||
-        ((display?.kind === "video" || display?.kind === "image") &&
-          typeof display.url === "string")
-      );
-    })
-  );
-}
-
 /**
  * The turn's outcome from its events. `readFailure` is what ended the
  * read of the stream, if anything did. Throws when the turn broke off
@@ -153,9 +158,10 @@ export function aggregateAgentEvents(
   const done = ended?.type === "done" ? ended : null;
   const interrupted = !done;
   const images = imagesOf(events);
+  const { text, answeredInputs } = replyOf(events, interrupted);
 
   const turn: AgentTurnResult = {
-    text: replyTextOf(events, interrupted),
+    text,
     images: interrupted
       ? images.filter((image) => image.madeBy?.status === "done")
       : images,
@@ -174,7 +180,9 @@ export function aggregateAgentEvents(
     estimatedCost: done?.estimatedCost ?? null,
   };
   if (!interrupted) return turn;
-  if (hasSomethingToGive(turn)) return { ...turn, interrupted: true };
+  if (turn.text || carriesMedia(turn)) {
+    return { ...turn, interrupted: true, answeredInputs };
+  }
   if (ended) throw new Error(ended.message || "Prism agent stream error");
   throw (
     readFailure ?? new Error("Prism agent stream ended before the turn did")

@@ -368,6 +368,8 @@ export interface RespondToDirective {
    * plain self-closing directive.
    */
   addressed?: boolean;
+  /** Later messages by the same author that this answer covers as well. */
+  followUpIds?: string[];
   /**
    * The conversation holds content-withheld envelopes: say what they are,
    * so he never reads one as a message that said nothing.
@@ -404,6 +406,11 @@ export function buildRespondToDirective(directive: RespondToDirective): string {
   if (directive.addressed === false) {
     paragraphs.push(
       `Nobody addressed you — this message wasn't written to you. Chime in only if you have something the room would genuinely enjoy. Otherwise stay silent: reply with exactly ${PASS_REPLY_TOKEN} and nothing else, and nothing will be posted.`,
+    );
+  }
+  if (directive.followUpIds?.length) {
+    paragraphs.push(
+      `They wrote more before you answered. Answer that here too: ${directive.followUpIds.join(", ")}.`,
     );
   }
   if (directive.contentWithheld || directive.repliedToWithheld) {

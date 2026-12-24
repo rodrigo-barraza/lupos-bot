@@ -385,6 +385,7 @@ export default class PrismService {
       usage: reply.usage ?? null,
       estimatedCost: reply.estimatedCost ?? null,
       interrupted: reply.interrupted ?? false,
+      answeredInputs: reply.answeredInputs ?? [],
     };
   }
 

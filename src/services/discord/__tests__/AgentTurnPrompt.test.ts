@@ -40,6 +40,8 @@ const ChannelSessionCache = (
 ).default;
 const { buildAndGenerateReply, pictureOf } =
   await import("../PromptBuilder.ts");
+const { aggregateAgentEvents } =
+  await import("#root/services/AgentTurnEvents.ts");
 const { openSteerableTurn, resetTurnSteering } =
   await import("../TurnSteering.ts");
 
@@ -270,6 +272,29 @@ describe("buildAndGenerateReply — a turn that broke off", () => {
     expect(reply.image).toEqual(Buffer.from("img"));
     expect(commit).not.toHaveBeenCalled();
     expect(invalidate).toHaveBeenCalledWith("500000000000000001");
+  });
+
+  it("posts a finished banner although no word of the reply was written", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.mocked(PrismService.generateAgentResponse).mockImplementation(
+      async () =>
+        aggregateAgentEvents([
+          {
+            type: "tool_execution",
+            status: "done",
+            tool: {
+              name: "generate_ascii_banner",
+              result: {
+                banner: "#   #\n #####",
+                display: { kind: "code", sourceField: "banner" },
+              },
+            },
+          },
+          { type: "error", message: "provider exploded" },
+        ]) as never,
+    );
+    const reply = await buildAndGenerateReply(turnInput("mention"));
+    expect(reply.generatedText).toContain("#   #\n #####");
   });
 
   it("is silence when nobody had asked", async () => {

@@ -207,6 +207,45 @@ describe("tryFoldIntoRunningTurn — who may fold", () => {
   });
 });
 
+describe("tryFoldIntoRunningTurn — a follow-up deleted on the way", () => {
+  afterEach(() => DiscordState.cancelledMessageIds.clear());
+
+  it("never reaches the turn when it was gone before it was posted", async () => {
+    streamingTurn();
+    const followUp = fakeMessage();
+    DiscordState.cancelledMessageIds.add(followUp.id);
+    expect(await tryFoldIntoRunningTurn(followUp, "name")).toBe(true);
+    expect(PrismService.postAgentInput).not.toHaveBeenCalled();
+  });
+
+  it("never reaches the turn when it went while what it quotes was fetched", async () => {
+    const { turn } = streamingTurn();
+    const quoted = fakeMessage({ authorId: BOB });
+    const followUp = Object.assign(fakeMessage({ referenceId: quoted.id }), {
+      channel: { messages: { cache: new Collection() } },
+      fetchReference: async () => {
+        DiscordState.cancelledMessageIds.add(followUp.id);
+        return quoted;
+      },
+    });
+    expect(await tryFoldIntoRunningTurn(followUp as never, "reply")).toBe(true);
+    expect(PrismService.postAgentInput).not.toHaveBeenCalled();
+    expect(turn.folds).toEqual([]);
+  });
+
+  it("drops the run when it went while the turn was taking it", async () => {
+    const { turn } = streamingTurn();
+    const followUp = fakeMessage();
+    vi.mocked(PrismService.postAgentInput).mockImplementation(async () => {
+      DiscordState.cancelledMessageIds.add(followUp.id);
+      return "input-1";
+    });
+    expect(await tryFoldIntoRunningTurn(followUp, "name")).toBe(true);
+    expect(turn.dropped.aborted).toBe(true);
+    expect(followUp.react).not.toHaveBeenCalled();
+  });
+});
+
 describe("SteerableTurn.settle — folds the turn did not answer are handed back", () => {
   async function foldOne(boundary?: string) {
     const { turn } = streamingTurn();
@@ -253,6 +292,23 @@ describe("SteerableTurn.settle — folds the turn did not answer are handed back
     const undelivered = await foldOne("before_end");
     undelivered.turn.modelReplied = true; // e.g. trigger deleted before posting
     expect(await undelivered.turn.settle()).toHaveLength(1);
+  });
+
+  it("hands back only what a turn that broke off had not answered yet", async () => {
+    vi.mocked(PrismService.postAgentInput)
+      .mockResolvedValueOnce("input-1")
+      .mockResolvedValueOnce("input-2");
+    const { turn } = streamingTurn();
+    const [answered, waiting] = [fakeMessage(), fakeMessage()];
+    for (const [index, message] of [answered, waiting].entries()) {
+      await tryFoldIntoRunningTurn(message, "name");
+      const id = `input-${index + 1}`;
+      turn.observe({ type: "turn_input", id, boundary: "before_end" });
+    }
+    turn.conclude({ interrupted: true, answeredInputs: ["input-1"] });
+    turn.delivered = true;
+    const unanswered = await turn.settle();
+    expect(unanswered.map((fold) => fold.message.id)).toEqual([waiting.id]);
   });
 
   it("never hands back a follow-up Prism refused (it was queued on the spot)", async () => {

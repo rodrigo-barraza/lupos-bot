@@ -238,6 +238,46 @@ describe("aggregateAgentEvents — a turn that broke off", () => {
     expect(turn.toolResults).toHaveLength(1);
   });
 
+  it("keeps finished code, which is posted as it came from the tool", () => {
+    const result = {
+      banner: "#   #\n #####",
+      display: { kind: "code", sourceField: "banner" },
+    };
+    const turn = aggregateAgentEvents([
+      {
+        type: "tool_execution",
+        status: "done",
+        tool: { name: "generate_ascii_banner", result },
+      },
+      { type: "error", message: "provider exploded" },
+    ]);
+    expect(turn.interrupted).toBe(true);
+    expect(turn.toolResults[0].result).toEqual(result);
+  });
+
+  it("names the follow-ups its finished replies are to, not the one it broke off on", () => {
+    const turn = aggregateAgentEvents([
+      { type: "chunk", content: "Ramen on main." },
+      { type: "turn_input", id: "input-1", boundary: "before_end" },
+      { type: "chunk", content: "And takeout, yes." },
+      { type: "turn_input", id: "input-2", boundary: "before_end" },
+      { type: "chunk", content: "Sundays they" },
+      { type: "error", message: "provider exploded" },
+    ]);
+    expect(turn.text).toBe("Ramen on main.\n\nAnd takeout, yes.");
+    expect(turn.answeredInputs).toEqual(["input-1"]);
+  });
+
+  it("counts no follow-up as answered when nothing was said between two", () => {
+    const turn = aggregateAgentEvents([
+      { type: "chunk", content: "Ramen on main." },
+      { type: "turn_input", id: "input-1", boundary: "before_end" },
+      { type: "turn_input", id: "input-2", boundary: "before_end" },
+      { type: "error", message: "provider exploded" },
+    ]);
+    expect(turn.answeredInputs).toEqual([]);
+  });
+
   it("keeps the reply finished before a follow-up joined, not the one begun after", () => {
     const turn = aggregateAgentEvents([
       { type: "chunk", content: "Ramen on main." },
@@ -291,6 +331,33 @@ describe("aggregateAgentEvents — folded follow-ups", () => {
       "Ramen on main. \n\nAnd yes, they do takeout.",
     );
   });
+
+  it.each([
+    [
+      "and the answer to the follow-up",
+      { type: "done" },
+      "Ramen on main.\n\nAnd takeout, yes.",
+    ],
+    [
+      "alone when the turn then broke off",
+      { type: "error", message: "provider exploded" },
+      "Ramen on main.",
+    ],
+  ] as [string, PrismSseEvent, string][])(
+    "keeps a finished reply that a silent tool call came after, %s",
+    (_, ending, expected) => {
+      const reaction = { name: "react_to_discord_message" };
+      const turn = aggregateAgentEvents([
+        { type: "chunk", content: "Ramen on main." },
+        { type: "tool_execution", status: "calling", tool: reaction },
+        { type: "tool_execution", status: "done", tool: reaction },
+        folded("before_end"),
+        { type: "chunk", content: "And takeout, yes." },
+        ending,
+      ]);
+      expect(turn.text).toBe(expected);
+    },
+  );
 
   it("still drops mid-loop planning around a before_end fold", () => {
     const events: PrismSseEvent[] = [
