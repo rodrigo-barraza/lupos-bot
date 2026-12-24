@@ -36,6 +36,7 @@ import type {
 import type { Collection } from "mongodb";
 import MongoService from "#root/services/MongoService.ts";
 import { errorMessage, isRefusal } from "#root/services/discord/errors.ts";
+import { historyPermissions } from "#root/services/discord/ArchivableChannels.ts";
 import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
 import {
   ActionError,
@@ -331,10 +332,9 @@ export async function createReminder(
     channel,
     bot,
     [
-      PermissionFlagsBits.ViewChannel,
       sendPermissionFor(channel),
       // How a delivery without an answer finds out whether it was posted.
-      PermissionFlagsBits.ReadMessageHistory,
+      ...historyPermissions(channel),
     ],
     "post reminders",
   );
@@ -707,7 +707,7 @@ async function resolveDeliveryChannel(
   // Without it Discord lists no messages, which looks like none was posted.
   if (
     reminder.sendStartedAt &&
-    !permissions.has(PermissionFlagsBits.ReadMessageHistory)
+    !permissions.has(historyPermissions(channel))
   ) {
     return "Lupos could not check whether it was already posted.";
   }

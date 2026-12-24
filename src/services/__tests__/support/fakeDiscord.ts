@@ -115,6 +115,7 @@ export function makeChannel(options: FakeChannelOptions = {}) {
     grants: options.grants ?? {},
     isDMBased: () => false,
     isThread: () => THREAD_TYPES.includes(type),
+    isVoiceBased: () => type === ChannelType.GuildVoice,
     isTextBased: () => !NON_TEXT_TYPES.includes(type),
     isSendable: () => !NON_TEXT_TYPES.includes(type),
     permissionsFor(subject: string | { id: string }) {

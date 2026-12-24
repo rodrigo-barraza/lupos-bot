@@ -8,6 +8,7 @@
 // ============================================================
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { ChannelType, PermissionFlagsBits } from "discord.js";
 import { createFakeDb } from "#root/services/__tests__/support/fakeMongo.ts";
 import {
   BOT_ID,
@@ -199,6 +200,13 @@ describe("createReminder", () => {
     const unread = await schedule(makeScene({ botFlags: [ViewChannel, SendMessages] }));
     expect(unread.status).toBe(403);
     expect(reminders().documents).toHaveLength(0);
+  });
+
+  it("wants to be let into a voice channel, whose history is closed otherwise", async () => {
+    const channel = { type: ChannelType.GuildVoice };
+    expect((await schedule(makeScene({ channel }))).status).toBe(403);
+    const botFlags = [...MEMBER_FLAGS, PermissionFlagsBits.Connect];
+    expect((await schedule(makeScene({ channel, botFlags }))).status).toBe(200);
   });
 
   it("caps pending reminders at 5 per user per guild", async () => {
