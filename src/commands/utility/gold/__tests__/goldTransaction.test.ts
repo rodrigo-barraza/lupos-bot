@@ -9,21 +9,24 @@ import type { FakeGuild } from "../../__tests__/support/gameHarness.ts";
 
 const FAILED = { ok: false, error: "failed" };
 
+/** On a busy machine, loading the modules again takes longer than a test may. */
+const LOADING_MS = 60_000;
+
 let guild: FakeGuild;
+let moveGold: typeof import("../goldEscrow.ts").moveGold;
 
 /** 30g from Alice to Bob, by a gold module that each test has to itself. */
-async function gift(key: string) {
-  const { moveGold } = await import("../goldEscrow.ts");
-  return moveGold(guild.id, { userId: "11" }, "gift_sent", key, [
+const gift = (key: string) =>
+  moveGold(guild.id, { userId: "11" }, "gift_sent", key, [
     { userId: "12", amount: 30, reason: "gift_received" },
   ]);
-}
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.resetModules();
   vi.doMock("#root/services/MongoService.ts", () => mongoServiceMock);
   ({ guild } = startOver());
-});
+  ({ moveGold } = await import("../goldEscrow.ts"));
+}, LOADING_MS);
 
 afterEach(() => {
   vi.useRealTimers();
