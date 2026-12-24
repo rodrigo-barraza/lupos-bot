@@ -16,46 +16,68 @@ import { GUILD_ID } from "#root/services/__tests__/support/fakeDiscord.ts";
 const USER_ID = "300000000000000001";
 const HOUR = 60 * 60 * 1000;
 
-const games = new Map<string, number>();
+interface Game {
+  name: string;
+  starts?: number;
+  startsSince?: Date;
+  /** Every presence update there ever was, in the oldest documents. */
+  count?: number;
+}
+
+const games = new Map<string, Game>();
+const gameActivity = {
+  updateOne: async (
+    { name }: { name: string },
+    update: { $inc: { starts: number }; $min: { startsSince: Date } },
+    options: object,
+  ) => {
+    expect(options).toEqual({ upsert: true });
+    const game = games.get(name) ?? { name };
+    const { startsSince: now } = update.$min;
+    games.set(name, {
+      ...game,
+      starts: (game.starts ?? 0) + update.$inc.starts,
+      startsSince: game.startsSince ?? now,
+    });
+  },
+  started: () => [...games.values()].filter(({ starts }) => starts),
+  find: (filter: object) => {
+    expect(filter).toEqual({ starts: { $gt: 0 } });
+    return {
+      sort: (order: object) => {
+        expect(order).toEqual({ starts: -1 });
+        const ranked = gameActivity
+          .started()
+          .sort((first, second) => second.starts! - first.starts!);
+        return { limit: () => ({ toArray: async () => ranked }) };
+      },
+    };
+  },
+  aggregate: () => ({
+    toArray: async () => {
+      const dates = gameActivity.started().map((game) => +game.startsSince!);
+      return dates.length ? [{ since: new Date(Math.min(...dates)) }] : [];
+    },
+  }),
+};
+
 let streamer: Record<string, unknown> | null = null;
+const activeStreamers = {
+  findOneAndUpdate: async (_filter: object, update: { $set: object }) => {
+    const before = streamer;
+    streamer = { ...streamer, ...update.$set };
+    return before;
+  },
+  find: ({ userId }: { userId: { $in: string[] } }) => ({
+    toArray: async () =>
+      streamer && userId.$in.includes(streamer.userId as string)
+        ? [streamer]
+        : [],
+  }),
+};
 const db = {
   collection: (name: string) =>
-    name === "GameActivity"
-      ? {
-          updateOne: async (filter: { name: string }) => {
-            games.set(filter.name, (games.get(filter.name) ?? 0) + 1);
-          },
-          find: () => ({
-            sort: () => ({
-              limit: () => ({
-                toArray: async () =>
-                  [...games].map(([game, count]) => ({ name: game, count })),
-              }),
-            }),
-          }),
-        }
-      : {
-          findOneAndUpdate: async (
-            _filter: object,
-            update: { $set: object },
-          ) => {
-            const before = streamer;
-            streamer = { ...streamer, ...update.$set };
-            return before;
-          },
-          updateOne: async (_filter: object, update: { $set: object }) => {
-            if (streamer?.isStreaming) {
-              streamer = { ...streamer, ...update.$set };
-            }
-          },
-          find: (filter: { timestamp: { $gte: Date } }) => ({
-            toArray: async () =>
-              streamer?.isStreaming &&
-              (streamer.timestamp as Date) >= filter.timestamp.$gte
-                ? [streamer]
-                : [],
-          }),
-        },
+    name === "GameActivity" ? gameActivity : activeStreamers,
 };
 const send = vi.fn();
 const addRoleToMember = vi.fn();
@@ -94,6 +116,7 @@ const stream: FakeActivity = {
 function presence(...activities: FakeActivity[]): Presence {
   return {
     guild: { id: GUILD_ID },
+    userId: USER_ID,
     member: { id: USER_ID },
     user: { id: USER_ID, username: "ana", displayAvatarURL: () => undefined },
     status: PresenceUpdateStatus.Online,
@@ -116,28 +139,26 @@ describe("games", () => {
     await update(presence(), presence(game));
     await update(presence(game), presence(game)); // went idle
     await update(presence(game), presence(game, stream));
-    expect(games.get("Warcraft")).toBe(1);
+    expect(games.get("Warcraft")?.starts).toBe(1);
 
     await update(presence(game), presence());
     await update(presence(), presence(game));
-    expect(games.get("Warcraft")).toBe(2);
+    expect(games.get("Warcraft")?.starts).toBe(2);
+  });
+
+  it("leaves the old count of presence updates as it was", async () => {
+    games.set("Warcraft", { name: "Warcraft", count: 9000 });
+    await update(presence(), presence(game));
+    expect(games.get("Warcraft")).toEqual({
+      name: "Warcraft",
+      count: 9000,
+      starts: 1,
+      startsSince: expect.any(Date),
+    });
   });
 });
 
 describe("streams", () => {
-  it("is over as soon as the presence says so", async () => {
-    await update(presence(), presence(stream));
-    expect(streamer?.isStreaming).toBe(true);
-    await update(presence(stream), presence(game));
-    expect(streamer?.isStreaming).toBe(false);
-  });
-
-  it("is over, too, when it stopped before the bot knew the member", async () => {
-    await update(presence(), presence(stream));
-    await update(null, presence());
-    expect(streamer?.isStreaming).toBe(false);
-  });
-
   it("announces what is streamed, not the platform's name twice", async () => {
     await update(presence(), presence(stream));
     const embed = (send.mock.calls[0][0] as { embeds: EmbedBuilder[] })
@@ -174,40 +195,66 @@ describe("streams", () => {
 });
 
 describe("readPresencePanels", () => {
-  function clientSeeing(intents: number[], ...activities: FakeActivity[]) {
-    const presences = { cache: new Map([[USER_ID, presence(...activities)]]) };
+  function clientSeeing(intents: number[], ...seen: Presence[]) {
+    const cache = new Map(seen.map((one, index) => [String(index), one]));
     return {
       options: { intents: new IntentsBitField(intents) },
-      guilds: { cache: new Map([[GUILD_ID, { presences }]]) },
+      guilds: { cache: new Map([[GUILD_ID, { presences: { cache } }]]) },
     } as unknown as Client;
   }
   const GRANTED = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildPresences];
-  const read = (client: Client) =>
-    readPresencePanels(client, db as unknown as Db);
+  const read = (...seen: Presence[]) =>
+    readPresencePanels(clientSeeing(GRANTED, ...seen), db as unknown as Db);
 
-  beforeEach(async () => {
-    await update(presence(), presence(game, stream));
-  });
-
-  it("names the games started and who streams now", async () => {
-    expect(await read(clientSeeing(GRANTED, stream))).toEqual({
-      topGames: [{ name: "Warcraft", players: 1 }],
-      activeStreamers: ["ana"],
+  it("ranks games by their starts, and says since when it counts them", async () => {
+    const day = (date: number) => new Date(Date.UTC(2026, 5, date));
+    const add = (one: Game) => games.set(one.name, one);
+    add({ name: "Old", count: 9000 });
+    add({ name: "Chess", count: 700, starts: 2, startsSince: day(3) });
+    add({ name: "Warcraft", starts: 5, startsSince: day(8) });
+    expect(await read()).toMatchObject({
+      topGames: [
+        { name: "Warcraft", players: 5 },
+        { name: "Chess", players: 2 },
+      ],
+      topGamesSince: day(3),
     });
   });
 
-  it("names nobody whose stream ended while the bot was away", async () => {
-    const { activeStreamers } = await read(clientSeeing(GRANTED, game));
-    expect(activeStreamers).toEqual([]);
+  it("has no date before the first game was started", async () => {
+    games.set("Old", { name: "Old", count: 9000 });
+    const { topGames, topGamesSince } = await read();
+    expect(topGames).toEqual([]);
+    expect(topGamesSince).toBeNull();
+  });
+
+  it("names who streams now, also one it never saw start", async () => {
+    const { activeStreamers } = await read(presence(stream));
+    expect(activeStreamers).toEqual(["ana"]);
+  });
+
+  it("names them however long the stream lasts, and nobody after it", async () => {
+    await update(presence(), presence(stream));
     streamer!.timestamp = new Date(Date.now() - 13 * HOUR);
-    expect((await read(clientSeeing(GRANTED, stream))).activeStreamers).toEqual(
-      [],
-    );
+    expect((await read(presence(stream))).activeStreamers).toEqual(["ana"]);
+    expect((await read(presence(game))).activeStreamers).toEqual([]);
+  });
+
+  it("takes from the archive only a name Discord did not send", async () => {
+    await update(presence(), presence(stream));
+    const nameless = { ...presence(stream), user: null } as Presence;
+    const stranger = { ...nameless, userId: "8" } as Presence;
+    const { activeStreamers } = await read(nameless, stranger);
+    expect(activeStreamers).toEqual(["ana"]);
   });
 
   it("is empty while Discord withholds presence", async () => {
-    expect(
-      await read(clientSeeing([GatewayIntentBits.Guilds], stream)),
-    ).toEqual({ topGames: [], activeStreamers: [] });
+    await update(presence(), presence(game, stream));
+    const client = clientSeeing([GatewayIntentBits.Guilds], presence(stream));
+    expect(await readPresencePanels(client, db as unknown as Db)).toEqual({
+      topGames: [],
+      topGamesSince: null,
+      activeStreamers: [],
+    });
   });
 });

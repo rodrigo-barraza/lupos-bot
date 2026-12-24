@@ -60,7 +60,7 @@ function isDuplicateKeyError(error: unknown): boolean {
   return (error as { code?: number } | null)?.code === DUPLICATE_KEY_ERROR;
 }
 
-/** Unique `name` + descending `count`, merging duplicates first. Throws only after MAX_ATTEMPTS. */
+/** Unique `name`, and what PresencePanels ranks by, merging duplicates first. Throws only after MAX_ATTEMPTS. */
 export async function ensureGameActivityIndexes(
   collection: Collection<Document>,
 ): Promise<{ mergedDocuments: number }> {
@@ -80,6 +80,6 @@ export async function ensureGameActivityIndexes(
       if (!isDuplicateKeyError(error) || attempt >= MAX_ATTEMPTS) throw error;
     }
   }
-  await collection.createIndex({ count: -1 }, { background: true });
+  await collection.createIndex({ starts: -1, startsSince: 1 }, { background: true });
   return { mergedDocuments };
 }

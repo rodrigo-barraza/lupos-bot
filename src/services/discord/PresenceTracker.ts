@@ -79,9 +79,14 @@ async function trackActivities(db: Db, oldPresence: Presence | null, newPresence
   for (const { type, name } of newPresence.activities) {
     if (type === ActivityType.Playing) {
       if (!isPlaying(oldPresence, name)) {
+        // Not the older `count`: that one rose with every presence update.
         await db
           .collection("GameActivity")
-          .updateOne({ name }, { $inc: { count: 1 } }, { upsert: true });
+          .updateOne(
+            { name },
+            { $inc: { starts: 1 }, $min: { startsSince: new Date() } },
+            { upsert: true },
+          );
       }
       await assignGameRoles(member, name);
     }
@@ -89,17 +94,6 @@ async function trackActivities(db: Db, oldPresence: Presence | null, newPresence
       await DiscordUtilityService.addRoleToMember(member, config.ROLE_ID_SPOTIFY_LISTENER || "");
     }
   }
-}
-
-/**
- * Marks a member's stream as over. Their last presence says whether there
- * was one; without it (first seen since a restart) Mongo is asked.
- */
-async function endStream(db: Db, oldPresence: Presence | null, userId: string) {
-  if (oldPresence && !findStream(oldPresence)) return;
-  await db
-    .collection("ActiveStreamers")
-    .updateOne({ userId, isStreaming: true }, { $set: { isStreaming: false } });
 }
 
 /** Records the stream; true when it is new enough to be announced. */
@@ -112,7 +106,6 @@ async function recordStream(db: Db, user: User, stream: Stream): Promise<boolean
         userName: user.username,
         streamingUrl: stream.url,
         activityName: stream.activityName,
-        isStreaming: true,
         timestamp: new Date(),
       },
     },
@@ -199,10 +192,7 @@ async function handlePresenceUpdate(client: Client, oldPresence: Presence | null
     await trackActivities(db, oldPresence, newPresence);
 
     const stream = findStream(newPresence);
-    if (!stream) {
-      await endStream(db, oldPresence, user.id);
-      return;
-    }
+    if (!stream) return;
     const isNews = await recordStream(db, user, stream);
     if (isNews && stream.url) await announceStream(client, newPresence, stream);
   } catch (error: unknown) {

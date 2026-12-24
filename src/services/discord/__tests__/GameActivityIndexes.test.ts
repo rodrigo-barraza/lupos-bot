@@ -106,7 +106,7 @@ describe("mergeDuplicateGameActivity", () => {
 });
 
 describe("ensureGameActivityIndexes", () => {
-  it("merges duplicates, then builds the unique name and count indexes", async () => {
+  it("merges duplicates, then builds the unique name and the ranking index", async () => {
     const { collection, indexes } = fakeCollection([
       { _id: 1, name: "Dota 2", count: 1 },
       { _id: 2, name: "Dota 2", count: 1 },
@@ -116,7 +116,7 @@ describe("ensureGameActivityIndexes", () => {
       mergedDocuments: 1,
     });
     expect(indexes).toContainEqual({ name: "name_1", unique: true });
-    expect(indexes.map((index) => index.name)).toContain("count_-1");
+    expect(indexes.map((index) => index.name)).toContain("starts_-1");
   });
 
   it("replaces a stale non-unique name index", async () => {
