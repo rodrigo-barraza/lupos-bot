@@ -5,6 +5,7 @@ import { MONGO_DB_NAME } from "#root/constants.ts";
 import { MODEL_IDS } from "@rodrigo-barraza/utilities-library/taxonomy";
 
 import utilities from "#root/utilities.ts";
+import { guardedFetch, readCapped } from "#root/utilities/GuardedFetch.ts";
 import PromiseMemo from "#root/utilities/PromiseMemo.ts";
 
 import PrismService from "#root/services/PrismService.ts";
@@ -59,6 +60,9 @@ interface CaptionResult {
 // download + lookup, and lets a prefetch and its real call share one
 // vision request. Failures are never kept (PromiseMemo).
 const captionMemo = new PromiseMemo<CaptionResult>(500, 5 * 60 * 1000);
+
+// The most a speech-to-text request takes.
+const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 
 const CAPTION_COLLECTION_MAP = {
   IMAGE: "ImageCaptions",
@@ -146,7 +150,7 @@ const AIService = {
     const filename = path.basename(url.pathname);
 
     // Download the audio file into memory (no disk write needed)
-    const audioFile = await fetch(audioUrl, {
+    const audioFile = await guardedFetch(audioUrl, {
       signal: AbortSignal.timeout(30_000),
     });
     if (!audioFile.ok) {
@@ -154,7 +158,7 @@ const AIService = {
         `Failed to download audio ${audioUrl}: HTTP ${audioFile.status}`,
       );
     }
-    const audioBuffer = Buffer.from(await audioFile.bytes());
+    const audioBuffer = await readCapped(audioFile, MAX_AUDIO_BYTES);
 
     // Determine MIME type from file extension
     const ext = path.extname(filename).toLowerCase().replace(".", "");

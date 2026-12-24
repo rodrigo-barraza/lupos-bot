@@ -13,6 +13,14 @@ import {
   IMAGE_PROBE_TIMEOUT_MS,
 } from "../net.ts";
 
+// The address guard has its own test; here its requests land on the stub.
+vi.mock("#root/utilities/GuardedFetch.ts", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("#root/utilities/GuardedFetch.ts")
+  >()),
+  guardedFetch: (url: string, init: RequestInit) => fetch(url, init),
+}));
+
 const { default: ScraperService } =
   await import("#root/services/ScraperService.ts");
 const { default: DiscordUtilityService } =

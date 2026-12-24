@@ -3,6 +3,14 @@
 // extraction / reference-image steps join them — without changing what a
 // caller gets back, and without keeping a failure.
 
+// The address guard has its own test; here its requests land on the stub.
+vi.mock("#root/utilities/GuardedFetch.ts", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("#root/utilities/GuardedFetch.ts")
+  >()),
+  guardedFetch: (url: string, init: RequestInit) => fetch(url, init),
+}));
+
 vi.mock("../PrismService", () => ({
   default: { captionImage: vi.fn() },
 }));

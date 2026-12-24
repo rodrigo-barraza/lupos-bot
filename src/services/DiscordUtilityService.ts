@@ -181,7 +181,7 @@ const DiscordUtilityService = {
       if (urls?.length) {
         const linkImageUrls = await Promise.all(
           urls.map(async (url: string) => {
-            if (!url.includes("https://tenor.com/view/")) {
+            if (!url.startsWith("https://tenor.com/view/")) {
               return (await utilities.isImageUrl(url)) ? url : null;
             }
             const tenorImage = await ScraperService.scrapeTenor(url);

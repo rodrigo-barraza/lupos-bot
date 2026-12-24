@@ -11,6 +11,7 @@
 
 import type { Message } from "discord.js";
 import crypto from "crypto";
+import { guardedFetch, readCapped } from "#root/utilities/GuardedFetch.ts";
 import MinioWrapper from "#root/wrappers/MinioWrapper.ts";
 import ScraperService from "#root/services/ScraperService.ts";
 import utilities from "#root/utilities.ts";
@@ -261,17 +262,12 @@ const MediaArchivalService = {
 
     try {
       // ── 1. Fetch the resource ──────────────────────────────────
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-
-      let response: Response;
-      try {
-        response = await fetch(url, { signal: controller.signal });
-      } finally {
-        clearTimeout(timer);
-      }
+      const response = await guardedFetch(url, {
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
 
       if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
         console.warn(`📦 Archive fetch failed (${response.status}): ${url}`);
         return null;
       }
@@ -279,14 +275,8 @@ const MediaArchivalService = {
       const contentType = response.headers.get("content-type") || "application/octet-stream";
 
       // ── 2. Read buffer ─────────────────────────────────────────
-      const bytes = await response.bytes();
-      const buffer = Buffer.from(bytes);
-
-      // Skip files that exceed size limit
-      if (buffer.length > MAX_FILE_SIZE_BYTES) {
-        console.warn(`📦 Archive skipped (${(buffer.length / 1024 / 1024).toFixed(1)}MB > 25MB): ${url}`);
-        return null;
-      }
+      // Past the size limit this throws, and the file is skipped below.
+      const buffer = await readCapped(response, MAX_FILE_SIZE_BYTES);
 
       // Skip empty responses
       if (buffer.length === 0) return null;
