@@ -7,8 +7,13 @@
 // inline) and links are left exactly as written.
 // ============================================================
 
+import { WEB_ADDRESS } from "#root/utilities/strings.ts";
+
 /** Code blocks, inline code and links: kept byte for byte. */
-const PROTECTED = /```[\s\S]*?```|`[^`\n]*`|<?https?:\/\/[^\s>]+>?/g;
+const PROTECTED = new RegExp(
+  `\`\`\`[\\s\\S]*?\`\`\`|\`[^\`\\n]*\`|<?${WEB_ADDRESS}>?`,
+  "g",
+);
 
 /** Stands in for a protected span while the prose around it is rewritten. */
 const HOLD = (index: number) => `\uE000${index}\uE000`;

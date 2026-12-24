@@ -36,6 +36,12 @@ describe("his replies' em-dashes", () => {
     );
   });
 
+  it("go from what is stuck to the end of a labelled link", () => {
+    expect(withoutEmDashes("[a](https://x.com/a—b)—read it")).toBe(
+      "[a](https://x.com/a—b), read it",
+    );
+  });
+
   it("leave a reply without any untouched", () => {
     expect(withoutEmDashes("no dashes here")).toBe("no dashes here");
   });

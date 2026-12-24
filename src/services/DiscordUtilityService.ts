@@ -2,6 +2,7 @@ import type { ReplyDelivery } from "#root/services/discord/ReplyDelivery.ts";
 import { sendReply } from "#root/services/discord/ReplySender.ts";
 import { forgetDeletedMessage } from "#root/services/discord/DeletedMessageLogger.ts";
 import utilities from "#root/utilities.ts";
+import { WEB_ADDRESS } from "#root/utilities/strings.ts";
 const { consoleLog } = utilities;
 import config from "#root/config.ts";
 import { Collection, Events, ActivityType } from "discord.js";
@@ -115,7 +116,7 @@ const DiscordUtilityService = {
       // Process URLs in message content — every link at once (each is a
       // network round trip; in order they added up per message), results
       // kept in the order the links appear.
-      const urls = message.content.match(/(https?:\/\/[^\s]+)/g);
+      const urls = message.content.match(new RegExp(WEB_ADDRESS, "g"));
       if (urls?.length) {
         const linkImageUrls = await Promise.all(
           urls.map(async (url: string) => {

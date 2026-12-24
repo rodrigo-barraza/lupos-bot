@@ -271,6 +271,21 @@ describe("ScraperService.scrapeTenor", () => {
 });
 
 describe("DiscordUtilityService.extractImageUrlsFromMessage", () => {
+  it("reads a link without the marks around it", async () => {
+    const calls = stubFetch(
+      () => new Response("", { headers: { "content-type": "image/png" } }),
+    );
+    const urls = await DiscordUtilityService.extractImageUrlsFromMessage({
+      content:
+        "[a](https://a.example.com/marked.png), <https://a.example.com/quiet.png>",
+    } as never);
+    expect(urls).toEqual([
+      "https://a.example.com/marked.png",
+      "https://a.example.com/quiet.png",
+    ]);
+    expect(calls).toHaveLength(2);
+  });
+
   it("probes a message's links concurrently and keeps their order", async () => {
     const gates = new Map<string, ReturnType<typeof deferred<Response>>>();
     stubFetch((url) => {

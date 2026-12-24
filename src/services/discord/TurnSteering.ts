@@ -18,8 +18,8 @@
 // A fold Prism took but the turn did not act on — acknowledged only as
 // the turn ended (`turn_end`), never acknowledged, or its turn failed,
 // was abandoned, or never got its reply posted — is handed back by
-// settle() to be queued as its own turn: 👀 never means "ignored". One
-// deleted by its author is taken back out of the turn (AgentTurn).
+// settle() to be queued as its own turn: 👀 never means "ignored".
+// One deleted by its author is taken back out of the turn (AgentTurn).
 // ============================================================
 
 import { isContextAsk } from "#root/services/discord/ContextAsk.ts";
@@ -463,8 +463,8 @@ export function buildFoldInput(
 
 /**
  * Hand an addressed follow-up to its author's running turn in the same
- * channel. True ⇒ folded (reacted 👀), or deleted meanwhile; the caller
- * must NOT queue it.
+ * channel. True ⇒ folded (reacted 👀; the caller must NOT queue it).
+ * True as well when it was deleted meanwhile: nobody waits for an answer.
  * False ⇒ no such turn, it can't take input yet or any more, or Prism
  * refused — queue it as today.
  */

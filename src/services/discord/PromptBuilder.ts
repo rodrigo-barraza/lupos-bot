@@ -14,7 +14,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
-import { Collection } from "discord.js";
 import type {
   Message,
   Guild,
@@ -35,7 +34,7 @@ import PrismService from "#root/services/PrismService.ts";
 import CensorService from "#root/services/CensorService.ts";
 import DiscordState from "#root/services/discord/DiscordState.ts";
 import type { AgentStatusTracker } from "#root/services/discord/AgentStatusTracker.ts";
-import type { AgentUsage, PrismSseEvent } from "#root/types/prism.ts";
+import type { AgentUsage } from "#root/types/prism.ts";
 import {
   mightBeImageRequest,
   findUntaggedNameMatches,

@@ -7,7 +7,7 @@
  * at an angle bracket, and where the Markdown around it goes on: at the
  * `](` after a label, and at a closing parenthesis it did not open itself.
  */
-const LINK =
+export const WEB_ADDRESS =
   "https?://(?:\\((?:[^\\s<>()]|\\([^\\s<>()]*\\))*\\)|\\](?!\\()|[^\\s<>()\\]])+";
 
 /**
@@ -17,11 +17,11 @@ const LINK =
  * around these: a change inside one leaves broken text in the channel.
  */
 export const LINK_OR_TOKEN =
-  `${LINK}|` +
+  `${WEB_ADDRESS}|` +
   "<(?:@[!&]?\\d+|#\\d+|a?:\\w+:\\d+|/[^:>]+:\\d+|t:-?\\d+(?::\\w)?)>";
 
 /** A labelled link, or one whose preview `<…>` holds back, with its marks. */
-export const MARKED_LINK = `\\[[^\\]\\n]*\\]\\(<?${LINK}>?\\)|<${LINK}>`;
+export const MARKED_LINK = `\\[[^\\]\\n]*\\]\\(<?${WEB_ADDRESS}>?\\)|<${WEB_ADDRESS}>`;
 
 const CHARACTERS = new Intl.Segmenter("en", { granularity: "grapheme" });
 

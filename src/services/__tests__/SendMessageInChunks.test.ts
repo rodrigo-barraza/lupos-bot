@@ -270,13 +270,19 @@ describe("sendMessageInChunks", () => {
     });
 
     it.each([
-      "minio://prism/generations/abc.png",
-      "http://192.168.1.20:9000/prism/abc.png",
-      "http://minio:9000/prism/abc.png",
-      "https://files.home.arpa/prism/abc.png",
-      "https://storage.example.net/prism/abc.png",
-      `https://storage.example.com/${"a".repeat(2000)}.png`,
-    ])("says so instead of posting a link nobody can open: %.60s", async (url) => {
+      ["in the store", "minio://prism/generations/abc.png"],
+      ["at a private address", "http://192.168.1.20:9000/prism/abc.png"],
+      ["at a bare host name", "http://minio:9000/prism/abc.png"],
+      ["at a home network's name", "https://files.home.arpa/prism/abc.png"],
+      [
+        "at a public name for a private address",
+        "https://storage.example.net/prism/abc.png",
+      ],
+      [
+        "longer than a message",
+        `https://storage.example.com/${"a".repeat(2000)}.png`,
+      ],
+    ])("says so instead of posting a link nobody can open, %s", async (_, url) => {
       const { sent } = await postPicture(url, () => {
         throw new Error("fetch failed");
       });
