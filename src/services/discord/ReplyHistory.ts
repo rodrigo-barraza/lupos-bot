@@ -1,0 +1,77 @@
+// ============================================================
+// ReplyHistory — the messages an answer is written from
+// ============================================================
+// Fetched when a message is accepted and brought up to date when its turn
+// starts, which may be a minute later. Oldest first, the message being
+// answered always last.
+// ============================================================
+
+import { Collection } from "discord.js";
+import type { Client, Message } from "discord.js";
+
+import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
+import { isSnowflakeAfter } from "#root/services/discord/ChannelSessionCache.ts";
+import DiscordState from "#root/services/discord/DiscordState.ts";
+import type { QueuedMessageData } from "#root/services/discord/DiscordState.ts";
+
+const HISTORY_LIMIT = 500;
+
+/** The channel's messages this process already holds, oldest first. */
+function heldMessages(message: Message): Message[] {
+  const held = [...(message.channel?.messages?.cache?.values() ?? [])];
+  return held.sort((a, b) => (isSnowflakeAfter(a.id, b.id) ? 1 : -1));
+}
+
+/**
+ * The messages before this one, and it. When Discord will not give them,
+ * those already in memory do: a short view beats no answer.
+ */
+export async function historyFor(
+  client: Client,
+  message: Message,
+): Promise<Collection<string, Message>> {
+  let history: Collection<string, Message> | undefined;
+  try {
+    const fetched = await DiscordUtilityService.fetchMessages(
+      client,
+      message.channel.id,
+      { limit: HISTORY_LIMIT, before: message.id },
+    );
+    history = fetched?.reverse();
+  } catch (error: unknown) {
+    console.warn(
+      `⚠️ [ReplyHistory] Could not fetch the messages before ${message.id}: ${(error as Error).message}`,
+    );
+  }
+  history ??= new Collection(
+    heldMessages(message)
+      .filter(({ id }) => isSnowflakeAfter(message.id, id))
+      .map((held) => [held.id, held]),
+  );
+  history.set(message.id, message);
+  return history;
+}
+
+/**
+ * Bring a queued turn's history up to date as it starts: messages deleted
+ * while it waited go, and what he posted meanwhile joins, so he knows what
+ * he just said. The message being answered stays last.
+ */
+export function catchUp({ message, recentMessages }: QueuedMessageData): void {
+  for (const id of [...recentMessages.keys()]) {
+    if (id !== message.id && DiscordState.isMessageCancelled(id)) {
+      recentMessages.delete(id);
+    }
+  }
+  const botId = message.client?.user?.id;
+  const posted = heldMessages(message).filter(
+    ({ id, author }) =>
+      author?.id === botId &&
+      isSnowflakeAfter(id, message.id) &&
+      !DiscordState.isMessageCancelled(id),
+  );
+  if (!posted.length) return;
+  recentMessages.delete(message.id);
+  for (const own of posted) recentMessages.set(own.id, own);
+  recentMessages.set(message.id, message);
+}

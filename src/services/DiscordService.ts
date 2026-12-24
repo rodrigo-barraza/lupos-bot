@@ -66,7 +66,6 @@ import type { TransformedPrismResponse } from "#root/types/prism.ts";
 // EXTRACTED MODULES (Phase 1 decomposition)
 import DeletedMessageLogger from "#root/services/discord/DeletedMessageLogger.ts";
 import DiscordState from "#root/services/discord/DiscordState.ts";
-import type { QueuedMessageData } from "#root/services/discord/DiscordState.ts";
 import ButtonRouter from "#root/services/discord/ButtonRouter.ts";
 import DmInboxService from "#root/services/discord/DmInboxService.ts";
 import {
@@ -83,7 +82,14 @@ import {
   prefetchRepliedImageCaption,
   prefetchTriggerReferenceCaptions,
 } from "#root/services/discord/PromptBuilder.ts";
+import type { TurnUsage } from "#root/services/discord/PromptBuilder.ts";
 import PrepTimings from "#root/services/discord/PrepTimings.ts";
+import { historyFor } from "#root/services/discord/ReplyHistory.ts";
+import {
+  drainReplyQueue,
+  reportFailure,
+  stopTypingIfChannelIdle,
+} from "#root/services/discord/ReplyQueue.ts";
 import { AgentStatusTracker } from "#root/services/discord/AgentStatusTracker.ts";
 import {
   mentionsBot,
@@ -107,7 +113,6 @@ import {
   isVisibleToEveryone,
 } from "#root/services/discord/MemoryExtraction.ts";
 import {
-  openSteerableTurn,
   tryFoldIntoRunningTurn,
   pointsIntoRunningTurn,
   noteMessageChanged,
@@ -131,6 +136,7 @@ import { luposOnChannelCreate } from "#root/services/discord/OnboardingDefaults.
 // with ButtonRouter at module load.
 import { generateRolesEmbedMessage } from "#root/services/discord/RolePicker.ts";
 import BoundedMap from "#root/utilities/BoundedMap.ts";
+import { traceIdOf } from "#root/utilities/traceIds.ts";
 import { commandFor, isMessageCommand } from "#root/commands/types.ts";
 import type { RegisteredCommand } from "#root/commands/types.ts";
 import ReactionHighlights from "#root/services/discord/ReactionHighlights.ts";
@@ -279,14 +285,13 @@ async function replyMessage(
   CurrentService.setUser(user);
   CurrentService.setMessage(message);
   CurrentService.setStartTime(Date.now());
-  CurrentService.clearTraceId();
+  CurrentService.setTraceId(traceIdOf(message));
 
   // Check if message was deleted before we start processing
   if (DiscordState.isMessageCancelled((message as Message).id)) {
     console.log(
       `🗑️ [DiscordService] Message ${(message as Message).id} was deleted before processing started, skipping.`,
     );
-    DiscordState.cancelledMessageIds.delete((message as Message).id);
     return;
   }
 
@@ -419,7 +424,6 @@ async function replyMessage(
     console.log(
       `🗑️ [DiscordService] Message ${(message as Message).id} was deleted during content extraction, aborting.`,
     );
-    DiscordState.cancelledMessageIds.delete((message as Message).id);
     statusTracker.finishCancelled();
     stopTypingIfChannelIdle(sessionChannelId);
     CurrentService.clearTraceId();
@@ -437,6 +441,7 @@ async function replyMessage(
     imageRuleParentIds,
     passed,
     reactionOnly,
+    spent,
   } = await buildAndGenerateReply({
     conversation: conversation as unknown as Record<string, unknown>[],
     memberMentionsCollection,
@@ -470,39 +475,26 @@ async function replyMessage(
     timings,
   });
 
-  const generatedTextResponse = generatedText;
-  const generatedImage = image;
-  const generatedAudioRef = audioRef;
-  const generatedVideoUrl = videoUrl;
-  const generatedImageUrl = imageUrl;
-
-  // (Image conversations are already saved per-call inside generateImage)
-
   // Deleted while the reply was generated (an abandoned agent turn comes
   // back empty) — checked before the empty-reply fallback, which would
-  // otherwise post "..." into the channel for a message that is gone.
+  // otherwise report a failure to a message that is gone.
   if (DiscordState.isMessageCancelled((message as Message).id)) {
     console.log(
       `🗑️ [DiscordService] Message ${(message as Message).id} was deleted during reply generation, not sending reply.`,
     );
-    DiscordState.cancelledMessageIds.delete((message as Message).id);
     ChannelSessionCache.invalidate(sessionChannelId);
     statusTracker.finishCancelled();
     return;
   }
 
   const nothingToPost =
-    !generatedTextResponse &&
-    !generatedImage &&
-    !generatedAudioRef &&
-    !generatedVideoUrl &&
-    !generatedImageUrl;
+    !generatedText && !image && !audioRef && !videoUrl && !imageUrl;
 
   // Unaddressed and he chose silence ([[pass]]): post nothing, leave the
   // channel session as it was (PromptBuilder skipped the commit), and
   // stop typing unless another reply for this channel is queued. An
   // ambient turn that failed or came back empty is silent too — the
-  // "..." fallback below is for people who actually asked him something.
+  // failure line below is for people who actually asked him something.
   // Addressed, and his reaction was the whole answer: no words, but the
   // reaction must be there for the person who asked (ReactionOnlyReply).
   if (reactionOnly) {
@@ -528,17 +520,10 @@ async function replyMessage(
     if (delivered) {
       if (steering) steering.delivered = true;
       statusTracker.finishSuccess();
-      await recordReplyMetrics(localMongo, message as Message).catch(
-        (error: unknown) =>
-          console.warn(
-            `📉 [DiscordService] Reply metrics for ${(message as Message).id} not recorded: ${String(error)}`,
-          ),
-      );
+      void recordReplyMetrics(localMongo, message, spent);
     } else {
       statusTracker.finishCancelled();
     }
-    CurrentService.clearModels();
-    CurrentService.clearModelTypes();
     stopTypingIfChannelIdle(sessionChannelId);
     CurrentService.clearTraceId();
     return;
@@ -557,8 +542,7 @@ async function replyMessage(
     // channel — without one, the frozen history would drift from Discord.
     ChannelSessionCache.invalidate(sessionChannelId);
     statusTracker.finishError();
-    await message.reply({ content: "...", ...NO_PING });
-    DiscordState.lastMessageSentTime = TemporalHelpers.nowISO();
+    await reportFailure(message);
 
     console.error(`❌ [DiscordService:replyMessage] NO RESPONSE GENERATED
 ${member ? `Member: ${combinedNames}` : `User: ${combinedNames}`}
@@ -574,15 +558,15 @@ ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.get
     const { sentMessages } = await DiscordUtilityService.sendMessageInChunks(
       "reply",
       message,
-      generatedTextResponse,
-      generatedImage as Buffer | null,
+      generatedText,
+      image as Buffer | null,
       // The generate_image prompt (when one exists) becomes the attachment's
       // filename/description, so future context rebuilds can describe the
       // image instead of falling back to the meaningless "lupos.png".
       imagePrompt ?? null,
-      generatedAudioRef,
-      generatedVideoUrl,
-      generatedImageUrl,
+      audioRef,
+      videoUrl,
+      imageUrl,
       { ambient: replyMode === "ambient" },
     );
     recordSessionReplyPosts(sessionChannelId, sentMessages);
@@ -590,7 +574,7 @@ ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.get
       localMongo,
       sentMessages,
       imageRules ?? null,
-      generatedImage as Buffer | null,
+      image as Buffer | null,
       imageRuleParentIds ?? [],
     );
     if (steering) steering.delivered = true;
@@ -661,7 +645,7 @@ ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.get
     console.log(
       ...LogFormatter.replyGuildMessageSuccess(
         message,
-        generatedTextResponse || "",
+        generatedText || "",
         duration,
       ),
     );
@@ -669,13 +653,13 @@ ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.get
     console.log(
       ...LogFormatter.replyDirectMessageSuccess(
         message,
-        generatedTextResponse || "",
+        generatedText || "",
         duration,
       ),
     );
   }
 
-  await recordReplyMetrics(localMongo, message as Message);
+  void recordReplyMetrics(localMongo, message, spent);
   CurrentService.clearTraceId();
 
   return;
@@ -1183,27 +1167,6 @@ async function sendMaintenanceCountdown(message: Message) {
   }
 }
 
-/** Stop the channel's typing indicator (no-op when none is running). */
-function stopTyping(channelId: string) {
-  if (DiscordState.typingIntervals[channelId]) {
-    DiscordUtilityService.clearTypingInterval(
-      DiscordState.typingIntervals[channelId],
-    );
-    delete DiscordState.typingIntervals[channelId];
-  }
-}
-
-/** Stop the channel's typing indicator unless another reply for it is queued. */
-function stopTypingIfChannelIdle(channelId: string) {
-  if (
-    !DiscordState.queuedData.some(
-      (q: QueuedMessageData) => q.message?.channel?.id === channelId,
-    )
-  ) {
-    stopTyping(channelId);
-  }
-}
-
 /** Whether the author is on an ignore list or holds an ignored role. */
 function isIgnoredAuthor(message: Message) {
   if (BotSettingsService.get("USER_IDS_IGNORE").includes(message.author.id)) {
@@ -1478,30 +1441,37 @@ async function considerAmbientInterjection(
 /**
  * One answered message in MetricsMessageGeneration, the activity endpoint's
  * count of Discord replies: a posted reply and a reaction-only answer alike.
+ * Not awaited by the queue, and never throws: losing a count costs no one
+ * an answer.
  */
 async function recordReplyMetrics(
   localMongo: import("mongodb").MongoClient,
   message: Message,
+  spent: TurnUsage | undefined,
 ): Promise<void> {
-  const models = CurrentService.getModels();
-  const modelTypes = CurrentService.getModelTypes();
-
-  const db = localMongo.db(MONGO_DB_NAME);
-  const collection2 = db.collection("MetricsMessageGeneration");
-  await collection2.insertOne({
-    models: models.join(", "),
-    modelTypes: modelTypes.join(", "),
-    guildId: message.guild?.id || "DM",
-    guildName: message.guild?.name || "DM",
-    channel: (message.channel as TextChannel)?.name || "DM",
-    channelId: message.channel?.id || "DM",
-    messageId: message.id,
-    userId: message.author?.id,
-    userName: message.author?.username,
-    content: message.cleanContent,
-  });
-  CurrentService.clearModels();
-  CurrentService.clearModelTypes();
+  try {
+    await localMongo
+      .db(MONGO_DB_NAME)
+      .collection("MetricsMessageGeneration")
+      .insertOne({
+        models: spent?.model ?? "",
+        provider: spent?.provider ?? "",
+        usage: spent?.usage ?? null,
+        costDollars: spent?.estimatedCost ?? null,
+        guildId: message.guild?.id || "DM",
+        guildName: message.guild?.name || "DM",
+        channel: (message.channel as TextChannel)?.name || "DM",
+        channelId: message.channel?.id || "DM",
+        messageId: message.id,
+        userId: message.author?.id,
+        userName: message.author?.username,
+        content: message.cleanContent,
+      });
+  } catch (error: unknown) {
+    console.warn(
+      `📉 [DiscordService] Reply metrics for ${message.id} not recorded: ${String(error)}`,
+    );
+  }
 }
 
 /**
@@ -1553,53 +1523,13 @@ async function acceptAndQueueReply(
   // have finished before the reply is built (as when they ran in turn).
   const chatterRoleGiven =
     replyMode !== "ambient" && message?.guildId === config.GUILD_ID_PRIMARY
-      ? timings.time("role", async () => {
-          await DiscordUtilityService.addRoleToMember(
-            (message as Message).member!,
-            config.ROLE_ID_BOT_CHATTER as string,
-          );
-          // remove after 1 minutes
-          setTimeout(
-            async () => {
-              await DiscordUtilityService.removeRoleFromMember(
-                (message as Message).member!,
-                config.ROLE_ID_BOT_CHATTER as string,
-              );
-            },
-            1 * 60 * 1000,
-          );
-        })
+      ? timings.time("role", () => lendChatterRole(message))
       : null;
-  // Surfaces at its await below; never unhandled if the fetch throws first.
-  chatterRoleGiven?.catch(() => {});
 
-  // Fetch messages before the current one. All 500 are used: the
-  // participant dossier and roster count the author's messages across
-  // them, the server-context keywords are matched against them, group
-  // image references rank people by them, and the piggyback session
-  // needs its watermark inside them — only the extracted slice is ≤ 100.
-  const fetchedMessages = await timings.time("fetch", () =>
-    DiscordUtilityService.fetchMessages(
-      client,
-      (message as Message).channel.id,
-      {
-        limit: 500,
-        before: (message as Message).id,
-      },
-    ),
+  const recentMessages = await timings.time("fetch", () =>
+    historyFor(client, message),
   );
   await chatterRoleGiven;
-  if (!fetchedMessages) {
-    console.error(
-      `❌ [processMessage] fetchMessages returned null — channel not in cache`,
-    );
-    // Clear the typing indicator we started above so it doesn't spin forever
-    stopTyping((message as Message).channel.id);
-    return;
-  }
-  const recentMessages = fetchedMessages.reverse();
-  // ...and append the current message to the end
-  recentMessages.set((message as Message).id, message);
 
   timings.markEnqueued();
   DiscordState.queuedData.push({
@@ -1610,47 +1540,28 @@ async function acceptAndQueueReply(
     timings,
   });
 
-  if (!DiscordState.isProcessingQueue) {
-    DiscordState.isProcessingQueue = true;
-    // Stamp queue progress at drain start and after every item so
-    // HeartbeatService can tell "one reply is hung" from "queue just
-    // started after a long idle stretch".
-    DiscordState.lastQueueActivityAtMs = Date.now();
-    try {
-      while (DiscordState.queuedData.length > 0) {
-        const queuedDatum =
-          DiscordState.queuedData.shift() as QueuedMessageData;
-        const currentChannelId = (queuedDatum.message as Message).channel.id;
-        // Follow-ups by this author in this channel may join the turn
-        // while it streams (TurnSteering); whatever it took in but did not
-        // answer is queued as its own turn once it is over, however it
-        // ended. Ambient turns take no follow-ups.
-        const steering =
-          queuedDatum.replyMode === "ambient"
-            ? null
-            : openSteerableTurn(queuedDatum.message as Message);
-        try {
-          await replyMessage(queuedDatum, localMongo, steering);
-        } catch (error: unknown) {
-          console.error(
-            `❌ [processMessage] Uncaught error in replyMessage — queue will continue processing:\n`,
-            error,
-          );
-          // Clear typing for the failed channel so it doesn't hang
-          stopTyping(currentChannelId);
-        } finally {
-          if (steering) {
-            void requeueUnansweredFolds(client, localMongo, steering);
-          }
-        }
-        DiscordState.lastQueueActivityAtMs = Date.now();
-        // No more queued messages for this channel — clear typing indicator
-        stopTypingIfChannelIdle(currentChannelId);
-      }
-    } finally {
-      DiscordState.isProcessingQueue = false;
-    }
-    return;
+  await drainReplyQueue({
+    answer: (queued, steering) => replyMessage(queued, localMongo, steering),
+    settle: (steering) => requeueUnansweredFolds(client, localMongo, steering),
+  });
+}
+
+const CHATTER_ROLE_MS = 60 * 1000;
+
+/** Mark the author as someone talking to him, for a minute. Never throws. */
+async function lendChatterRole({ id, member }: Message): Promise<void> {
+  const roleId = config.ROLE_ID_BOT_CHATTER as string;
+  if (!member) return;
+  try {
+    await DiscordUtilityService.addRoleToMember(member, roleId);
+    setTimeout(
+      () => void DiscordUtilityService.removeRoleFromMember(member, roleId),
+      CHATTER_ROLE_MS,
+    );
+  } catch (error: unknown) {
+    console.warn(
+      `⚠️ [processMessage] No chatter role for ${id}: ${(error as Error).message}`,
+    );
   }
 }
 

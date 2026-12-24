@@ -127,8 +127,6 @@ vi.mock("../../src/services/CurrentService", () => ({
     setEndTime: vi.fn(),
     getTraceId: vi.fn().mockReturnValue(null),
     setTraceId: vi.fn(),
-    addModel: vi.fn(),
-    addModelType: vi.fn(),
   },
 }));
 vi.mock("../../src/services/CensorService", () => ({ default: {} }));

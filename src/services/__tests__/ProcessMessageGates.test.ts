@@ -188,6 +188,9 @@ beforeEach(() => {
   agentTurnRateLimiter.reset();
   for (const key of Object.keys(botSettings)) delete botSettings[key];
   vi.mocked(DiscordUtilityService.fetchMessages).mockClear();
+  // Another answer is being written: what is accepted here only queues.
+  DiscordState.isProcessingQueue = true;
+  DiscordState.queuedData.length = 0;
 });
 
 afterEach(() => {

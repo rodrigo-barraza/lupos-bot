@@ -67,6 +67,8 @@ export class AgentStatusTracker {
    * newest one — a new reply takes presence ownership and cancels it.
    */
   private static currentEpoch = 0;
+  /** The newest tracker: turns run one at a time, so only it can be live. */
+  private static newest: AgentStatusTracker | null = null;
 
   private readonly epoch: number;
   private readonly pushStatus: (status: string) => void;
@@ -103,6 +105,7 @@ export class AgentStatusTracker {
     fetchIdleStatus?: () => Promise<string | null>;
   }) {
     this.epoch = ++AgentStatusTracker.currentEpoch;
+    AgentStatusTracker.newest = this;
     this.pushStatus = pushStatus;
     this.fetchIdleStatus = fetchIdleStatus;
     this.startedAt = Date.now();
@@ -113,6 +116,14 @@ export class AgentStatusTracker {
     // re-render a no-op unless an announcement was showing over it).
     this.tickTimer = setInterval(() => this.tick(), THROTTLE_MS);
     this.tickTimer.unref?.();
+  }
+
+  /**
+   * End a tracker whose turn threw before it could: its timer would push
+   * the same status every few seconds until the next restart.
+   */
+  static failUnfinished(): void {
+    AgentStatusTracker.newest?.finishError();
   }
 
   private tick(): void {

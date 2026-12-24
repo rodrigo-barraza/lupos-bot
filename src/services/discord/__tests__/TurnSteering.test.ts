@@ -247,7 +247,7 @@ describe("SteerableTurn.settle — folds the turn did not answer are handed back
 
   it("hands back every fold when the turn failed or its reply never posted", async () => {
     const failed = await foldOne("before_end");
-    failed.turn.delivered = true; // "..." fallback posted, but the model never replied
+    failed.turn.delivered = true; // the failure line went out, but the model never replied
     expect(await failed.turn.settle()).toHaveLength(1);
 
     const undelivered = await foldOne("before_end");

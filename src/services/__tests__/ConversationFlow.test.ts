@@ -18,8 +18,6 @@ vi.mock("../CurrentService", () => ({
     setMessage: vi.fn(),
     setStartTime: vi.fn(),
     setEndTime: vi.fn(),
-    addModel: vi.fn(),
-    addModelType: vi.fn(),
   },
 }));
 vi.mock("../DiscordUtilityService", () => ({
