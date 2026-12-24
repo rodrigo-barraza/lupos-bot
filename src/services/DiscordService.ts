@@ -151,6 +151,7 @@ import {
 } from "#root/constants.ts";
 import { ensureBotIndexes } from "#root/services/discord/DatabaseIndexes.ts";
 import ArchiveCatchUp from "#root/services/discord/ArchiveCatchUp.ts";
+import { rescrapeChannels } from "#root/services/discord/ChannelRescrape.ts";
 import CensorService from "#root/services/CensorService.ts";
 import {
   kickIfTooNew,
@@ -996,48 +997,6 @@ async function luposOnReadyCloneMessages(
     authorIds: ["1198099566088699904"],
     guildId: DISCORD_GUILDS.whitemane,
   });
-}
-
-async function luposOnReadyRescrapeChannels(
-  client: Client,
-  {
-    localMongo,
-    channelIds,
-    guildIds,
-    dateLimit,
-  }: {
-    localMongo: import("mongodb").MongoClient;
-    channelIds?: string[];
-    guildIds?: string[];
-    dateLimit?: string;
-  },
-) {
-  const guilds = guildIds || [...client.guilds.cache.keys()];
-  const limit = dateLimit || "2025-01-01";
-
-  for (const guildId of guilds) {
-    const guild = client.guilds.cache.get(guildId);
-    const guildName = guild?.name || guildId;
-    console.log(
-      `[rescrape:channels] Rescraping guild "${guildName}" (${guildId})${channelIds ? ` — ${channelIds.length} channel(s)` : " — all channels"} | dateLimit: ${limit}`,
-    );
-
-    await DiscordUtilityService.fetchAndSaveAllServerMessages(
-      client,
-      localMongo,
-      guildId,
-      {
-        channelIds: channelIds || undefined,
-        dateLimit: limit,
-        autoResume: false,
-        forceUpdate: true,
-      },
-    );
-    console.log(`[rescrape:channels] Done with guild "${guildName}".`);
-  }
-
-  console.log(`[rescrape:channels] All guilds complete.`);
-  process.exit(0);
 }
 
 async function luposOnReadyDeleteDuplicateMessages(
@@ -2309,7 +2268,7 @@ const DiscordService = {
     DiscordUtilityService.onEventClientReady(
       luposClient,
       { localMongo, channelIds, guildIds, dateLimit },
-      luposOnReadyRescrapeChannels as (...args: unknown[]) => void,
+      rescrapeChannels as (...args: unknown[]) => void,
     );
     // Register clone handlers so live messages aren't dropped when
     // Discord load-balances gateway events across the two sessions.

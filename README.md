@@ -138,7 +138,7 @@ npm run dev        # Normal mode (messages)
 ```bash
 npm run dev                    # Default — message processing mode
 npm run clone:messages         # Clone/backfill message history
-npm run rescrape:channels      # Re-scrape channel data
+npm run rescrape:channels      # Re-scrape channel data (exits 1 when incomplete)
 ```
 
 Additional modes available via `node src/boot.ts mode=<mode>`:
@@ -160,7 +160,7 @@ npm run test:watch         # Run tests in watch mode
 npm run deploy             # Deploy to production
 npm run deploy:dry         # Validate deployment without deploying
 npm run clone:messages     # Clone/backfill message history
-npm run rescrape:channels  # Re-scrape channel data
+npm run rescrape:channels  # Re-scrape channel data (exits 1 when incomplete)
 ```
 
 ## Ecosystem Dependencies
