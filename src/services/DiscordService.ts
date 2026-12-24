@@ -1890,6 +1890,29 @@ async function consoleLogAllGuilds(client: Client) {
   console.log(...LogFormatter.displayAllGuilds(guilds));
 }
 
+type TaskHandler = (...args: unknown[]) => void;
+
+/**
+ * Connects a one-off mode to Mongo and has `onReady` run once the bot is in.
+ * Its other handlers are registered before `logInForTask`.
+ */
+async function prepareTask(
+  onReady: TaskHandler,
+  settings: Record<string, unknown> = {},
+) {
+  const localMongo = await MongoService.createClient(
+    "local",
+    config.DATABASE_URL as string,
+  );
+  const luposClient = DiscordWrapper.createClient("lupos");
+  DiscordUtilityService.onEventClientReady(
+    luposClient,
+    { mongo: localMongo, localMongo, ...settings },
+    onReady,
+  );
+  return { luposClient, localMongo };
+}
+
 /** Log a one-off mode in once its handlers stand, or fail the mode. */
 const logInForTask = () =>
   DiscordWrapper.loginOrThrow("lupos", config.LUPOS_TOKEN as string);
@@ -2028,15 +2051,8 @@ const DiscordService = {
     DiscordWrapper.login("lupos", token);
   },
   async cloneMessages() {
-    const localMongo = await MongoService.createClient(
-      "local",
-      config.DATABASE_URL as string,
-    );
-    const luposClient = DiscordWrapper.createClient("lupos");
-    DiscordUtilityService.onEventClientReady(
-      luposClient,
-      { mongo: localMongo, localMongo },
-      luposOnReadyCloneMessages as (...args: unknown[]) => void,
+    const { luposClient, localMongo } = await prepareTask(
+      luposOnReadyCloneMessages as TaskHandler,
     );
     // Also handle deletes during scraping
     DiscordUtilityService.onEventMessageDelete(
@@ -2051,15 +2067,9 @@ const DiscordService = {
     guildIds,
     dateLimit,
   }: Record<string, unknown> = {}) {
-    const localMongo = await MongoService.createClient(
-      "local",
-      config.DATABASE_URL as string,
-    );
-    const luposClient = DiscordWrapper.createClient("lupos");
-    DiscordUtilityService.onEventClientReady(
-      luposClient,
-      { localMongo, channelIds, guildIds, dateLimit },
-      rescrapeChannels as (...args: unknown[]) => void,
+    const { luposClient, localMongo } = await prepareTask(
+      rescrapeChannels as TaskHandler,
+      { channelIds, guildIds, dateLimit },
     );
     // Register clone handlers so live messages aren't dropped when
     // Discord load-balances gateway events across the two sessions.
@@ -2081,16 +2091,7 @@ const DiscordService = {
     await logInForTask();
   },
   async deleteDuplicateMessages() {
-    const localMongo = await MongoService.createClient(
-      "local",
-      config.DATABASE_URL as string,
-    );
-    const luposClient = DiscordWrapper.createClient("lupos");
-    DiscordUtilityService.onEventClientReady(
-      luposClient,
-      { mongo: localMongo, localMongo },
-      luposOnReadyDeleteDuplicateMessages as (...args: unknown[]) => void,
-    );
+    await prepareTask(luposOnReadyDeleteDuplicateMessages as TaskHandler);
     await logInForTask();
   },
   async deleteNewAccounts() {

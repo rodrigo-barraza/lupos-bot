@@ -346,6 +346,7 @@ async function settleInterrupted(client: Client, doc: HeistSnapshot) {
  * (nobody loses gold to a redeploy) unless it was over. Rejects while one
  * is left.
  */
+// one-source: allow — both call the one `recover`; this names the heists' own records
 export function recoverHeists(client: Client) {
   return snapshots.recover({
     settleOne: (doc) => settleInterrupted(client, doc),
