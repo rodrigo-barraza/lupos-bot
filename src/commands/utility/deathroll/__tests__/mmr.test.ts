@@ -121,6 +121,10 @@ describe("replayGames", () => {
     const earlier = { ...won, season: "an earlier one" };
     const stats = replayGames("a", [earlier, earlier, won]);
     expect(stats?.mmr).toBe(replayGames("a", [won])?.mmr);
+    // Whichever season the bot is in, two games of one count together.
+    expect(replayGames("a", [earlier, earlier])?.mmr).toBeGreaterThan(
+      replayGames("a", [earlier])!.mmr!,
+    );
     expect(stats?.currentStreak).toBe(3);
   });
 });

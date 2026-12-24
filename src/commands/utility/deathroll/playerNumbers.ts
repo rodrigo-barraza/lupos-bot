@@ -7,58 +7,61 @@ import type { ClientSession, Collection, Db, Document } from "mongodb";
 import { replayGames } from "./mmr.ts";
 import type { HistoryGame } from "./mmr.ts";
 
-/** The numbers of one player, or null when the history has no game of theirs. */
+/** One player's numbers by the history, and the last game that is in them. */
 export async function countFromHistory(
   history: Collection,
   { guildId, userId }: Document,
   session?: ClientSession,
 ) {
-  const games = await history
+  const games = (await history
     .find(
       { guildId, $or: [{ winnerId: userId }, { loserId: userId }] },
       { session, projection: { rolls: 0 } },
     )
-    .sort({ endedAt: 1 })
-    .toArray();
-  return replayGames(userId, games as unknown as HistoryGame[]);
+    .sort({ endedAt: 1, gameId: 1 })
+    .toArray()) as unknown as HistoryGame[];
+  return {
+    numbers: replayGames(userId, games),
+    lastGameId: games.at(-1)?.gameId,
+  };
 }
 
 /**
- * Corrects every stored copy that differs from the count. One that a game
- * changes meanwhile is left alone: that game stored the right numbers.
+ * Corrects the stored streaks that differ from the count. Those that a game
+ * changes meanwhile are left alone: that game stored the right ones.
  */
-export async function recountPlayers(db: Db, apply: boolean) {
+export async function recountStreaks(db: Db, apply: boolean) {
   const players = db.collection("DeathRollUserStats");
   const history = db.collection("DeathRollGameHistory");
-  const summary = {
-    players: 0,
-    alreadyRight: 0,
-    corrected: 0,
-    withoutGames: 0,
-  };
+  const summary = { players: 0, corrected: 0, changedMeanwhile: 0 };
   for (const player of await players.find({}).toArray()) {
     summary.players++;
-    const counted = await countFromHistory(history, player);
-    if (!counted) {
-      summary.withoutGames++;
+    const { numbers } = await countFromHistory(history, player);
+    if (!numbers) continue;
+    // Null also finds a player for whom no streak was ever stored.
+    const { _id, currentStreak = null, bestStreak = null } = player;
+    if (
+      currentStreak === numbers.currentStreak &&
+      bestStreak === numbers.bestStreak
+    ) {
       continue;
     }
-    const { mmr, currentStreak, bestStreak } = counted;
-    if (
-      player.mmr === mmr &&
-      player.currentStreak === currentStreak &&
-      player.bestStreak === bestStreak
-    ) {
-      summary.alreadyRight++;
-      continue;
+    if (apply) {
+      const { matchedCount } = await players.updateOne(
+        { _id, currentStreak, bestStreak },
+        {
+          $set: {
+            currentStreak: numbers.currentStreak,
+            bestStreak: numbers.bestStreak,
+          },
+        },
+      );
+      if (matchedCount === 0) {
+        summary.changedMeanwhile++;
+        continue;
+      }
     }
     summary.corrected++;
-    if (!apply) continue;
-    const { _id, lastPlayedAt } = player;
-    await players.updateOne(
-      { _id, lastPlayedAt },
-      { $set: { mmr, currentStreak, bestStreak } },
-    );
   }
   return summary;
 }

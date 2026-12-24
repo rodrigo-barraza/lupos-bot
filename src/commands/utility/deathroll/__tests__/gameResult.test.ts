@@ -11,7 +11,7 @@ vi.mock(
 );
 
 const { payGame } = await import("../persistence.ts");
-const { recountPlayers } = await import("../playerNumbers.ts");
+const { recountStreaks } = await import("../playerNumbers.ts");
 
 const DAY = 24 * 60 * 60_000;
 const GUILD = "guild";
@@ -135,14 +135,36 @@ describe("numbers that were stored before streaks were counted", () => {
 
   it("are corrected by the recount, which first only says how many", async () => {
     const db = { collection } as unknown as Db;
-    const expected = { players: 4, alreadyRight: 3, corrected: 1 };
-    expect(await recountPlayers(db, false)).toMatchObject(expected);
+    expect(await recountStreaks(db, false)).toMatchObject({ corrected: 1 });
     expect(statsOf("player").bestStreak).toBe(1);
-    expect(await recountPlayers(db, true)).toMatchObject(expected);
+    expect(await recountStreaks(db, true)).toMatchObject({ corrected: 1 });
     expect(statsOf("player")).toMatchObject({
       currentStreak: 3,
       bestStreak: 3,
     });
-    expect(await recountPlayers(db, true)).toMatchObject({ alreadyRight: 4 });
+    expect(await recountStreaks(db, true)).toMatchObject({ corrected: 0 });
+  });
+
+  it("are left to a game that is saved during the recount", async () => {
+    const history = collection("DeathRollGameHistory");
+    const find = history.find.bind(history);
+    const db = { collection } as unknown as Db;
+    const read = vi.spyOn(history, "find").mockImplementation((filter) => {
+      const cursor = find(filter);
+      const { toArray } = cursor;
+      if (filter?.$or[0].winnerId !== "player") return cursor;
+      cursor.toArray = async () => {
+        const games = await toArray();
+        read.mockRestore();
+        await save("loss", 2.5);
+        return games;
+      };
+      return cursor;
+    });
+    await recountStreaks(db, true);
+    expect(statsOf("player")).toMatchObject({
+      currentStreak: 1,
+      bestStreak: 2,
+    });
   });
 });

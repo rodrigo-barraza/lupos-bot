@@ -133,11 +133,14 @@ export function applyTimeDecayRD(
 }
 
 /**
- * Returns the current-season MMR/RD for a player from their UserStats doc.
- * If mmrSeason doesn't match the current season, returns defaults.
+ * Returns a season's MMR/RD for a player from their UserStats doc, the
+ * current season's by default. A doc of another season gives the defaults.
  */
-export function getSeasonMMR(userStats: Partial<UserStats> | null) {
-  if (!userStats || userStats.mmrSeason !== config.DEATHROLL_SEASON) {
+export function getSeasonMMR(
+  userStats: Partial<UserStats> | null,
+  season = config.DEATHROLL_SEASON,
+) {
+  if (!userStats || userStats.mmrSeason !== season) {
     return { mmr: BASE_MMR, rd: MAX_RD };
   }
   return {
@@ -160,8 +163,9 @@ export function computeWinStatsUpdate(
   currentStats: Partial<UserStats> | null,
   timeoutMultiplier: number,
   endedAt = Date.now(),
+  gameSeason = config.DEATHROLL_SEASON,
 ) {
-  const season = getSeasonMMR(currentStats);
+  const season = getSeasonMMR(currentStats, gameSeason);
   const rd = applyTimeDecayRD(season.rd, currentStats?.lastPlayedAt, endedAt);
   const k = calculateKFactor(rd);
   const mult = mmrMultiplier(timeoutMultiplier);
@@ -181,8 +185,9 @@ export function computeLossStatsUpdate(
   currentStats: Partial<UserStats> | null,
   timeoutMultiplier: number,
   endedAt = Date.now(),
+  gameSeason = config.DEATHROLL_SEASON,
 ) {
-  const season = getSeasonMMR(currentStats);
+  const season = getSeasonMMR(currentStats, gameSeason);
   const rd = applyTimeDecayRD(season.rd, currentStats?.lastPlayedAt, endedAt);
   const k = calculateKFactor(rd);
   const mult = mmrMultiplier(timeoutMultiplier);
@@ -199,6 +204,7 @@ export function computeLossStatsUpdate(
 
 /** What a player's numbers take from a game in the history. */
 export interface HistoryGame {
+  gameId?: string;
   winnerId: string;
   endedAt: number;
   timeoutMultiplier?: number;
@@ -212,7 +218,7 @@ export function replayGames(userId: string, games: HistoryGame[]) {
     const computeStats =
       winnerId === userId ? computeWinStatsUpdate : computeLossStatsUpdate;
     stats = {
-      ...computeStats(stats, timeoutMultiplier || 1, endedAt),
+      ...computeStats(stats, timeoutMultiplier || 1, endedAt, season),
       mmrSeason: season,
       lastPlayedAt: endedAt,
     };

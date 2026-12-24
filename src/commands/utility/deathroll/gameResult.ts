@@ -90,14 +90,17 @@ async function updateBothStats(
 
   const update = async (userId: string, lastGame: Document) => {
     const player = { userId, guildId };
-    const counted = await countFromHistory(gamesCollection, player, session);
-    const isLastGame = counted?.lastPlayedAt === endedAt;
+    const { numbers, lastGameId } = await countFromHistory(
+      gamesCollection,
+      player,
+      session,
+    );
     await statsCollection.updateOne(
       player,
       {
         $set: {
-          ...counted,
-          ...(isLastGame && {
+          ...numbers,
+          ...(lastGameId === record.gameId && {
             lastStartingNumber: record.startingNumber,
             ...lastGame,
           }),
