@@ -365,8 +365,6 @@ const UNTOUCHED_TEXT = new RegExp(
     "\\bhonky[\\s-]?tonks?\\b",
     "\\bspick[\\s-]+and[\\s-]+span\\b",
     "\\b\\d+pics?\\b",
-    // "milklike": an l reads as an i.
-    "\\b[a-z]{2,}klike\\b",
   ].join("|"),
   "gi",
 );
@@ -449,6 +447,18 @@ const FLAGGED_PATTERNS = FLAGGED_WORDS.map(
   (word) => new RegExp(createEvasionPattern(word), "gi"),
 );
 
+/**
+ * Whether a match is the end of a word like "milklike", its l read as an i.
+ * What else the word holds is still looked at: any noun can take a "like".
+ */
+function endsInKlike(text: string, matchIndex: number, matched: string) {
+  return (
+    /^klike$/i.test(matched) &&
+    /[a-z]{2}$/i.test(text.slice(0, matchIndex)) &&
+    !/^\w/.test(text.slice(matchIndex + matched.length))
+  );
+}
+
 /** Where one flagged pattern really stands in the text, first to last. */
 function findFlagged(text: string, pattern: RegExp) {
   const matches = [...text.matchAll(pattern)];
@@ -462,6 +472,7 @@ function findFlagged(text: string, pattern: RegExp) {
           match.index < span.index + span[0].length && end > span.index,
       ) &&
       readsAsWord(text, match.index, match[0]) &&
+      !endsInKlike(text, match.index, match[0]) &&
       !WHITELIST.has(getFullWord(text, match.index, match[0].length))
     );
   });

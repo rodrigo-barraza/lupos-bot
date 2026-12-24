@@ -266,6 +266,14 @@ describe("CensorService", () => {
       expect(CensorService.removeFlaggedWords(text)).toBe(text);
     });
 
+    it.each(["chinklike", "gooklike", "a spicklike", "ch1nklike"])(
+      "catches %s, whose ending is harmless alone",
+      (text) => {
+        expect(CensorService.containsFlaggedWords(text)).toBe(true);
+        expect(CensorService.removeFlaggedWords(text)).toMatch(/\|\|k?like$/);
+      },
+    );
+
     it.each(["spllc", "sp.lic", "kliike", "k!ke", "faggan0t", "sambo"])(
       "still catches %s beside them",
       (text) => {
