@@ -4,14 +4,14 @@ import type {
   SlashCommandUserOption,
   GuildMember,
 } from "discord.js";
-import { getMongoDb, tryTimeoutMember } from "./commandUtils.ts";
+import { getMongoDb, isTimedOut, tryTimeoutMember } from "./commandUtils.ts";
 import type { BeatupVote } from "#root/types/index.ts";
-import { adjustGold, fetchWallet } from "./gold/goldRepository.ts";
+import { fetchWallet } from "./gold/goldRepository.ts";
 import { BEATUP_VICTIM_DROP_GOLD, formatGold } from "./gold/goldMath.ts";
 import {
   buildScatterAssignments,
-  creditScatter,
   formatScatterLine,
+  scatterGold,
 } from "./gold/goldScatter.ts";
 
 // How many votes needed to trigger timeout
@@ -70,6 +70,53 @@ function getRandomMove() {
   };
 }
 
+/**
+ * Mob loot: the victim drops gold as they go down, split unevenly among
+ * the voters who did the beating. Player-to-player transfer — no
+ * inflation, and the 1h voter/target cooldowns prevent farming.
+ */
+async function lootVictim(
+  interaction: ChatInputCommandInteraction,
+  target: GuildMember,
+  votes: BeatupVote[],
+): Promise<string> {
+  const guildId = interaction.guildId!;
+  const wallet = await fetchWallet(guildId, target.user.id);
+  const lootDrop = Math.max(
+    0,
+    Math.min(wallet?.balance ?? 0, BEATUP_VICTIM_DROP_GOLD),
+  );
+  if (lootDrop === 0) {
+    return `\n💰 The mob rifles through ${target.user}'s pockets... empty!`;
+  }
+  const assignments = buildScatterAssignments(
+    lootDrop,
+    votes.map((vote) => ({
+      userId: vote.voterId,
+      username: vote.voterUsername ?? vote.voterId,
+      displayName: vote.voterUsername ?? vote.voterId,
+    })),
+  );
+  const loot = await scatterGold(
+    guildId,
+    {
+      userId: target.user.id,
+      username: target.user.username,
+      displayName: target.displayName,
+    },
+    assignments,
+    { drop: "beatup_drop", pickup: "beatup_loot" },
+    interaction.id,
+    {
+      drop: { voters: votes.map((vote) => vote.voterId) },
+      pickup: { victim: target.user.id },
+    },
+  );
+  return loot.ok
+    ? `\n💰 ${target.user} drops **${formatGold(lootDrop)}** as they go down... ${formatScatterLine(assignments)}`
+    : "";
+}
+
 export default {
   data: new SlashCommandBuilder()
     .setName("beatup")
@@ -120,6 +167,13 @@ export default {
     if (!target.moderatable) {
       return interaction.reply({
         content: "❌ I don't have permission to timeout this user!",
+      });
+    }
+
+    // Refused before the vote is counted, so it costs nobody their cooldown.
+    if (isTimedOut(target, now)) {
+      return interaction.reply({
+        content: `❌ **${target.user.username}** is already timed out!`,
       });
     }
 
@@ -293,50 +347,7 @@ export default {
       battleMessage += `Enemy ${target.user} has been ganged up on!\n`;
       battleMessage += `It can't move for the next **1** minute!`;
 
-      // Mob loot: the victim drops gold as they go down, split unevenly
-      // among the voters who did the beating. Player-to-player transfer —
-      // no inflation, and the 1h voter/target cooldowns prevent farming.
-      const wallet = await fetchWallet(interaction.guildId!, target.user.id);
-      const lootDrop = Math.max(
-        0,
-        Math.min(wallet?.balance ?? 0, BEATUP_VICTIM_DROP_GOLD),
-      );
-      if (lootDrop > 0) {
-        const debit = await adjustGold(
-          interaction.guildId!,
-          target.user.id,
-          -lootDrop,
-          "beatup_drop",
-          {
-            userInfo: {
-              username: target.user.username,
-              displayName: target.displayName,
-            },
-            meta: { voters: currentVotes.map((v: BeatupVote) => v.voterId) },
-          },
-        );
-        if (debit.ok) {
-          const assignments = buildScatterAssignments(
-            lootDrop,
-            currentVotes.map((vote: BeatupVote) => ({
-              userId: vote.voterId,
-              username: vote.voterUsername ?? vote.voterId,
-              displayName: vote.voterUsername ?? vote.voterId,
-            })),
-          );
-          await creditScatter(
-            interaction.guildId!,
-            assignments,
-            "beatup_loot",
-            {
-              victim: target.user.id,
-            },
-          );
-          battleMessage += `\n💰 ${target.user} drops **${formatGold(lootDrop)}** as they go down... ${formatScatterLine(assignments)}`;
-        }
-      } else {
-        battleMessage += `\n💰 The mob rifles through ${target.user}'s pockets... empty!`;
-      }
+      battleMessage += await lootVictim(interaction, target, currentVotes);
 
       await interaction.editReply({ content: battleMessage });
     } else {
@@ -345,7 +356,7 @@ export default {
         content:
           `${interaction.user} used **${move.name}** ${move.emoji}**!**\n` +
           `Enemy ${target.user} is being ganged up on**!**\n` +
-          `**${votesNeeded}** more hit${votesNeeded === 1 ? "" : "s"} are required to knock enemy ${target.user} out**!**`,
+          `**${votesNeeded}** more ${votesNeeded === 1 ? "hit is" : "hits are"} required to knock enemy ${target.user} out**!**`,
       });
     }
   },

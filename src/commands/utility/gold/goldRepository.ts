@@ -1,8 +1,8 @@
 /**
  * MongoDB data access for the gold economy: per-guild wallets plus a
  * transaction ledger. Every balance change goes through adjustGold /
- * transferGold / claimDaily so the ledger stays complete and balances
- * can never go negative.
+ * claimDaily here, or the holds in goldEscrow.ts, so the ledger stays
+ * complete and balances can never go negative.
  */
 
 import MongoService from "#root/services/MongoService.ts";
@@ -11,12 +11,32 @@ import utilities from "#root/utilities.ts";
 import type { Collection, Document } from "mongodb";
 import {
   DAILY_COOLDOWN_MS,
-  DAILY_STREAK_GRACE_MS,
   computeDailyClaim,
   computeStreakGapDays,
+  isWithinStreakGrace,
 } from "./goldMath.ts";
+import { earnedGold } from "./lifetimeEarned.ts";
 
 // ─── Types ────────────────────────────────────────────────────────────
+
+/** One recipient's part of a transfer. */
+export interface GoldShare {
+  userId: string;
+  amount: number;
+  reason: GoldReason;
+  userInfo?: UserInfo;
+  meta?: Record<string, unknown>;
+}
+
+/** Gold taken from a balance and not yet returned or paid out. */
+export interface HeldGold {
+  key: string;
+  amount: number;
+  reason: GoldReason;
+  at: number;
+  /** Set on a transfer: who receives it. Missing on a stake. */
+  to?: GoldShare[];
+}
 
 export interface GoldWallet {
   userId: string;
@@ -28,9 +48,17 @@ export interface GoldWallet {
   lastDailyAt?: number;
   username?: string;
   displayName?: string;
+  held?: HeldGold[];
+  /** The latest movement keys applied here, so a repeat changes nothing. */
+  settledKeys?: string[];
+  /** The wolf's wallet only: the starting hoard has been paid in. */
+  hoardSeeded?: boolean;
   createdAt: number;
   updatedAt: number;
 }
+
+/** A repeat follows its first attempt within minutes, never fifty later. */
+export const SETTLED_KEYS_KEPT = 50;
 
 /** Ledger reasons — one per gold source/sink so history stays queryable. */
 export type GoldReason =
@@ -59,6 +87,8 @@ export type GoldReason =
   | "gift_sent"
   | "gift_received"
   | "ransom"
+  | "ransom_refund"
+  | "transfer_refund"
   | "chat_activity"
   | "reaction_received"
   | "highlight_bonus"
@@ -129,7 +159,7 @@ async function ensureGoldIndexes({
  * Records a ledger entry. Fire-and-forget: the ledger is an audit trail,
  * never a dependency of game flow.
  */
-function recordTransaction(
+export function recordTransaction(
   guildId: string,
   userId: string,
   amount: number,
@@ -176,112 +206,164 @@ export async function fetchWallet(
   })) as unknown as GoldWallet | null;
 }
 
+export interface AdjustGoldOptions {
+  userInfo?: UserInfo;
+  meta?: Record<string, unknown>;
+  /** Names a credit, so that repeating it pays nothing twice. */
+  key?: string;
+}
+
+/** The wallet fields that follow a member's current names. */
+export function nameFields(userInfo?: UserInfo) {
+  return userInfo
+    ? { username: userInfo.username, displayName: userInfo.displayName }
+    : {};
+}
+
+function isDuplicateKeyError(error: unknown) {
+  return (error as { code?: number }).code === 11000;
+}
+
+async function creditWallet(
+  guildId: string,
+  userId: string,
+  amount: number,
+  reason: GoldReason,
+  opts?: AdjustGoldOptions,
+): Promise<AdjustGoldResult> {
+  const { walletsCollection } = getGoldCollections();
+  const now = Date.now();
+  const update: Document = {
+    $inc: {
+      balance: amount,
+      lifetimeEarned: earnedGold(reason, amount, opts?.meta),
+    },
+    $set: { updatedAt: now, ...nameFields(opts?.userInfo) },
+    $setOnInsert: { createdAt: now, dailyStreak: 0, bestDailyStreak: 0 },
+  };
+  let doc: Document | null = null;
+  if (opts?.key) {
+    update.$push = {
+      settledKeys: { $each: [opts.key], $slice: -SETTLED_KEYS_KEPT },
+    };
+    doc = await walletsCollection.findOneAndUpdate(
+      { userId, guildId, settledKeys: { $ne: opts.key } },
+      update,
+      { returnDocument: "after" },
+    );
+    const settled = doc ? null : await fetchWallet(guildId, userId);
+    if (settled) return { ok: true, balance: settled.balance };
+  }
+  const upsert = () =>
+    walletsCollection.findOneAndUpdate({ userId, guildId }, update, {
+      upsert: true,
+      returnDocument: "after",
+    });
+  // A concurrent first credit may create the wallet in between; the second
+  // attempt then finds it.
+  doc ??= await upsert().catch((error: unknown) => {
+    if (!isDuplicateKeyError(error)) throw error;
+    return upsert();
+  });
+  const balance = (doc?.balance as number) ?? amount;
+  recordTransaction(guildId, userId, amount, balance, reason, opts?.meta);
+  return { ok: true, balance };
+}
+
+async function debitWallet(
+  guildId: string,
+  userId: string,
+  amount: number,
+  reason: GoldReason,
+  opts?: AdjustGoldOptions,
+): Promise<AdjustGoldResult> {
+  const { walletsCollection } = getGoldCollections();
+  const doc = await walletsCollection.findOneAndUpdate(
+    { userId, guildId, balance: { $gte: -amount } },
+    {
+      $inc: { balance: amount },
+      $set: { updatedAt: Date.now(), ...nameFields(opts?.userInfo) },
+    },
+    { returnDocument: "after" },
+  );
+  if (!doc) return { ok: false, error: "insufficient" };
+  const balance = doc.balance as number;
+  recordTransaction(guildId, userId, amount, balance, reason, opts?.meta);
+  return { ok: true, balance };
+}
+
 /**
  * Credits (amount > 0) or debits (amount < 0) a wallet atomically.
  * Debits are guarded by a balance filter so a wallet can never go
  * negative; a debit against a missing or too-poor wallet fails with
- * "insufficient". Credits upsert the wallet on first touch.
+ * "insufficient". Credits upsert the wallet on first touch. Never throws:
+ * callers must look at `ok`. Gold on its way somewhere else belongs in a
+ * hold (goldEscrow.ts), not in a bare debit.
  */
 export async function adjustGold(
   guildId: string,
   userId: string,
   amount: number,
   reason: GoldReason,
-  opts?: { userInfo?: UserInfo; meta?: Record<string, unknown> },
+  opts?: AdjustGoldOptions,
 ): Promise<AdjustGoldResult> {
-  const { walletsCollection } = getGoldCollections();
-  const now = Date.now();
-  const nameFields = opts?.userInfo
-    ? {
-        username: opts.userInfo.username,
-        displayName: opts.userInfo.displayName,
-      }
-    : {};
-
   try {
-    if (amount >= 0) {
-      let doc: Document | null = null;
-      const update = {
-        $inc: { balance: amount, lifetimeEarned: amount },
-        $set: { updatedAt: now, ...nameFields },
-        $setOnInsert: {
-          createdAt: now,
-          dailyStreak: 0,
-          bestDailyStreak: 0,
-        },
-      };
-      try {
-        doc = await walletsCollection.findOneAndUpdate(
-          { userId, guildId },
-          update,
-          { upsert: true, returnDocument: "after" },
-        );
-      } catch (error: unknown) {
-        // Concurrent upsert race — the wallet exists now, retry once.
-        if ((error as { code?: number }).code !== 11000) throw error;
-        doc = await walletsCollection.findOneAndUpdate(
-          { userId, guildId },
-          update,
-          { upsert: true, returnDocument: "after" },
-        );
-      }
-      const balance = (doc?.balance as number) ?? amount;
-      recordTransaction(guildId, userId, amount, balance, reason, opts?.meta);
-      return { ok: true, balance };
-    }
-
-    const doc = await walletsCollection.findOneAndUpdate(
-      { userId, guildId, balance: { $gte: -amount } },
-      { $inc: { balance: amount }, $set: { updatedAt: now, ...nameFields } },
-      { returnDocument: "after" },
-    );
-    if (!doc) return { ok: false, error: "insufficient" };
-    recordTransaction(
-      guildId,
-      userId,
-      amount,
-      doc.balance as number,
-      reason,
-      opts?.meta,
-    );
-    return { ok: true, balance: doc.balance as number };
+    return amount >= 0
+      ? await creditWallet(guildId, userId, amount, reason, opts)
+      : await debitWallet(guildId, userId, amount, reason, opts);
   } catch (error: unknown) {
     console.error("[gold] adjustGold failed:", utilities.errorMessage(error));
     return { ok: false, error: "failed" };
   }
 }
 
-/**
- * Moves gold between two wallets (used by /gold give). Debits first;
- * if the credit somehow fails the debit is refunded.
- */
-export async function transferGold(
-  guildId: string,
-  fromId: string,
-  toId: string,
-  amount: number,
-  fromInfo: UserInfo,
-  toInfo: UserInfo,
-): Promise<AdjustGoldResult> {
-  const debit = await adjustGold(guildId, fromId, -amount, "gift_sent", {
-    userInfo: fromInfo,
-    meta: { to: toId },
-  });
-  if (!debit.ok) return debit;
+// ─── Hoard Seed ───────────────────────────────────────────────────────
 
-  const credit = await adjustGold(guildId, toId, amount, "gift_received", {
-    userInfo: toInfo,
-    meta: { from: fromId },
+/**
+ * Pays the wolf's starting hoard once per wallet, whether or not gold
+ * reached the wallet first. A wallet without the flag may still have been
+ * seeded: then the ledger says so, and only the flag is written.
+ */
+export async function seedHoard(
+  guildId: string,
+  botUserId: string,
+  seedAmount: number,
+  userInfo: UserInfo,
+) {
+  const { walletsCollection, transactionsCollection } = getGoldCollections();
+  const reason: GoldReason = "lupos_hoard_seed";
+  const wallet = await fetchWallet(guildId, botUserId);
+  const seedEntry =
+    wallet &&
+    (await transactionsCollection.findOne({
+      guildId,
+      userId: botUserId,
+      reason,
+      at: { $gte: wallet.createdAt ?? 0 },
+    }));
+  const amount = seedEntry ? 0 : seedAmount;
+  const now = Date.now();
+  const flagHoard = () =>
+    walletsCollection.findOneAndUpdate(
+      { userId: botUserId, guildId, hoardSeeded: { $ne: true } },
+      {
+        $inc: { balance: amount, lifetimeEarned: 0 },
+        $set: { updatedAt: now, hoardSeeded: true, ...nameFields(userInfo) },
+        $setOnInsert: { createdAt: now, dailyStreak: 0, bestDailyStreak: 0 },
+      },
+      { upsert: wallet === null, returnDocument: "after" },
+    );
+  const doc = await flagHoard().catch((error: unknown) => {
+    // Another caller created the wallet a moment ago.
+    if (isDuplicateKeyError(error)) return null;
+    throw error;
   });
-  if (!credit.ok) {
-    await adjustGold(guildId, fromId, amount, "gift_received", {
-      userInfo: fromInfo,
-      meta: { refundOfFailedGiftTo: toId },
-    });
-    return credit;
+  if (doc && amount > 0) {
+    recordTransaction(guildId, botUserId, amount, doc.balance, reason);
   }
-  return debit;
 }
+
+// ─── Daily Claim ──────────────────────────────────────────────────────
 
 export type DailyClaimResult =
   | {
@@ -327,6 +409,30 @@ async function chattedEveryGapDay(
   }
 }
 
+/** Whether chatting is what still keeps a lapsed streak going. */
+async function isStreakKeptByChat(
+  guildId: string,
+  userId: string,
+  wallet: GoldWallet | null,
+  now: number,
+) {
+  if (!wallet?.lastDailyAt || (wallet.dailyStreak ?? 0) <= 0) return false;
+  if (isWithinStreakGrace(wallet.lastDailyAt, now)) return false;
+  return chattedEveryGapDay(guildId, userId, wallet.lastDailyAt, now);
+}
+
+/** The streak a claim made now would continue; 0 once it has lapsed. */
+export async function fetchLiveStreak(
+  guildId: string,
+  wallet: GoldWallet,
+  now = Date.now(),
+): Promise<number> {
+  const alive =
+    isWithinStreakGrace(wallet.lastDailyAt, now) ||
+    (await isStreakKeptByChat(guildId, wallet.userId, wallet, now));
+  return alive ? (wallet.dailyStreak ?? 0) : 0;
+}
+
 /**
  * Claims the daily gold reward. The write is guarded on the previously
  * read lastDailyAt so a double-click can't pay out twice.
@@ -340,22 +446,12 @@ export async function claimDaily(
   const now = Date.now();
   const wallet = await fetchWallet(guildId, userId);
 
-  // Rare path: past the grace window with a streak worth saving — check
-  // whether daily chatting kept it alive.
-  let keptAliveByChat = false;
-  if (
-    wallet?.lastDailyAt !== undefined &&
-    (wallet.dailyStreak ?? 0) > 0 &&
-    now - wallet.lastDailyAt > DAILY_STREAK_GRACE_MS &&
-    now - wallet.lastDailyAt >= DAILY_COOLDOWN_MS
-  ) {
-    keptAliveByChat = await chattedEveryGapDay(
-      guildId,
-      userId,
-      wallet.lastDailyAt,
-      now,
-    );
-  }
+  const keptAliveByChat = await isStreakKeptByChat(
+    guildId,
+    userId,
+    wallet,
+    now,
+  );
 
   const claim = computeDailyClaim(
     wallet?.lastDailyAt,
@@ -369,26 +465,39 @@ export async function claimDaily(
 
   const guard =
     wallet?.lastDailyAt === undefined ? { $exists: false } : wallet.lastDailyAt;
-  const doc = await walletsCollection.findOneAndUpdate(
-    { userId, guildId, lastDailyAt: guard },
-    {
-      $inc: { balance: claim.amount, lifetimeEarned: claim.amount },
-      $set: {
-        lastDailyAt: now,
-        dailyStreak: claim.streak,
-        updatedAt: now,
-        username: userInfo.username,
-        displayName: userInfo.displayName,
-      },
-      $max: { bestDailyStreak: claim.streak },
-      $setOnInsert: { createdAt: now },
+  const filter = { userId, guildId, lastDailyAt: guard };
+  const update = {
+    $inc: { balance: claim.amount, lifetimeEarned: claim.amount },
+    $set: {
+      lastDailyAt: now,
+      dailyStreak: claim.streak,
+      updatedAt: now,
+      username: userInfo.username,
+      displayName: userInfo.displayName,
     },
-    { upsert: wallet === null, returnDocument: "after" },
-  );
+    $max: { bestDailyStreak: claim.streak },
+    $setOnInsert: { createdAt: now },
+  };
+  const doc = await walletsCollection
+    .findOneAndUpdate(filter, update, {
+      upsert: wallet === null,
+      returnDocument: "after",
+    })
+    .catch((error: unknown) => {
+      if (!isDuplicateKeyError(error)) throw error;
+      // The wallet appeared in between: claim on it, unless what created it
+      // was the other half of a double claim.
+      return walletsCollection.findOneAndUpdate(filter, update, {
+        returnDocument: "after",
+      });
+    });
 
   if (!doc) {
-    // Lost a double-claim race — report the cooldown as if we'd seen it.
-    return { claimed: false, nextClaimAt: now + 1 };
+    const claimed = await fetchWallet(guildId, userId);
+    return {
+      claimed: false,
+      nextClaimAt: (claimed?.lastDailyAt ?? now) + DAILY_COOLDOWN_MS,
+    };
   }
 
   recordTransaction(
@@ -418,6 +527,7 @@ export interface GoldLeaderboardEntry {
   userId: string;
   balance: number;
   lifetimeEarned: number;
+  /** 0 once the last claim is too old for the next one to continue it. */
   dailyStreak: number;
 }
 
@@ -426,6 +536,7 @@ export async function fetchGoldLeaderboard(
   limit: number = 15,
 ): Promise<{ entries: GoldLeaderboardEntry[]; totalWallets: number }> {
   const { walletsCollection } = getGoldCollections();
+  const now = Date.now();
   const [docs, totalWallets] = await Promise.all([
     walletsCollection
       .find({ guildId, balance: { $gt: 0 } })
@@ -439,7 +550,9 @@ export async function fetchGoldLeaderboard(
       userId: d.userId as string,
       balance: d.balance as number,
       lifetimeEarned: (d.lifetimeEarned as number) ?? 0,
-      dailyStreak: (d.dailyStreak as number) ?? 0,
+      dailyStreak: isWithinStreakGrace(d.lastDailyAt as number, now)
+        ? ((d.dailyStreak as number) ?? 0)
+        : 0,
     })),
     totalWallets,
   };

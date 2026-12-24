@@ -11,22 +11,25 @@
  * mugs together) per day in a guild.
  */
 
-import type { Client, Guild, Message } from "discord.js";
+import { randomUUID } from "node:crypto";
+import type { Client, Guild, GuildMember, Message } from "discord.js";
 import { getMongoDb } from "../commandUtils.ts";
 import {
-  adjustGold,
+  fetchLiveStreak,
   fetchWallet,
   getGoldCollections,
+  seedHoard,
 } from "./goldRepository.ts";
+import type { GoldReason } from "./goldRepository.ts";
+import { moveGold } from "./goldEscrow.ts";
 import { computeScatterPileCount, formatGold, utcDay } from "./goldMath.ts";
 import ActivityGold from "./activityGold.ts";
 import {
   buildScatterAssignments,
-  creditScatter,
   formatScatterLine,
   pickScatterTargets,
 } from "./goldScatter.ts";
-import type { ScatterTarget } from "./goldScatter.ts";
+import type { ScatterAssignment, ScatterTarget } from "./goldScatter.ts";
 
 // ─── Hard Caps (enforced here, not in the persona prompt) ─────────────
 
@@ -105,6 +108,22 @@ async function tryConsumeDailyAllowance(
     }
     throw error;
   }
+}
+
+/** Hands back today's gift or mug when no gold moved after all. */
+async function refundDailyAllowance(
+  guildId: string,
+  targetId: string,
+  kind: "gifts" | "mugs",
+) {
+  await getDailyActionsCollection()
+    .updateOne(
+      { guildId, targetId, day: utcDay(), [kind]: { $gt: 0 } },
+      { $inc: { [kind]: -1 }, $set: { updatedAt: Date.now() } },
+    )
+    .catch((err: unknown) =>
+      console.error(`Failed to refund one of today's ${kind}:`, err),
+    );
 }
 
 function getRequesterActionsCollection() {
@@ -221,24 +240,23 @@ async function withRequesterAllowance<Result extends { ok: boolean }>(
   return result;
 }
 
+const WOLF_INFO = { username: "Lupos", displayName: "Lupos" };
+
 /**
- * Ensures the wolf's wallet exists in this guild, seeding the hoard on
- * first touch so the wolf has something to give before his first mug.
+ * The wolf's wallet in this guild, with the starting hoard paid in once:
+ * gold may have reached the wallet (a scatter, a tribute) before the wolf
+ * first needed it, so its existence says nothing about the seed.
  * Exported for the heist (the hoard is the raid target).
  */
 export async function ensureWolfWallet(guildId: string, botUserId: string) {
   const wallet = await fetchWallet(guildId, botUserId);
-  if (wallet) return wallet;
-  await adjustGold(
-    guildId,
-    botUserId,
-    LUPOS_HOARD_SEED_GOLD,
-    "lupos_hoard_seed",
-    {
-      userInfo: { username: "Lupos", displayName: "Lupos" },
-    },
-  );
+  if (wallet?.hoardSeeded) return wallet;
+  await seedHoard(guildId, botUserId, LUPOS_HOARD_SEED_GOLD, WOLF_INFO);
   return fetchWallet(guildId, botUserId);
+}
+
+function memberInfo(member: GuildMember) {
+  return { username: member.user.username, displayName: member.displayName };
 }
 
 function clamp(value: number, min: number, max: number) {
@@ -279,7 +297,7 @@ export async function luposGetGoldBalance(
     balance: wallet?.balance ?? 0,
     balanceDisplay: formatGold(wallet?.balance ?? 0),
     lifetimeEarned: wallet?.lifetimeEarned ?? 0,
-    dailyStreak: wallet?.dailyStreak ?? 0,
+    dailyStreak: wallet ? await fetchLiveStreak(guildId, wallet) : 0,
     earnedTodayFromActivity: todayActivity.totalEarned,
     todayActivity,
     leaderboardRank: rank,
@@ -348,6 +366,15 @@ async function giveGold(
     LUPOS_GIFT_MAX,
   );
 
+  const hoardEmpty: LuposGiftResult = {
+    ok: false,
+    reason: "hoard_empty",
+    summary:
+      "The hoard is empty — the wolf has nothing left to give. Mug someone first.",
+  };
+  const wolfWallet = await ensureWolfWallet(guild.id, botUserId);
+  if ((wolfWallet?.balance ?? 0) < amount) return hoardEmpty;
+
   const allowed = await tryConsumeDailyAllowance(
     guild.id,
     targetUserId,
@@ -361,43 +388,42 @@ async function giveGold(
     };
   }
 
-  await ensureWolfWallet(guild.id, botUserId);
-  const debit = await adjustGold(guild.id, botUserId, -amount, "lupos_gift", {
-    userInfo: { username: "Lupos", displayName: "Lupos" },
-    meta: { to: targetUserId, note },
-  });
-  if (!debit.ok) {
+  const gift = await moveGold(
+    guild.id,
+    { userId: botUserId, userInfo: WOLF_INFO },
+    "lupos_gift",
+    randomUUID(),
+    [
+      {
+        userId: targetUserId,
+        amount,
+        reason: "lupos_gift",
+        userInfo: memberInfo(targetMember),
+        meta: { from: botUserId, note },
+      },
+    ],
+    { to: targetUserId, note },
+  );
+  if (!gift.ok) {
+    await refundDailyAllowance(guild.id, targetUserId, "gifts");
+    if (gift.error === "insufficient") return hoardEmpty;
     return {
       ok: false,
-      reason: debit.error === "insufficient" ? "hoard_empty" : "failed",
-      summary:
-        debit.error === "insufficient"
-          ? "The hoard is empty — the wolf has nothing left to give. Mug someone first."
-          : "The gift failed — no gold moved.",
+      reason: "failed",
+      summary: "The gift failed — no gold moved.",
     };
   }
 
-  const credit = await adjustGold(
-    guild.id,
-    targetUserId,
-    amount,
-    "lupos_gift",
-    {
-      userInfo: {
-        username: targetMember.user.username,
-        displayName: targetMember.displayName,
-      },
-      meta: { from: botUserId, note },
-    },
-  );
-  const targetBalance = credit.ok ? credit.balance : 0;
-
+  const targetWallet = await fetchWallet(guild.id, targetUserId);
+  const targetBalance = targetWallet?.balance ?? 0;
   return {
     ok: true,
     amount,
     targetBalance,
-    hoardBalance: debit.balance,
-    summary: `Gave ${formatGold(amount)} from the hoard to ${targetMember.displayName} (their balance: ${formatGold(targetBalance)}, hoard: ${formatGold(debit.balance)}).`,
+    hoardBalance: gift.balance,
+    summary: gift.delivered
+      ? `Gave ${formatGold(amount)} from the hoard to ${targetMember.displayName} (their balance: ${formatGold(targetBalance)}, hoard: ${formatGold(gift.balance)}).`
+      : `Gave ${formatGold(amount)} from the hoard to ${targetMember.displayName}; it reaches their pouch in a few minutes (hoard: ${formatGold(gift.balance)}).`,
   };
 }
 
@@ -490,14 +516,40 @@ async function mugGold(
     };
   }
 
-  const debit = await adjustGold(guild.id, targetUserId, -amount, "lupos_mug", {
-    userInfo: {
-      username: targetMember.user.username,
-      displayName: targetMember.displayName,
-    },
-    meta: { by: botUserId, note },
-  });
-  if (!debit.ok) {
+  await ensureWolfWallet(guild.id, botUserId);
+
+  // 50/50: the loot joins the hoard, or the wolf fumbles it and it
+  // scatters across the recent conversation. With nobody around to catch
+  // the fumble, the wolf keeps it after all.
+  const fumbled = Math.random() < LUPOS_MUG_DROP_CHANCE;
+  const piles = fumbled
+    ? await scatterMuggedGold(guild, channelId, targetUserId, botUserId, amount)
+    : [];
+  const scattered = piles.length > 0;
+  const shares = scattered
+    ? piles
+    : [{ target: { userId: botUserId, ...WOLF_INFO }, amount }];
+  const pickupReason: GoldReason = scattered ? "mug_pickup" : "lupos_mug";
+
+  const mugging = await moveGold(
+    guild.id,
+    { userId: targetUserId, userInfo: memberInfo(targetMember) },
+    "lupos_mug",
+    randomUUID(),
+    shares.map((share) => ({
+      userId: share.target.userId,
+      amount: share.amount,
+      reason: pickupReason,
+      userInfo: {
+        username: share.target.username,
+        displayName: share.target.displayName,
+      },
+      meta: { muggedFrom: targetUserId, muggedBy: botUserId, note },
+    })),
+    { by: botUserId, note },
+  );
+  if (!mugging.ok) {
+    await refundDailyAllowance(guild.id, targetUserId, "mugs");
     return {
       ok: false,
       reason: "failed",
@@ -505,63 +557,68 @@ async function mugGold(
     };
   }
 
-  await ensureWolfWallet(guild.id, botUserId);
-
-  // 50/50: the loot joins the hoard, or the wolf fumbles it and it
-  // scatters across the recent conversation.
-  const fumbled = Math.random() < LUPOS_MUG_DROP_CHANCE;
-  if (fumbled) {
-    const pool = await buildChannelBystanderPool(
-      guild,
-      channelId,
-      targetUserId,
-      botUserId,
-    );
-    const targets = pickScatterTargets(
-      pool,
-      computeScatterPileCount(amount, pool.length),
-    );
-    if (targets.length > 0) {
-      const assignments = buildScatterAssignments(amount, targets);
-      await creditScatter(guild.id, assignments, "mug_pickup", {
-        muggedFrom: targetUserId,
-        muggedBy: botUserId,
-        note,
-      });
-      const scatterText = formatScatterLine(assignments);
-      const wolfPile = assignments.find(
-        (assignment) => assignment.target.userId === botUserId,
-      );
-      const wolfWallet = await fetchWallet(guild.id, botUserId);
-      return {
-        ok: true,
-        outcome: "scattered",
-        amount,
-        victimBalance: debit.balance,
-        hoardBalance: wolfWallet?.balance ?? 0,
-        scatterText,
-        summary:
-          `Mugged ${formatGold(amount)} from ${targetMember.displayName} but FUMBLED it — the loot scattered: ${scatterText}` +
-          (wolfPile
-            ? ` (the wolf snatched ${formatGold(wolfPile.amount)} back)`
-            : ""),
-      };
-    }
-    // Nobody around to catch the fumble — the wolf keeps it after all.
-  }
-
-  const hoard = await adjustGold(guild.id, botUserId, amount, "lupos_mug", {
-    userInfo: { username: "Lupos", displayName: "Lupos" },
-    meta: { from: targetUserId, note },
+  const wolfWallet = await fetchWallet(guild.id, botUserId);
+  return describeMugging({
+    amount,
+    victimName: targetMember.displayName,
+    victimBalance: mugging.balance,
+    hoardBalance: wolfWallet?.balance ?? 0,
+    piles,
+    wolfPile: piles.find((pile) => pile.target.userId === botUserId)?.amount,
   });
+}
+
+/** Splits fumbled loot across the channel; empty when nobody is there. */
+async function scatterMuggedGold(
+  guild: Guild,
+  channelId: string | undefined,
+  victimId: string,
+  botUserId: string,
+  amount: number,
+): Promise<ScatterAssignment[]> {
+  const pool = await buildChannelBystanderPool(
+    guild,
+    channelId,
+    victimId,
+    botUserId,
+  );
+  const count = computeScatterPileCount(amount, pool.length);
+  return buildScatterAssignments(amount, pickScatterTargets(pool, count));
+}
+
+function describeMugging(mugging: {
+  amount: number;
+  victimName: string;
+  victimBalance: number;
+  hoardBalance: number;
+  piles: ScatterAssignment[];
+  wolfPile: number | undefined;
+}): LuposMugResult {
+  const { amount, victimName, victimBalance, hoardBalance, piles } = mugging;
+  if (piles.length === 0) {
+    return {
+      ok: true,
+      outcome: "hoarded",
+      amount,
+      victimBalance,
+      hoardBalance,
+      scatterText: null,
+      summary: `Mugged ${formatGold(amount)} from ${victimName} straight into the hoard (their balance: ${formatGold(victimBalance)}, hoard: ${formatGold(hoardBalance)}).`,
+    };
+  }
+  const scatterText = formatScatterLine(piles);
   return {
     ok: true,
-    outcome: "hoarded",
+    outcome: "scattered",
     amount,
-    victimBalance: debit.balance,
-    hoardBalance: hoard.ok ? hoard.balance : 0,
-    scatterText: null,
-    summary: `Mugged ${formatGold(amount)} from ${targetMember.displayName} straight into the hoard (their balance: ${formatGold(debit.balance)}, hoard: ${formatGold(hoard.ok ? hoard.balance : 0)}).`,
+    victimBalance,
+    hoardBalance,
+    scatterText,
+    summary:
+      `Mugged ${formatGold(amount)} from ${victimName} but FUMBLED it — the loot scattered: ${scatterText}` +
+      (mugging.wolfPile
+        ? ` (the wolf snatched ${formatGold(mugging.wolfPile)} back)`
+        : ""),
   };
 }
 

@@ -16,11 +16,13 @@ import type { Client, Guild, GuildMember, Message, User } from "discord.js";
 import type { Collection, Document } from "mongodb";
 import { getMongoDb } from "../commandUtils.ts";
 import utilities from "#root/utilities.ts";
-import {
-  adjustGold,
-  GOLD_ACTIVITY_DAILY_COLLECTION,
-} from "./goldRepository.ts";
+import { GOLD_ACTIVITY_DAILY_COLLECTION } from "./goldRepository.ts";
 import type { UserInfo } from "./goldRepository.ts";
+import {
+  payFromHouse,
+  resumeTransfers,
+  returnAbandonedStakes,
+} from "./goldEscrow.ts";
 import {
   CHAT_ATTACHMENT_BONUS_GOLD,
   CHAT_GOLD_COOLDOWN_MS,
@@ -236,15 +238,22 @@ async function handleChatMessage(message: Message) {
       },
     );
 
-    await adjustGold(guildId, userId, earn.total, "chat_activity", {
-      userInfo: userInfoFromMember(message.member, message.author),
-      meta: {
-        base: earn.base,
-        attach: earn.attach,
-        link: earn.link,
-        firstHowl: earn.firstHowl,
+    await payFromHouse(
+      guildId,
+      userId,
+      earn.total,
+      "chat_activity",
+      `chat:${message.id}`,
+      {
+        userInfo: userInfoFromMember(message.member, message.author),
+        meta: {
+          base: earn.base,
+          attach: earn.attach,
+          link: earn.link,
+          firstHowl: earn.firstHowl,
+        },
       },
-    });
+    );
   } catch (error: unknown) {
     console.error(
       "[activityGold] Chat earn failed:",
@@ -294,11 +303,12 @@ async function handleReactionReceived(reaction: {
     );
     if (!allowed) return;
 
-    await adjustGold(
+    await payFromHouse(
       guildId,
       author.id,
       REACTION_RECEIVED_GOLD,
       "reaction_received",
+      `reaction:${message.id}:${reactor.id}`,
       {
         userInfo: userInfoFromMember(message.member, author),
         meta: { messageId: message.id, reactorId: reactor.id },
@@ -327,10 +337,17 @@ async function grantHighlightBonus(message: Message) {
     const guildId = message.guildId;
     const author = message.author;
     if (!guildId || !author || author.bot) return;
-    await adjustGold(guildId, author.id, HIGHLIGHT_BONUS_GOLD, "highlight_bonus", {
-      userInfo: userInfoFromMember(message.member, author),
-      meta: { messageId: message.id },
-    });
+    await payFromHouse(
+      guildId,
+      author.id,
+      HIGHLIGHT_BONUS_GOLD,
+      "highlight_bonus",
+      `highlight:${message.id}`,
+      {
+        userInfo: userInfoFromMember(message.member, author),
+        meta: { messageId: message.id },
+      },
+    );
   } catch (error: unknown) {
     console.error(
       "[activityGold] Highlight bonus failed:",
@@ -359,6 +376,7 @@ function eligibleVoiceMembersByChannel(guild: Guild) {
 }
 
 async function sweepVoiceGold(client: Client) {
+  const minute = Math.floor(Date.now() / VOICE_SWEEP_INTERVAL_MS);
   for (const guild of client.guilds.cache.values()) {
     for (const members of eligibleVoiceMembersByChannel(guild).values()) {
       if (members.length < VOICE_MIN_HUMANS) continue;
@@ -372,11 +390,12 @@ async function sweepVoiceGold(client: Client) {
             VOICE_GOLD_DAILY_CAP,
           );
           if (!allowed) return;
-          await adjustGold(
+          await payFromHouse(
             guild.id,
             member.id,
             VOICE_GOLD_PER_MINUTE,
             "voice_activity",
+            `voice:${minute}`,
             {
               userInfo: {
                 username: member.user.username,
@@ -390,6 +409,22 @@ async function sweepVoiceGold(client: Client) {
   }
 }
 
+/**
+ * Finishes the transfers and returns the ransoms the last process was in
+ * the middle of. The games return their own stakes when they reconcile.
+ */
+async function settleInterruptedMovements() {
+  try {
+    await resumeTransfers();
+    await returnAbandonedStakes("ransom", "ransom_refund");
+  } catch (error: unknown) {
+    console.error(
+      "[activityGold] Settling interrupted movements failed:",
+      utilities.errorMessage(error),
+    );
+  }
+}
+
 let voiceSweepStarted = false;
 
 /**
@@ -400,6 +435,7 @@ let voiceSweepStarted = false;
 function startVoiceGoldSweep(client: Client) {
   if (voiceSweepStarted) return;
   voiceSweepStarted = true;
+  void settleInterruptedMovements();
   setInterval(() => {
     sweepVoiceGold(client).catch((error: unknown) =>
       console.error(
