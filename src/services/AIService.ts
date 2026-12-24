@@ -11,7 +11,7 @@ import {
   readCapped,
   RefusedUrlError,
 } from "#root/utilities/GuardedFetch.ts";
-import PromiseMemo from "#root/utilities/PromiseMemo.ts";
+import PromiseMemo, { answerWithin } from "#root/utilities/PromiseMemo.ts";
 import { traceIdOf } from "#root/utilities/traceIds.ts";
 
 import PrismService from "#root/services/PrismService.ts";
@@ -127,22 +127,6 @@ const CAPTION_COLLECTION_MAP = {
   AVATAR: "AvatarCaptions",
   BANNER: "BannerCaptions",
 };
-
-/** `work`'s answer, or a rejection when it takes longer than `ms`. */
-async function answerWithin<T>(ms: number, work: Promise<T>): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const tooLate = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`no answer within ${ms} ms`)),
-      ms,
-    );
-  });
-  try {
-    return await Promise.race([work, tooLate]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 /**
  * A request for a picture: a verb that only means drawing, or "make",

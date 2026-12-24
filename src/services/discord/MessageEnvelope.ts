@@ -325,6 +325,11 @@ function renderReplyTo(replyTo: ReplyToPart): string {
   return `<replying-to${attrs}>\n${bodyBlocks.join("\n")}\n</replying-to>`;
 }
 
+/** Whether a conversation turn is the envelope of that message. */
+export function isEnvelopeOf(content: string, messageId: string): boolean {
+  return content.startsWith(`<discord-message${attr("id", messageId)}`);
+}
+
 /**
  * Render one Discord message as its XML envelope. This string is
  * the entire content of the user turn for this message.

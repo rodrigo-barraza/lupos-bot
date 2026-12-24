@@ -13,7 +13,10 @@ import type { Attachment, Embed, Message } from "discord.js";
 import type { MongoClient } from "mongodb";
 
 import type { AskedFor, ChatMessage } from "#root/services/AIService.ts";
-import { buildReferenceImagesBlock } from "#root/services/discord/MessageEnvelope.ts";
+import {
+  buildReferenceImagesBlock,
+  isEnvelopeOf,
+} from "#root/services/discord/MessageEnvelope.ts";
 import {
   allPicturesOf,
   canBeShown,
@@ -256,25 +259,33 @@ export function referencesBlock(references: ReferenceImage[]): string | null {
 }
 
 /**
- * The conversation with the references on its last user turn: that turn's
- * pictures become exactly the listed ones, in the listed order. The turn
- * is replaced, never edited — it may belong to the frozen session.
+ * The conversation with the references on the turn of the message being
+ * answered: that turn's pictures become exactly the listed ones, in the
+ * listed order. The turn is replaced, never edited — it may belong to the
+ * frozen session. Without such a turn they get one of their own: on
+ * someone else's they would pass for that person's.
  */
 export function attachReferences(
   conversation: ChatMessage[],
   references: ReferenceImage[],
+  messageId: string,
 ): ChatMessage[] {
-  const index = conversation.findLastIndex(({ role }) => role === "user");
-  if (index === -1 || references.length === 0) return conversation;
-  const turn = conversation[index];
+  if (references.length === 0) return conversation;
+  const index = conversation.findLastIndex(
+    ({ role, content }) =>
+      role === "user" && isEnvelopeOf(content ?? "", messageId),
+  );
+  const turn = conversation[index] ?? { role: "user" as const, content: "" };
   const listed = [...references];
   for (const url of turn.images ?? []) {
     addReference(listed, { url, label: "Image from message" });
   }
   const block = referencesBlock(listed);
-  return conversation.with(index, {
+  const attached: ChatMessage = {
     ...turn,
     images: listed.filter(canBeShown).map(({ url }) => url),
-    content: block ? `${turn.content}\n\n${block}` : turn.content,
-  });
+    content: [turn.content, block].filter(Boolean).join("\n\n"),
+  };
+  if (index !== -1) return conversation.with(index, attached);
+  return block ? [...conversation, attached] : conversation;
 }

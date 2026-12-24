@@ -1533,7 +1533,11 @@ export async function buildAndGenerateReply({
     }
 
     // The agent and the generate_image tool read them off that turn.
-    agentConversation = attachReferences(agentConversation, references);
+    agentConversation = attachReferences(
+      agentConversation,
+      references,
+      (message as Message).id,
+    );
 
     // Check if message was deleted before starting expensive agent call
     if (DiscordState.isMessageCancelled((message as Message).id)) {

@@ -17,7 +17,15 @@ import { NO_PING } from "#root/services/discord/ReplyDelivery.ts";
 import { catchUp } from "#root/services/discord/ReplyHistory.ts";
 import { openSteerableTurn } from "#root/services/discord/TurnSteering.ts";
 import type { SteerableTurn } from "#root/services/discord/TurnSteering.ts";
+import { answerWithin } from "#root/utilities/PromiseMemo.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
+
+/**
+ * The longest a turn is waited for once it is up: an answer from less
+ * history costs one person little, a hung request would cost everyone
+ * behind it their answer.
+ */
+const PREPARATION_LIMIT_MS = 30_000;
 
 /** What whoever asked reads when no answer is coming. */
 export const FAILURE_LINE =
@@ -71,6 +79,21 @@ async function cleanUpAfter(
   );
 }
 
+/** Wait for a queued turn's history. Never throws: some is held already. */
+async function finishPreparing(queued: QueuedMessageData): Promise<void> {
+  if (!queued.prepared) return;
+  try {
+    queued.recentMessages = await answerWithin(
+      PREPARATION_LIMIT_MS,
+      queued.prepared,
+    );
+  } catch (error: unknown) {
+    console.warn(
+      `⚠️ [ReplyQueue] Answering ${queued.message.id} from the messages at hand: ${(error as Error).message}`,
+    );
+  }
+}
+
 /**
  * Answer what is queued, one message at a time, until nothing is left. A
  * call while another is draining returns at once: its message is taken by
@@ -102,6 +125,7 @@ export async function drainReplyQueue({
           ? null
           : openSteerableTurn(queued.message);
       try {
+        await finishPreparing(queued);
         catchUp(queued);
         await answer(queued, steering);
       } catch (error: unknown) {

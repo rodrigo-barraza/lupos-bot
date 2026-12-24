@@ -70,7 +70,6 @@ import ButtonRouter from "#root/services/discord/ButtonRouter.ts";
 import DmInboxService from "#root/services/discord/DmInboxService.ts";
 import {
   extractContentFromMessages,
-  prefetchMessageCaptions,
 } from "#root/services/discord/ConversationExtractor.ts";
 import type { ExtractContentOptions } from "#root/services/discord/ConversationExtractor.ts";
 import ChannelSessionCache from "#root/services/discord/ChannelSessionCache.ts";
@@ -83,7 +82,8 @@ import {
 } from "#root/services/discord/PromptBuilder.ts";
 import type { TurnUsage } from "#root/services/discord/PromptBuilder.ts";
 import PrepTimings from "#root/services/discord/PrepTimings.ts";
-import { historyFor } from "#root/services/discord/ReplyHistory.ts";
+import { heldHistory } from "#root/services/discord/ReplyHistory.ts";
+import { prepareReply } from "#root/services/discord/ReplyPreparation.ts";
 import {
   drainReplyQueue,
   reportFailure,
@@ -1475,8 +1475,8 @@ async function recordReplyMetrics(
 
 /**
  * The tail every reply path shares once a message has passed its gates:
- * record it as taken, start typing, fetch its history and queue it on the
- * single global reply queue (draining the queue if nothing else is).
+ * record it as taken, give it its place in the single global reply queue
+ * and prepare its answer there (draining the queue if nothing else is).
  */
 async function acceptAndQueueReply(
   client: Client,
@@ -1488,50 +1488,16 @@ async function acceptAndQueueReply(
   // Every gate passed — this message gets a reply. Recording it here,
   // before the history fetch, closes the window in which an edit made
   // while the reply is still being generated queued a second one.
-  DiscordState.markAcceptedForReply((message as Message).id);
-  const timings = new PrepTimings((message as Message).createdTimestamp);
-
-  // The trigger's own captions start now, alongside the history fetch
-  // (and any wait in the queue), instead of after them.
-  prefetchMessageCaptions(message as Message, localMongo);
-
-  // START TYPING — always restart: an existing entry may hold a dead
-  // interval (sendTyping failures self-clear the timer without deleting
-  // the entry), and restarting a healthy one is harmless.
-  try {
-    const existingTypingInterval =
-      DiscordState.typingIntervals[(message as Message).channel.id];
-    if (existingTypingInterval) {
-      DiscordUtilityService.clearTypingInterval(existingTypingInterval);
-    }
-    DiscordState.typingIntervals[(message as Message).channel.id] =
-      await DiscordUtilityService.startTypingInterval(
-        (message as Message).channel as TextChannel,
-      );
-  } catch (error: unknown) {
-    console.warn(
-      `⚠️ [processMessage] Could not start typing: ${(error as Error).message}`,
-    );
-  }
-
-  // LUPOS CHATTER ROLE — for people talking to him, not for the author
-  // of a message he chose to chime in on. The role PUT and the history
-  // fetch are independent REST calls: they run side by side, and both
-  // have finished before the reply is built (as when they ran in turn).
-  const chatterRoleGiven =
-    replyMode !== "ambient" && message?.guildId === config.GUILD_ID_PRIMARY
-      ? timings.time("role", () => lendChatterRole(message))
-      : null;
-
-  const recentMessages = await timings.time("fetch", () =>
-    historyFor(client, message),
-  );
-  await chatterRoleGiven;
-
-  timings.markEnqueued();
+  DiscordState.markAcceptedForReply(message.id);
+  const timings = new PrepTimings(message.createdTimestamp);
+  const prepared = prepareReply(client, localMongo, message, {
+    replyMode,
+    timings,
+  });
   DiscordState.queuedData.push({
-    message: message as Message,
-    recentMessages,
+    message,
+    recentMessages: heldHistory(message),
+    prepared,
     actionType: actionType || "",
     replyMode,
     timings,
@@ -1541,25 +1507,9 @@ async function acceptAndQueueReply(
     answer: (queued, steering) => replyMessage(queued, localMongo, steering),
     settle: (steering) => requeueUnansweredFolds(client, localMongo, steering),
   });
-}
-
-const CHATTER_ROLE_MS = 60 * 1000;
-
-/** Mark the author as someone talking to him, for a minute. Never throws. */
-async function lendChatterRole({ id, member }: Message): Promise<void> {
-  const roleId = config.ROLE_ID_BOT_CHATTER as string;
-  if (!member) return;
-  try {
-    await DiscordUtilityService.addRoleToMember(member, roleId);
-    setTimeout(
-      () => void DiscordUtilityService.removeRoleFromMember(member, roleId),
-      CHATTER_ROLE_MS,
-    );
-  } catch (error: unknown) {
-    console.warn(
-      `⚠️ [processMessage] No chatter role for ${id}: ${(error as Error).message}`,
-    );
-  }
+  // Another drain may still have it before it. A failure is that one's to
+  // deal with (ReplyQueue).
+  await prepared.catch(() => {});
 }
 
 /**

@@ -39,6 +39,14 @@ function heldMessages(message: Message): Message[] {
   return held.sort((a, b) => (isSnowflakeAfter(a.id, b.id) ? 1 : -1));
 }
 
+/** What this process holds of the messages before this one, and it. */
+export function heldHistory(message: Message): Collection<string, Message> {
+  const held = heldMessages(message)
+    .filter(({ id }) => isSnowflakeAfter(message.id, id))
+    .map((one): [string, Message] => [one.id, one]);
+  return new Collection([...held, [message.id, message]]);
+}
+
 /**
  * The messages before this one, and it. When Discord will not give them,
  * those already in memory do: a short view beats no answer.
@@ -47,26 +55,20 @@ export async function historyFor(
   client: Client,
   message: Message,
 ): Promise<Collection<string, Message>> {
-  let history: Collection<string, Message> | undefined;
   try {
     const fetched = await DiscordUtilityService.fetchMessages(
       client,
       message.channel.id,
       { limit: historyLimitFor(message), before: message.id },
     );
-    history = fetched?.reverse();
+    const history = fetched?.reverse();
+    if (history) return history.set(message.id, message);
   } catch (error: unknown) {
     console.warn(
       `⚠️ [ReplyHistory] Could not fetch the messages before ${message.id}: ${(error as Error).message}`,
     );
   }
-  history ??= new Collection(
-    heldMessages(message)
-      .filter(({ id }) => isSnowflakeAfter(message.id, id))
-      .map((held) => [held.id, held]),
-  );
-  history.set(message.id, message);
-  return history;
+  return heldHistory(message);
 }
 
 /**

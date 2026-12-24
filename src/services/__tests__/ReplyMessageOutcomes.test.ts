@@ -118,7 +118,7 @@ const DiscordState = (await import("../discord/DiscordState.ts")).default;
 const DiscordUtilityService = (await import("../DiscordUtilityService.ts"))
   .default;
 const PrismService = (await import("../PrismService.ts")).default;
-const { extractContentFromMessages } =
+const { extractContentFromMessages, prefetchMessageCaptions } =
   await import("../discord/ConversationExtractor.ts");
 const { buildAndGenerateReply } = await import("../discord/PromptBuilder.ts");
 const { agentTurnRateLimiter } =
@@ -325,6 +325,73 @@ describe("replyMessage — ambient outcomes", () => {
       replyMode: "name",
     });
   });
+});
+
+describe("the reply queue — whose turn it is", () => {
+  const answered = () =>
+    vi
+      .mocked(buildAndGenerateReply)
+      .mock.calls.map(([{ queuedDatum }]) => queuedDatum.message.id);
+  const ask = (message: ReturnType<typeof fakeMessage>) =>
+    processMessage(client, mongoClients, message as never, "CREATE");
+
+  beforeEach(() => {
+    vi.mocked(buildAndGenerateReply).mockResolvedValue(generated() as never);
+  });
+
+  it("answers whoever asked first, though their history takes longer to fetch", async () => {
+    let arrive: (history: unknown) => void = () => {};
+    vi.mocked(DiscordUtilityService.fetchMessages).mockReturnValueOnce(
+      new Promise((resolve) => {
+        arrive = resolve;
+      }) as never,
+    );
+    const [slow, quick] = [fakeMessage(), fakeMessage()];
+    const asked = [ask(slow), ask(quick)];
+    await asked[1];
+    expect(answered()).toEqual([]);
+    const earlier = fakeMessage();
+    arrive({ reverse: () => new Map([[earlier.id, earlier]]) });
+    await Promise.all(asked);
+    expect(answered()).toEqual([slow.id, quick.id]);
+    const [[{ queuedDatum }]] = vi.mocked(buildAndGenerateReply).mock.calls;
+    expect([...queuedDatum.recentMessages.keys()]).toEqual([
+      earlier.id,
+      slow.id,
+    ]);
+  });
+
+  it.each([
+    [
+      "never comes",
+      () =>
+        vi
+          .mocked(DiscordUtilityService.fetchMessages)
+          .mockReturnValueOnce(new Promise(() => {}) as never),
+    ],
+    [
+      "could not even be asked for",
+      () =>
+        vi.mocked(prefetchMessageCaptions).mockImplementationOnce(() => {
+          throw new Error("no captions");
+        }),
+    ],
+  ])(
+    "answers from the messages at hand when the history %s",
+    async (_, goWrong) => {
+      vi.useFakeTimers();
+      try {
+        goWrong();
+        const [stuck, next] = [fakeMessage(), fakeMessage()];
+        void ask(stuck);
+        void ask(next);
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(answered()).toEqual([stuck.id, next.id]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 });
 
 describe("replyMessage — a turn that throws", () => {

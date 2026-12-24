@@ -26,6 +26,9 @@ interface FakeAttachment {
   contentType: string;
 }
 
+const envelope = (id: string) =>
+  `<discord-message id="${id}" author="Alice">\n\ndraw us\n\n</discord-message>`;
+
 let nextId = 1;
 function said({
   attachments = [],
@@ -167,8 +170,9 @@ describe("a picture there is nothing to look at behind", () => {
     const askedBy = said() as never;
     await lookUpReferences(references, {} as never, { askedBy });
     const [turn] = attachReferences(
-      [{ role: "user", content: "draw us", images }],
+      [{ role: "user", content: envelope("1"), images }],
       references,
+      "1",
     );
     return {
       images: turn.images,
@@ -267,11 +271,15 @@ describe("attachReferences", () => {
 
   it("sends exactly the listed pictures, in the listed order", () => {
     const conversation = [
-      { role: "user", content: "earlier", images: ["https://a/old.png"] },
+      { role: "user", content: envelope("1"), images: ["https://a/old.png"] },
       { role: "assistant", content: "ok" },
-      { role: "user", content: "draw us", images: ["https://a/extra.png"] },
+      { role: "user", content: envelope("2"), images: ["https://a/extra.png"] },
     ];
-    const attached = attachReferences(conversation as never, [own, avatar]);
+    const attached = attachReferences(
+      conversation as never,
+      [own, avatar],
+      "2",
+    );
     const turn = attached.at(-1)!;
     expect(turn.images).toEqual([
       "https://a/own.png",
@@ -286,22 +294,42 @@ describe("attachReferences", () => {
     expect(lines[2]).toContain("Image from message");
   });
 
+  it("never puts them on someone else's message", () => {
+    const conversation = [
+      { role: "user", content: envelope("1") },
+      { role: "user", content: envelope("2") },
+    ];
+    const onEarlier = attachReferences(conversation as never, [own], "1");
+    expect(onEarlier.map(({ images }) => images)).toEqual([
+      [own.url],
+      undefined,
+    ]);
+    const missing = attachReferences(conversation as never, [own], "3");
+    expect(missing.slice(0, 2)).toEqual(conversation);
+    expect(missing[2]).toMatchObject({ role: "user", images: [own.url] });
+    expect(numbered(missing[2].content as string)).toHaveLength(1);
+  });
+
   it("leaves the conversation it was given as it was", () => {
     const frozen = Object.freeze({
       role: "user",
-      content: "draw us",
+      content: envelope("1"),
       images: Object.freeze(["https://a/own.png"]),
     });
     const conversation = Object.freeze([frozen]);
-    const attached = attachReferences(conversation as never, [own, avatar]);
+    const attached = attachReferences(
+      conversation as never,
+      [own, avatar],
+      "1",
+    );
     expect(attached[0]).not.toBe(frozen);
-    expect(frozen.content).toBe("draw us");
+    expect(frozen.content).toBe(envelope("1"));
     expect(frozen.images).toEqual(["https://a/own.png"]);
   });
 
   it("changes nothing when there is nothing to list", () => {
     const conversation = [{ role: "user", content: "hi" }];
-    expect(attachReferences(conversation as never, [])).toBe(conversation);
+    expect(attachReferences(conversation as never, [], "1")).toBe(conversation);
   });
 });
 
