@@ -71,20 +71,26 @@ for (const [network, prefix] of [
 }
 
 // Top-level names kept for local networks and for examples, by standard
-// (.arpa holds home.arpa) or by custom. No public site lives under one.
+// (.arpa holds home.arpa) or by custom (routers hand out .lan, .home and
+// .localdomain). No public site lives under one.
 const LOCAL_SUFFIXES = new Set([
   "arpa",
   "corp",
+  "domain",
   "example",
   "home",
+  "homelab",
   "internal",
+  "intra",
   "intranet",
   "invalid",
   "lan",
   "local",
+  "localdomain",
   "localhost",
   "private",
   "test",
+  "workgroup",
 ]);
 
 /** Whether a host name, as the URL parser spells it, is a local one. */
