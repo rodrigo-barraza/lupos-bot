@@ -33,16 +33,37 @@ export interface GenerateTextParams {
   traceId?: string;
 }
 
-/**
- * One parsed SSE event from Prism's /agent stream (`data: {json}` frames).
- * Field population depends on `type` — see prism-service SseUtilities.
- */
 /** Prism's done-event `promptCache` (prism ModelProfiles.promptCacheWindow). */
 export interface PromptCacheWindow {
   lifeSeconds: number;
   expiresAt: string;
 }
 
+/** Prism's done-event `usage`: the turn's token counts, all passes together. */
+export interface AgentUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  [count: string]: unknown;
+}
+
+/** A picture an agent turn made. */
+export interface AgentImage {
+  data?: string;
+  mimeType?: string;
+  minioRef?: string | null;
+  /** The finished tool call the picture came from (streamed turns only). */
+  madeBy?: {
+    name?: string;
+    args?: Record<string, unknown>;
+    result?: unknown;
+    status?: string;
+  };
+}
+
+/**
+ * One parsed SSE event from Prism's /agent stream (`data: {json}` frames).
+ * Field population depends on `type` — see prism-service SseUtilities.
+ */
 export interface PrismSseEvent {
   type: string;
   content?: string;
@@ -59,6 +80,9 @@ export interface PrismSseEvent {
    * served it, and until when (ISO) — the channel session lives that long.
    */
   promptCache?: PromptCacheWindow;
+  /** done: the turn's token counts and its cost in dollars. */
+  usage?: AgentUsage | null;
+  estimatedCost?: number | null;
   tool?: {
     name?: string;
     args?: Record<string, unknown>;
