@@ -54,7 +54,6 @@ const DiscordState = {
   }[],
   // Bounded maps for reaction tracking — prevents memory leaks from
   // accumulating reaction data for every message ever reacted to.
-  allUniqueUsers: new BoundedMap<string, Set<string>>(2000, 4 * 60 * 60 * 1000),
   reactionMessages: new BoundedMap<string, string>(2000, 4 * 60 * 60 * 1000),
 
   // ─── Typing Indicators ───────────────────────────────────────

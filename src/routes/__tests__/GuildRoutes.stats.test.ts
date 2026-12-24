@@ -190,8 +190,7 @@ async function get(path: string) {
   const response = await fetch(`${baseUrl}${path}`);
   return {
     status: response.status,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    body: (await response.json()) as any,
+    body: await response.json(),
   };
 }
 

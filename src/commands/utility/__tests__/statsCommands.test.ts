@@ -274,12 +274,11 @@ describe("/wordcloud", () => {
     expect((await run("wordcloud")).content).toContain("apple ×1, banana ×1");
   });
 
-  it("does not draw letters the font lacks, but names them", async () => {
-    say("天気 天気 pizza");
-    expect((await run("wordcloud")).content).toContain("天気 ×2, pizza ×1");
+  it("draws words in any script, with a font that has their letters", async () => {
     say(MANY, "天気 天気");
     await run("wordcloud");
-    expect(draw.mock.calls[0][0]).not.toContain("天気");
+    expect(draw.mock.calls[0][0]).toContain("天気");
+    expect(draw.mock.calls[0][0]).toContain("Noto Sans CJK");
   });
 
   it("says when there is nothing", async () => {

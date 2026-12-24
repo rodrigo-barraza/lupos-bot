@@ -22,13 +22,11 @@ const LARGEST_WORD = 100;
 /** Fewer different words than this are named in text, not drawn. */
 const MIN_PICTURE_WORDS = 10;
 
-// The font the container has (Dockerfile: fonts-liberation), then the ones
-// of the same widths elsewhere. Words are measured and drawn with it, or
-// they would overlap.
-const FONT = "'Liberation Sans', Arial, sans-serif";
-/** The scripts that font has letters for; others would be drawn as boxes. */
-const DRAWABLE =
-  /^[\p{sc=Latin}\p{sc=Greek}\p{sc=Cyrillic}\p{sc=Hebrew}\p{M}0-9'-]+$/u;
+// The fonts the container has (Dockerfile: fonts-liberation, and fonts-noto
+// for the scripts it lacks), then the ones of the same widths elsewhere.
+// Words are measured and drawn with them, or they would overlap.
+const FONT =
+  "'Liberation Sans', 'Noto Sans', 'Noto Sans CJK JP', Arial, sans-serif";
 
 export default {
   data: addTimePeriodOptions(
@@ -95,11 +93,10 @@ export default {
       return;
     }
 
-    const drawable = words.filter((word) => DRAWABLE.test(word.text));
     const picture =
-      drawable.length < MIN_PICTURE_WORDS
+      words.length < MIN_PICTURE_WORDS
         ? null
-        : await tryRenderHtmlToPng(generateWordCloudHTML(sizeWords(drawable)), {
+        : await tryRenderHtmlToPng(generateWordCloudHTML(sizeWords(words)), {
             width: WIDTH,
             height: HEIGHT,
             drawnSelector: "#wordcloud text",
