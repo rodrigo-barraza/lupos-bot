@@ -7,7 +7,7 @@
 
 import { ActivityType } from "discord.js";
 import type { Client } from "discord.js";
-import type { Db } from "mongodb";
+import type { Collection, Db } from "mongodb";
 import config from "#root/config.ts";
 import { presenceVisible } from "#root/services/discord/PresenceVisibility.ts";
 
@@ -20,19 +20,40 @@ export interface PresencePanels {
   activeStreamers: string[];
 }
 
+const STARTED = { starts: { $gt: 0 } };
+
+let ranking: Promise<unknown> | null = null;
+
+/**
+ * Tens of thousands of games have a name here, and few were ever started
+ * since that is counted: the index holds those alone. Reading does not wait
+ * for it.
+ */
+function ensureRanking(games: Collection): void {
+  ranking ??= games
+    .createIndex(
+      { starts: -1, startsSince: 1 },
+      { partialFilterExpression: STARTED },
+    )
+    .catch(() => {
+      // The next read tries again.
+      ranking = null;
+    });
+}
+
 async function readTopGames(
   db: Db,
 ): Promise<Pick<PresencePanels, "topGames" | "topGamesSince">> {
   const collection = db.collection("GameActivity");
-  const started = { starts: { $gt: 0 } };
+  ensureRanking(collection);
   const first = { _id: null, since: { $min: "$startsSince" } };
   const [games, [counted]] = await Promise.all([
     collection
-      .find(started, { projection: { _id: 0, name: 1, starts: 1 } })
+      .find(STARTED, { projection: { _id: 0, name: 1, starts: 1 } })
       .sort({ starts: -1 })
       .limit(10)
       .toArray(),
-    collection.aggregate([{ $match: started }, { $group: first }]).toArray(),
+    collection.aggregate([{ $match: STARTED }, { $group: first }]).toArray(),
   ]);
   return {
     topGames: games.map((game) => ({

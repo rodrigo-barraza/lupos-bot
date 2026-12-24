@@ -26,6 +26,7 @@ interface Game {
 
 const games = new Map<string, Game>();
 const gameActivity = {
+  createIndex: vi.fn(async (_keys: object, _options: object) => ""),
   updateOne: async (
     { name }: { name: string },
     update: { $inc: { starts: number }; $min: { startsSince: Date } },
@@ -219,6 +220,24 @@ describe("readPresencePanels", () => {
       ],
       topGamesSince: day(3),
     });
+  });
+
+  it("ranks them from an index that holds no other game", async () => {
+    gameActivity.createIndex.mockClear();
+    vi.resetModules();
+    const { readPresencePanels } = await import("../PresencePanels.ts");
+    const readAgain = () =>
+      readPresencePanels(clientSeeing(GRANTED), db as unknown as Db);
+    gameActivity.createIndex.mockRejectedValueOnce(new Error("no primary"));
+    await readAgain();
+    await readAgain();
+    await readAgain();
+    const { calls } = gameActivity.createIndex.mock;
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toEqual([
+      { starts: -1, startsSince: 1 },
+      { partialFilterExpression: { starts: { $gt: 0 } } },
+    ]);
   });
 
   it("has no date before the first game was started", async () => {

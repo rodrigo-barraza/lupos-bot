@@ -43,6 +43,7 @@ const queries: { collection: string; match: Row }[] = [];
 const counts = { archived: 0, deleted: 0 };
 const db = {
   collection: (collection: string) => ({
+    createIndex: async () => "",
     aggregate: (pipeline: Row[]) => {
       queries.push({ collection, match: pipeline[0].$match as Row });
       const since = rows[collection]?.[0]?.startsSince;
