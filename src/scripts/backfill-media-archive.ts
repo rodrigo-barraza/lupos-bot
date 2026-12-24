@@ -28,6 +28,11 @@ for (const [key, value] of Object.entries(secrets)) {
 
 // Now import config (relies on process.env being populated)
 import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
+import {
+  BodyTooLargeError,
+  guardedFetch,
+  readCapped,
+} from "#root/utilities/GuardedFetch.ts";
 const { default: MinioWrapper } = await import("../wrappers/MinioWrapper.ts");
 
 // ─── CLI args ───────────────────────────────────────────────────
@@ -115,17 +120,12 @@ async function archiveUrl(url: string, mediaHashesCol: MongoCollection): Promise
   stats.urlsProcessed++;
 
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-
-    let response: Response;
-    try {
-      response = await fetch(url, { signal: controller.signal });
-    } finally {
-      clearTimeout(timer);
-    }
+    const response = await guardedFetch(url, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
 
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       if (response.status === 403 || response.status === 404) {
         stats.urlsExpired++;
         return { status: "expired", statusCode: response.status };
@@ -135,14 +135,8 @@ async function archiveUrl(url: string, mediaHashesCol: MongoCollection): Promise
     }
 
     const contentType = response.headers.get("content-type") || "application/octet-stream";
-    const bytes = await response.bytes();
-    const buffer = Buffer.from(bytes);
-
+    const buffer = await readCapped(response, MAX_FILE_SIZE_BYTES);
     if (buffer.length === 0) return null;
-    if (buffer.length > MAX_FILE_SIZE_BYTES) {
-      console.log(`  ⏭️  Skipped (${(buffer.length / 1024 / 1024).toFixed(1)}MB): ${url.substring(0, 80)}`);
-      return null;
-    }
 
     const hash = crypto.createHash("sha256").update(buffer).digest("hex");
     const ext = inferExtension(contentType, url);
@@ -206,6 +200,10 @@ async function archiveUrl(url: string, mediaHashesCol: MongoCollection): Promise
     stats.bytesStored += buffer.length;
     return archiveRef;
   } catch (error: unknown) {
+    if (error instanceof BodyTooLargeError) {
+      console.log(`  ⏭️  Skipped, ${error.message}: ${url.substring(0, 80)}`);
+      return null;
+    }
     stats.urlsFailed++;
     console.warn(`  ❌ ${(error as Error).message}: ${url.substring(0, 80)}`);
     return null;
