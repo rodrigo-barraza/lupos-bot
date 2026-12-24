@@ -131,14 +131,20 @@ function listen(client: Client) {
   });
 
   // Ready again means a session started over, and Discord does not repeat
-  // what happened in between.
+  // what happened in between. One that comes while the last is looked into
+  // is looked into after it, for its lists are older.
   let looking = false;
+  let lookAgain = false;
   client.on(Events.ShardReady, () => {
+    lookAgain = true;
     if (looking) return;
     looking = true;
-    void runEventHandler("missedThreadDeletions", () =>
-      settleMissedDeletions(client),
-    ).finally(() => (looking = false));
+    void runEventHandler("missedThreadDeletions", async () => {
+      while (lookAgain) {
+        lookAgain = false;
+        await settleMissedDeletions(client);
+      }
+    }).finally(() => (looking = false));
   });
 }
 

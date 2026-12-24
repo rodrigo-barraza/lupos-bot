@@ -179,6 +179,21 @@ describe("after the bot was away", () => {
     expect(order).toEqual([wait, "/channels/22", wait, "/channels/23"]);
   });
 
+  it("looks once more when the bot was away again meanwhile", async () => {
+    archived("22");
+    archived("23");
+    fakes.archivableChannels
+      .mockResolvedValueOnce(new Map([["23", {}]]))
+      .mockResolvedValue(new Map());
+    get.mockImplementationOnce(async () => {
+      client.emit(Events.ShardReady, 0);
+      throw refusal(UnknownChannel);
+    });
+    await comesBack();
+    expect(get.mock.calls).toEqual([["/channels/22"], ["/channels/23"]]);
+    expect(await readDeletedThreadIds(GUILD_ID)).toEqual(["22", "23"]);
+  });
+
   it("asks nothing about a server that is down", async () => {
     archived("22");
     guild.available = false;
