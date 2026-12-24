@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { giveBackCooldown, startCooldown } from "../CommandCooldowns.ts";
 
 const NOW = Date.parse("2026-01-02T03:04:05Z");
-const use = (commandName: string, id: string) => ({ commandName, user: { id } });
+const use = (commandName: string, id: string) => ({
+  commandName,
+  user: { id },
+});
 
 beforeEach(() => vi.useFakeTimers({ now: NOW }));
 afterEach(() => vi.useRealTimers());
