@@ -34,11 +34,11 @@ const {
   default: ArchiveCatchUp,
   FIRST_LOOKBACK_MS,
   LATE_ROUND_DELAY_MS,
-  MAX_LOOKBACK_MS,
   moveMark,
   OVERLAP_MS,
   QUICK_ROUNDS,
   ROUND_DELAY_MS,
+  STRETCH_MS,
 } = await import("../ArchiveCatchUp.ts");
 
 const scrape = vi.spyOn(MessageArchive, "fetchAndSaveAllServerMessages");
@@ -49,15 +49,18 @@ const DAY = 24 * 60 * MINUTE;
 const CLEAN = { totalMessagesSaved: 3, totalErrors: 0, retryableErrors: 0 };
 const FAILED = { ...CLEAN, totalErrors: 1, retryableErrors: 1 };
 
+const idAt = (ms: number) => SnowflakeUtil.generate({ timestamp: ms });
+
 function channel(id: string, lastMessageMs: number | null) {
   return {
     id,
     type: ChannelType.GuildVoice,
+    client: { user: {} },
     isTextBased: () => true,
-    lastMessageId:
-      lastMessageMs === null
-        ? null
-        : SnowflakeUtil.generate({ timestamp: lastMessageMs }).toString(),
+    isThread: () => false,
+    isVoiceBased: () => true,
+    permissionsFor: () => ({ has: () => true }),
+    lastMessageId: lastMessageMs === null ? null : String(idAt(lastMessageMs)),
   };
 }
 
@@ -76,8 +79,9 @@ function clientWith(channels: FakeChannel[], guildFields = {}) {
     },
     ...guildFields,
   };
-  const handlers: Record<string, () => void> = {};
+  const handlers: Record<string, (...args: unknown[]) => void> = {};
   const client = {
+    user: { id: "bot" },
     guilds: { cache: new Map([["guild", guild]]) },
     on: (event: string, handler: () => void) => (handlers[event] = handler),
   };
@@ -158,27 +162,60 @@ describe("catchUp", () => {
     expect(readChannels(0)).toEqual(["thread"]);
   });
 
-  it("reads a bounded stretch, and names the span it leaves out", async () => {
-    const { client } = clientWith([channel("general", NOW)]);
-    await catchUp(client, fakeArchive().mongo);
-    expect(readBackTo(0)).toBe(NOW - FIRST_LOOKBACK_MS);
-    expect(console.warn).toHaveBeenCalledWith(
-      expect.stringContaining("nothing said before 2026-05-31T12:00:00.000Z"),
-    );
+  it("reads back to a mark of any age, stretch by stretch without a gap", async () => {
+    const archive = archiveMarkedAt(NOW - 90 * DAY);
+    const old = String(idAt(NOW - 200 * DAY));
+    const recent = String(idAt(NOW - 2 * DAY));
+    const { client } = clientWith([channel(old, NOW), channel(recent, NOW)]);
+    await catchUp(client, archive.mongo);
 
-    await catchUp(client, archiveMarkedAt(NOW - 90 * DAY).mongo);
-    expect(readBackTo(1)).toBe(NOW - MAX_LOOKBACK_MS);
-    expect(console.error).toHaveBeenCalledWith(
-      expect.stringContaining(
-        "from 2026-03-03T11:55:00.000Z to 2026-05-25T12:00:00.000Z",
-      ),
-    );
+    const calls = scrape.mock.calls.map((_, call) => call);
+    expect(calls).toHaveLength(91);
+    expect(readBackTo(0)).toBe(NOW - 90 * DAY - OVERLAP_MS);
+    for (const call of calls.slice(1)) {
+      const [{ channelId, lastMessageId }] =
+        optionsOf(call - 1).resumePoints ?? [];
+      // Where one stretch is entered from above, the next one ends below.
+      expect(channelId).toBe(old);
+      expect(SnowflakeUtil.timestampFrom(lastMessageId)).toBe(readBackTo(call));
+    }
+    // The last one is open to what this clock does not know of yet.
+    expect(optionsOf(90).resumePoints).toBeNull();
+    // Nothing is looked for in a channel before it existed.
+    expect(readChannels(87)).toEqual([old]);
+    expect(readChannels(90)).toEqual([old, recent]);
+    expect(markedAt(archive)).toEqual(new Date(NOW));
+  });
+
+  it("begins a day before the newest archived message when there is no mark", async () => {
+    const archive = fakeArchive();
+    archive
+      .docs("Messages")
+      .push(
+        { id: "1", guildId: "a", createdTimestamp: NOW - 12 * DAY },
+        { id: "2", guildId: "b", createdTimestamp: NOW - 10 * DAY },
+        { id: "3", guildId: "b", createdTimestamp: NOW - 11 * DAY },
+      );
+    await ArchiveCatchUp.prepare(archive.mongo);
+    // From the login on a live message is the newest.
+    archive
+      .docs("Messages")
+      .push({ id: "4", guildId: "a", createdTimestamp: NOW });
+    const { client } = clientWith([channel(String(idAt(0)), NOW)]);
+    await catchUp(client, archive.mongo);
+    expect(readBackTo(0)).toBe(NOW - 10 * DAY - FIRST_LOOKBACK_MS - OVERLAP_MS);
+  });
+
+  it("begins a day before now in an empty archive", async () => {
+    const { client } = clientWith([channel(String(idAt(0)), NOW)]);
+    await catchUp(client, fakeArchive().mongo);
+    expect(readBackTo(0)).toBe(NOW - FIRST_LOOKBACK_MS - OVERLAP_MS);
   });
 });
 
 describe("a catch-up that fails", () => {
   it("goes on from the same moment without end, and the mark stands still", async () => {
-    const archive = fakeArchive();
+    const archive = archiveMarkedAt(NOW - 60 * MINUTE);
     const { client } = clientWith([channel("general", NOW)]);
     scrape.mockResolvedValue(FAILED as never);
     const done = catchUp(client, archive.mongo);
@@ -187,24 +224,54 @@ describe("a catch-up that fails", () => {
     await vi.advanceTimersByTimeAsync(20 * LATE_ROUND_DELAY_MS);
     expect(scrape).toHaveBeenCalledTimes(QUICK_ROUNDS + 20);
     await moveMark(client, archive.mongo);
-    expect(markedAt(archive)).toBeUndefined();
+    expect(markedAt(archive)).toEqual(new Date(NOW - 60 * MINUTE));
 
     scrape.mockRejectedValueOnce(new Error("no connection"));
     scrape.mockResolvedValue(CLEAN as never);
     await vi.advanceTimersByTimeAsync(2 * LATE_ROUND_DELAY_MS);
     await done;
     expect(readBackTo(scrape.mock.calls.length - 1)).toBe(
-      NOW - FIRST_LOOKBACK_MS,
+      NOW - 60 * MINUTE - OVERLAP_MS,
     );
     await moveMark(client, archive.mongo);
     expect(markedAt(archive)).toEqual(new Date());
+  });
+
+  it("costs the stretch it failed in, not the ones before it", async () => {
+    const archive = archiveMarkedAt(NOW - 5 * DAY);
+    const { client } = clientWith([channel(String(idAt(0)), NOW)]);
+    scrape
+      .mockResolvedValueOnce(CLEAN as never)
+      .mockResolvedValueOnce(CLEAN as never)
+      .mockResolvedValueOnce(FAILED as never);
+    const done = catchUp(client, archive.mongo);
+    await vi.advanceTimersByTimeAsync(0);
+    const reached = NOW - 5 * DAY - OVERLAP_MS + 2 * STRETCH_MS;
+    expect(scrape).toHaveBeenCalledTimes(3);
+    expect(markedAt(archive)).toEqual(new Date(reached));
+    await vi.advanceTimersByTimeAsync(ROUND_DELAY_MS);
+    await done;
+    expect(readBackTo(3)).toBe(reached - OVERLAP_MS);
+  });
+
+  it("is one after which a deletion still waits to be marked", async () => {
+    const archive = archiveMarkedAt(NOW - 60 * MINUTE);
+    const { client } = clientWith([channel("general", NOW)]);
+    writes.kept = 1;
+    const done = catchUp(client, archive.mongo);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(markedAt(archive)).toEqual(new Date(NOW - 60 * MINUTE));
+    writes.kept = 0;
+    await vi.advanceTimersByTimeAsync(ROUND_DELAY_MS);
+    await done;
+    expect(markedAt(archive)).toEqual(new Date(NOW + ROUND_DELAY_MS));
   });
 
   it("is one that could not list the threads, or whose server is down", async () => {
     const { client, guild } = clientWith([channel("general", NOW)], {
       available: false,
     });
-    const done = catchUp(client, archiveMarkedAt(NOW - DAY).mongo);
+    const done = catchUp(client, archiveMarkedAt(NOW - 60 * MINUTE).mongo);
     await vi.advanceTimersByTimeAsync(0);
     expect(scrape).not.toHaveBeenCalled();
 
@@ -223,7 +290,7 @@ describe("a catch-up that fails", () => {
       Object.assign(new Error("Missing Access"), { status: 403 }),
     );
     scrape.mockResolvedValue({ ...FAILED, retryableErrors: 0 } as never);
-    await catchUp(client, archiveMarkedAt(NOW - DAY).mongo);
+    await catchUp(client, archiveMarkedAt(NOW - 60 * MINUTE).mongo);
     expect(scrape).toHaveBeenCalledTimes(1);
   });
 });
@@ -272,7 +339,7 @@ describe("moveMark", () => {
 
 describe("start", () => {
   it("catches up at boot and on every session that starts over", async () => {
-    const archive = archiveMarkedAt(NOW - DAY);
+    const archive = archiveMarkedAt(NOW - 60 * MINUTE);
     const { client, handlers } = clientWith([channel("general", NOW)]);
     await ArchiveCatchUp.start(client, archive.mongo);
     expect(scrape).toHaveBeenCalledTimes(1);
@@ -284,8 +351,34 @@ describe("start", () => {
     expect(readBackTo(1)).toBe(NOW + MINUTE - OVERLAP_MS);
   });
 
+  it("looks for closed channels whenever something may have closed one", async () => {
+    const archive = archiveMarkedAt(NOW - 60 * MINUTE);
+    const events = [
+      "channelUpdate",
+      "roleUpdate",
+      "roleDelete",
+      "guildMemberUpdate",
+    ];
+    const closable = events.map((id) => ({
+      ...channel(id, NOW),
+      isOpen: true,
+      permissionsFor() {
+        return { has: () => this.isOpen };
+      },
+    }));
+    const { client, handlers } = clientWith(closable);
+    await ArchiveCatchUp.start(client, archive.mongo);
+    for (const [index, event] of events.entries()) {
+      closable[index].isOpen = false;
+      handlers[event]({}, { id: "somebody" });
+      handlers[event]({}, { id: "bot" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(archive.docs("BotState")[0].closedSince).toHaveProperty(event);
+    }
+  });
+
   it("ensures the unique message id first, and goes on without it", async () => {
-    const archive = archiveMarkedAt(NOW - DAY);
+    const archive = archiveMarkedAt(NOW - 60 * MINUTE);
     const { createIndex } = archive.collection("Messages");
     let scrapedBefore = -1;
     createIndex.mockImplementationOnce(async () => {

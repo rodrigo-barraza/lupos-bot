@@ -74,7 +74,7 @@ vi.mock("#root/services/DiscordUtilityService.ts", () => ({
 }));
 
 vi.mock("#root/services/discord/ArchiveCatchUp.ts", () => ({
-  default: { start: jobs.archive },
+  default: { prepare: step("first archive mark"), start: jobs.archive },
 }));
 vi.mock("#root/services/discord/RolePicker.ts", () => ({
   generateRolesEmbedMessage: jobs.roles,
@@ -132,6 +132,8 @@ describe("initializeBotLupos", () => {
       "create client",
       "mongo",
       "settings",
+      // Before any live message can be the newest archived one.
+      "first archive mark",
       "listen for ready",
       "login",
     ]);

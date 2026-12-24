@@ -2115,6 +2115,7 @@ const DiscordService = {
     const localMongo = mongo;
     // Moderation lists live in Mongo (seeded from env on first boot)
     await BotSettingsService.initialize();
+    if (mode !== "messages") await ArchiveCatchUp.prepare(mongo);
     DiscordUtilityService.onEventClientReady(
       luposClient,
       { mongo, localMongo },
