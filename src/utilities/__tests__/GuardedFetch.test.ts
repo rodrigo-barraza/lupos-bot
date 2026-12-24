@@ -113,20 +113,30 @@ describe("guardedFetch", () => {
     expect(requests).toEqual([]);
   });
 
+  it.each(["localdomain", "domain", "homelab", "intra", "workgroup"])(
+    "refuses a name under .%s, which routers and home networks hand out",
+    async (suffix) => {
+      vi.mocked(lookup).mockClear();
+      const url = `http://files.${suffix}:9000/a.png`;
+      expect(await isPublicUrl(url)).toBe(false);
+      await expect(guardedFetch(url, soon())).rejects.toBeInstanceOf(
+        RefusedUrlError,
+      );
+      expect(lookup).not.toHaveBeenCalled();
+    },
+  );
+
   it("refuses a name that is local by definition, whatever it would lead to", async () => {
     vi.mocked(lookup).mockClear();
     const reserved =
       "local localhost internal intranet lan home corp private test invalid example";
-    const fromRouters = "localdomain domain homelab intra workgroup";
     for (const host of [
       "nas",
       "nas.",
       "files.home.arpa",
       "Files.Home.ARPA.",
       "1.86.168.192.in-addr.arpa",
-      ...`${reserved} ${fromRouters}`
-        .split(" ")
-        .flatMap((name) => [name, `nas.${name}`]),
+      ...reserved.split(" ").flatMap((name) => [name, `nas.${name}`]),
     ]) {
       const url = `http://${host}:9000/a.png`;
       expect(await isPublicUrl(url), host).toBe(false);
