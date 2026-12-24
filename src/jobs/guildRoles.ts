@@ -123,7 +123,8 @@ export async function changeRole(
 export class RoleHolders {
   readonly roleId: string;
   private readonly known = new Set<string>();
-  private isListed = false;
+  /** Whether the member list was read. Until then only some are known. */
+  isListed = false;
   private listAgainAt = 0;
   private isWatching = false;
 
