@@ -3,18 +3,19 @@
 // ============================================================
 // When a message accumulates enough unique reactors, it gets
 // posted (or updated) as an embed in the #highlights channel —
-// if everyone could read it where it was written. HighlightCard
-// counts the reactions and lays the post out.
+// if it may be repeated outside the channel it was written in.
+// HighlightCard counts the reactions and lays the post out,
+// HighlightPosts remembers it. A card follows its message: reactions
+// taken back, and the deletion of what it shows or quotes.
 // ============================================================
 
-import type { Client, MessageReaction, PartialMessageReaction, User, PartialUser, TextChannel, Message, PartialMessage, EmbedBuilder } from "discord.js";
+import { DiscordAPIError, Events, GatewayDispatchEvents, RESTJSONErrorCodes } from "discord.js";
+import type { Client, EmbedBuilder, GatewayDispatchPayload, MessageReaction, PartialMessageReaction, User, PartialUser, TextChannel, Message, PartialMessage } from "discord.js";
 import type { MongoClient } from "mongodb";
-import { DiscordAPIError, RESTJSONErrorCodes } from "discord.js";
 import config from "#root/config.ts";
 import utilities from "#root/utilities.ts";
-import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
+import DiscordUtilityService, { runEventHandler } from "#root/services/DiscordUtilityService.ts";
 import ScraperService from "#root/services/ScraperService.ts";
-import DiscordState from "#root/services/discord/DiscordState.ts";
 import { mayBeRepeated } from "#root/services/discord/ChannelVisibility.ts";
 import {
   buildHighlightEmbeds,
@@ -22,225 +23,248 @@ import {
   tallyReactions,
 } from "#root/services/discord/HighlightCard.ts";
 import type { ReactionTally } from "#root/services/discord/HighlightCard.ts";
+import {
+  ensureHighlightIndexes,
+  findHighlight,
+  findHighlightsAbout,
+  forgetHighlight,
+  saveHighlight,
+} from "#root/services/discord/HighlightPosts.ts";
+import type { DeletedKind, HighlightPost } from "#root/services/discord/HighlightPosts.ts";
 import EventReactJob from "#root/jobs/event-driven/ReactJob.ts";
 import LogFormatter from "#root/formatters/LogFormatter.ts";
 import MongoService from "#root/services/MongoService.ts";
 import ActivityGold from "#root/commands/utility/gold/activityGold.ts";
-
-interface QueuedReaction {
-  reaction: MessageReaction | PartialMessageReaction;
-  user: User | PartialUser;
-  /** The reaction was taken back: only a highlight already posted changes. */
-  removed?: boolean;
-}
+import BoundedMap from "#root/utilities/BoundedMap.ts";
 
 /** Different people whose reactions make a message a highlight. */
 const REACTORS_FOR_HIGHLIGHT = 5;
 
-interface HighlightPostDocument {
-  messageId: string;
-  highlightMessageId: string;
-  guildId: string;
-  channelId: string;
-  createdAt: Date;
+/**
+ * Messages and threads deleted lately. discord.js still holds the text of
+ * one while its card waits in line; nothing here may be posted any more.
+ */
+const deletedLately = new BoundedMap<string, true>(5000, 60 * 60 * 1000);
+
+function isDeleted(message: Message): boolean {
+  return deletedLately.has(message.id) || deletedLately.has(message.channelId);
 }
 
-const HIGHLIGHT_POSTS_COLLECTION = "HighlightPosts";
+let line: Promise<void> = Promise.resolve();
 
-/**
- * Look up the highlight-channel message already posted for a source
- * message. The in-memory map only survives 4 hours (BoundedMap TTL) and
- * dies on restart, so Mongo is the durable source of truth — without it
- * a late reaction re-posts the highlight instead of editing it.
- */
-async function findExistingHighlightId(messageId: string): Promise<string | null> {
-  const cached = DiscordState.reactionMessages.get(messageId);
-  if (cached) return cached;
-  try {
-    const doc = await MongoService.getDb("local")
-      .collection<HighlightPostDocument>(HIGHLIGHT_POSTS_COLLECTION)
-      .findOne({ messageId });
-    return doc?.highlightMessageId ?? null;
-  } catch (lookupErr: unknown) {
-    console.warn(
-      `[ReactionHighlights] Highlight lookup failed for ${messageId}: ${(lookupErr as Error).message}`,
-    );
-    return null;
-  }
+/** Works on cards one at a time, in the order of the events. */
+function inLine(work: () => Promise<void>): Promise<void> {
+  line = line.then(work).catch((error: unknown) => {
+    const code = error instanceof DiscordAPIError ? error.code : "N/A";
+    console.error(`[ReactionHighlights] Queue item failed (code ${code}): ${(error as Error).message}`);
+  });
+  return line;
 }
 
-/**
- * Persist the source-message → highlight-message mapping so dedup
- * survives restarts and in-memory TTL eviction.
- */
-async function saveHighlightPost(doc: HighlightPostDocument): Promise<void> {
-  try {
-    await MongoService.getDb("local")
-      .collection<HighlightPostDocument>(HIGHLIGHT_POSTS_COLLECTION)
-      .updateOne(
-        { messageId: doc.messageId },
-        { $set: doc },
-        { upsert: true },
-      );
-  } catch (saveErr: unknown) {
-    console.warn(
-      `[ReactionHighlights] Highlight save failed for ${doc.messageId}: ${(saveErr as Error).message}`,
-    );
-  }
+/** Whether Discord answered that the message, or its channel, is gone. */
+function isGone(error: unknown): boolean {
+  return (
+    error instanceof DiscordAPIError &&
+    (error.code === RESTJSONErrorCodes.UnknownMessage || error.code === RESTJSONErrorCodes.UnknownChannel)
+  );
 }
 
 /**
  * Whether a message may be shown in #highlights: not from that channel
- * itself or the NSFW one, nor from a channel not everyone can read.
+ * itself, nor a notice Discord wrote ("X joined"), nor from a channel
+ * whose messages may not be repeated. Bots' messages may: members enjoy
+ * highlighting what Lupos answers.
  */
 function isHighlightable(message: Message | PartialMessage): boolean {
   return (
     message.channelId !== config.CHANNEL_ID_HIGHLIGHTS &&
-    message.channelId !== config.CHANNEL_ID_BOOTY_BAE &&
+    !message.system &&
     mayBeRepeated(message.channel)
   );
-}
-
-/** The whole message a reaction is on, or null when it cannot be fetched. */
-async function fetchReactedMessage(
-  reaction: MessageReaction | PartialMessageReaction,
-): Promise<Message | null> {
-  try {
-    if (reaction.partial) await reaction.fetch();
-    if (reaction.message.partial) await reaction.message.fetch();
-    return reaction.message as Message;
-  } catch (error: unknown) {
-    console.error("Error fetching partial reaction:", error);
-    return null;
-  }
 }
 
 /** The reactions as they stand, or null when the message is gone. */
 async function readTally(message: Message): Promise<ReactionTally | null> {
   try {
     return await tallyReactions(message);
-  } catch (fetchErr: unknown) {
+  } catch (error: unknown) {
     // Message was deleted between the reaction event and this fetch — non-critical
-    if (fetchErr instanceof DiscordAPIError && (fetchErr.code === RESTJSONErrorCodes.UnknownMessage || fetchErr.code === RESTJSONErrorCodes.UnknownChannel)) {
-      console.warn(`[ReactionHighlights] Skipping deleted message ${message.id} (code ${fetchErr.code})`);
-      return null;
-    }
-    throw fetchErr;
+    if (!isGone(error)) throw error;
+    console.warn(`[ReactionHighlights] Skipping deleted message ${message.id}`);
+    return null;
   }
 }
 
 /** The animation a Tenor link in the text shows, or null. */
 async function findTenorImage(content: string): Promise<string | null> {
-  const url = content.match(/https:\/\/tenor\.com\/view\/\S*/)?.[0];
+  const open = content.replace(/\|\|[\s\S]*?\|\|/g, "");
+  const url = open.match(/https:\/\/tenor\.com\/view\/\S*/)?.[0];
   if (!url) return null;
   const tenorImage = await ScraperService.scrapeTenor(url).catch(() => null);
   return tenorImage?.image ?? null;
 }
 
-/**
- * Edits the highlight already posted for this message. Posts one when there
- * is none, or it was deleted from the channel, and `mayPost`.
- */
-async function publishHighlight(
-  client: Client,
-  message: Message,
-  embeds: EmbedBuilder[],
-  { existingMessageId, mayPost }: { existingMessageId: string | null; mayPost: boolean },
-) {
-  const targetChannel = DiscordUtilityService.getChannelById(
+function highlightsChannel(client: Client): TextChannel {
+  return DiscordUtilityService.getChannelById(
     client,
     config.CHANNEL_ID_HIGHLIGHTS!,
   ) as TextChannel;
-
-  if (existingMessageId) {
-    try {
-      const highlight = await targetChannel.messages.fetch(existingMessageId);
-      await highlight.edit({ embeds });
-      DiscordState.reactionMessages.set(message.id, existingMessageId);
-      return;
-    } catch (fetchErr: unknown) {
-      // Highlight message was deleted from the channel — fall through
-      // and post a fresh one. Anything else is a real failure.
-      if (!(fetchErr instanceof DiscordAPIError) || fetchErr.code !== RESTJSONErrorCodes.UnknownMessage) {
-        throw fetchErr;
-      }
-    }
-  }
-  if (!mayPost) return;
-
-  const highlight = await targetChannel.send({ embeds });
-  DiscordState.reactionMessages.set(message.id, highlight.id);
-  await saveHighlightPost({
-    messageId: message.id,
-    highlightMessageId: highlight.id,
-    guildId: message.guild!.id,
-    channelId: message.channelId,
-    createdAt: new Date(),
-  });
-  // First time this message reaches #highlights — silent author bonus.
-  if (!existingMessageId) void ActivityGold.grantHighlightBonus(message);
 }
 
 /**
- * Process a single reaction event — count the people who reacted,
- * post/update the highlight if there are enough of them.
+ * Edits the card there is. False when a moderator deleted it from the
+ * channel; anything else that stops the edit is a real failure.
  */
-async function processCreateReaction(client: Client, queuedReaction: QueuedReaction) {
-  const { reaction, user, removed } = queuedReaction;
-
-  const message = await fetchReactedMessage(reaction);
-  if (!message || !isHighlightable(message)) return;
-  if (!removed) {
-    console.log(...LogFormatter.reactionAdded("processCreateReaction", user as User, reaction as MessageReaction));
+async function editCard(client: Client, { highlightMessageId }: HighlightPost, embeds: EmbedBuilder[]): Promise<boolean> {
+  try {
+    const highlight = await highlightsChannel(client).messages.fetch(highlightMessageId);
+    await highlight.edit({ embeds });
+    return true;
+  } catch (error: unknown) {
+    if (!isGone(error)) throw error;
+    return false;
   }
+}
 
-  // With fewer reactions than it takes people there is nothing to ask
-  // Discord or Mongo: most messages are settled here.
+/**
+ * Brings the message's card up to date with its reactions and its quote.
+ * Posts one when there is none, or it was deleted from the channel, and
+ * `mayPost`: a reaction was added, not taken back.
+ */
+async function updateHighlight(client: Client, message: Message | PartialMessage, mayPost: boolean) {
+  if (message.partial) await message.fetch();
+  if (!isHighlightable(message)) return;
+
+  // More reactions than this were needed in any case: most messages are
+  // settled without asking Discord who reacted.
   const reactions = message.reactions.cache.reduce((sum, { count }) => sum + (count ?? 0), 0);
-  const isContender = reactions >= REACTORS_FOR_HIGHLIGHT;
-  if (!isContender && !removed && !DiscordState.reactionMessages.has(message.id)) return;
+  const isContender = mayPost && reactions >= REACTORS_FOR_HIGHLIGHT;
+  const existing = await findHighlight(message.id);
+  if (!existing && !isContender) return;
 
-  const existingMessageId = await findExistingHighlightId(message.id);
-  if (!existingMessageId && (removed || !isContender)) return;
-
-  const tally = await readTally(message);
+  const tally = await readTally(message as Message);
   if (!tally) return;
-  const mayPost = !removed && tally.people >= REACTORS_FOR_HIGHLIGHT;
-  if (!existingMessageId && !mayPost) return;
+  const isHighlight = isContender && tally.people >= REACTORS_FOR_HIGHLIGHT;
+  if (!existing && !isHighlight) return;
 
+  await publishHighlight(client, message as Message, tally, { existing, isHighlight });
+}
+
+async function publishHighlight(
+  client: Client,
+  message: Message,
+  tally: ReactionTally,
+  { existing, isHighlight }: { existing: HighlightPost | null; isHighlight: boolean },
+) {
   const authorName = DiscordUtilityService.getDisplayNameFromUserOrMember({
     member: message.member ?? undefined,
     user: message.author,
   });
   if (!authorName) return;
 
+  const quote = await readQuote(client, message);
+  const tenorImage = await findTenorImage(message.content);
+  // Deleted while it waited or was being read: its deletion is next in line.
+  if (isDeleted(message)) return;
   const embeds = buildHighlightEmbeds({
     message,
     authorName,
     avatarUrl: utilities.getDiscordAvatarUrl(message.author.id, message.author.avatar) || "",
     tally,
-    quote: await readQuote(client, message),
-    tenorImage: await findTenorImage(message.content),
+    quote,
+    tenorImage,
   });
-  await publishHighlight(client, message, embeds, { existingMessageId, mayPost });
+
+  let highlightMessageId = existing?.highlightMessageId;
+  if (!existing || !(await editCard(client, existing, embeds))) {
+    if (!isHighlight) return;
+    highlightMessageId = (await highlightsChannel(client).send({ embeds })).id;
+  }
+  await saveHighlight({
+    messageId: message.id,
+    highlightMessageId: highlightMessageId!,
+    guildId: message.guild!.id,
+    channelId: message.channelId,
+    quotedMessageId: quote?.source?.messageId ?? null,
+    quotedChannelId: quote?.source?.channelId ?? null,
+  });
+  // First time this message reaches #highlights — silent author bonus.
+  if (!existing) void ActivityGold.grantHighlightBonus(message);
 }
 
-/** Queues a reaction and works the queue off, one at a time. */
-async function processInOrder(client: Client, queuedReaction: QueuedReaction) {
-  DiscordState.reactionQueue.push(queuedReaction);
-  if (DiscordState.isProcessingOnReactionQueue) return;
-
-  DiscordState.isProcessingOnReactionQueue = true;
-  while (DiscordState.reactionQueue.length > 0) {
-    const nextReaction = DiscordState.reactionQueue.shift() as QueuedReaction;
-    try {
-      await processCreateReaction(client, nextReaction);
-    } catch (err: unknown) {
-      const code = err instanceof DiscordAPIError ? err.code : "N/A";
-      console.error(`[ReactionHighlights] Queue item failed (code ${code}): ${(err as Error).message}`);
-    }
+/** Takes a card out of #highlights; one a moderator took out is fine, too. */
+async function removeCard(client: Client, post: HighlightPost) {
+  try {
+    await highlightsChannel(client).messages.delete(post.highlightMessageId);
+  } catch (error: unknown) {
+    if (!isGone(error)) throw error;
   }
-  DiscordState.isProcessingOnReactionQueue = false;
+  await forgetHighlight(post.messageId);
+}
+
+/**
+ * Draws a card again without the quote that was deleted. When its own
+ * message cannot be read any more, the card goes: it would keep the quote.
+ */
+async function redrawCard(client: Client, post: HighlightPost) {
+  const channel = client.channels.cache.get(post.channelId) as TextChannel | undefined;
+  const message = await channel?.messages
+    .fetch({ message: post.messageId, force: true })
+    .catch((error: unknown) => {
+      if (isGone(error)) return undefined;
+      throw error;
+    });
+  if (!message || !isHighlightable(message)) return removeCard(client, post);
+  await updateHighlight(client, message, false);
+}
+
+/**
+ * Something was deleted: messages, or a thread with all it held. Its cards
+ * go, and cards that quote it are drawn again without it. One card that
+ * Discord does not let go of does not keep the others.
+ */
+function handleDeleted(client: Client, kind: DeletedKind, ids: string[]): Promise<void> {
+  for (const id of ids) deletedLately.set(id, true);
+  return inLine(async () => {
+    const shown = await findHighlightsAbout(kind, "shown", ids);
+    const removals = await Promise.allSettled(shown.map((post) => removeCard(client, post)));
+    const quoting = await findHighlightsAbout(kind, "quoted", ids);
+    const redraws = await Promise.allSettled(quoting.map((post) => redrawCard(client, post)));
+    for (const result of [...removals, ...redraws]) {
+      if (result.status === "rejected") {
+        console.error(`[ReactionHighlights] A card still shows something deleted: ${(result.reason as Error).message}`);
+      }
+    }
+  });
+}
+
+/**
+ * The deletions in Discord's own words, by id alone. discord.js reports
+ * one only when it holds the channel or thread, and an archived thread has
+ * left its cache.
+ */
+async function handleGatewayEvent(client: Client, { t: type, d: data }: GatewayDispatchPayload) {
+  if (type === GatewayDispatchEvents.MessageDelete && data.guild_id === config.GUILD_ID_PRIMARY) {
+    await handleDeleted(client, "message", [data.id]);
+  }
+  if (type === GatewayDispatchEvents.MessageDeleteBulk && data.guild_id === config.GUILD_ID_PRIMARY) {
+    await handleDeleted(client, "message", data.ids);
+  }
+  if (type === GatewayDispatchEvents.ThreadDelete && data.guild_id === config.GUILD_ID_PRIMARY) {
+    await handleDeleted(client, "channel", [data.id]);
+  }
+}
+
+/** Keeps the archived message's reactions current; false when it is gone. */
+async function syncReactions(message: Message | PartialMessage): Promise<boolean> {
+  try {
+    if (message.partial) await message.fetch();
+    await DiscordUtilityService.syncReactionsToMongo(message as Message, MongoService.getClient("local")!);
+    return true;
+  } catch (syncErr: unknown) {
+    console.warn(`[ReactionHighlights] MongoDB reaction sync failed: ${(syncErr as Error).message}`);
+    return false;
+  }
 }
 
 /**
@@ -248,57 +272,50 @@ async function processInOrder(client: Client, queuedReaction: QueuedReaction) {
  * Runs EventReactJob first, then queues for highlight processing.
  */
 async function handleReactionCreate(client: Client, mongo: MongoClient, reaction: MessageReaction | PartialMessageReaction, user: User | PartialUser) {
+  const { message } = reaction;
   // No guild on a reaction in a DM.
-  if (reaction.message.guild?.id !== config.GUILD_ID_PRIMARY) return;
+  if (message.guild?.id !== config.GUILD_ID_PRIMARY) return;
 
   await EventReactJob.processJob(client, mongo, reaction as MessageReaction, user as User);
 
-  // ── Sync reactions to MongoDB ─────────────────────────────────
   // Always sync regardless of channel — keeps the Messages
   // collection current for the SSE-powered DiscordChatComponent.
-  try {
-    if (reaction.partial) await reaction.fetch();
-    if (reaction.message.partial) await reaction.message.fetch();
-    const localMongo = MongoService.getClient("local")!;
-    await DiscordUtilityService.syncReactionsToMongo(reaction.message as Message<boolean>, localMongo);
-  } catch (syncErr: unknown) {
-    console.warn(`[ReactionHighlights] MongoDB reaction sync failed: ${(syncErr as Error).message}`);
-  }
+  if (!(await syncReactions(message))) return;
 
-  // Silent gold to the message author per unique reactor (capped/day) —
-  // partials were fetched above; skip if the fetch failed.
-  if (!reaction.partial && !reaction.message.partial) {
-    void ActivityGold.handleReactionReceived({
-      message: reaction.message as Message,
-      reactor: user as User,
-    });
-  }
+  // Silent gold to the message author per unique reactor (capped/day)
+  void ActivityGold.handleReactionReceived({
+    message: message as Message,
+    reactor: user as User,
+  });
 
-  if (!isHighlightable(reaction.message)) return;
-  await processInOrder(client, { reaction, user });
+  if (!isHighlightable(message)) return;
+  console.log(...LogFormatter.reactionAdded("handleReactionCreate", user as User, reaction as MessageReaction));
+  await inLine(() => updateHighlight(client, message, true));
 }
 
 /**
- * Handle a reaction removal — sync updated reactions to MongoDB, and
- * bring the message's highlight, if it has one, down to them.
+ * Reactions were taken back — one, all of an emoji, or all of them: the
+ * archive follows, and so does the message's card if it has one.
  */
-async function handleReactionRemove(client: Client, _mongo: MongoClient, reaction: MessageReaction | PartialMessageReaction, user: User | PartialUser) {
-  if (reaction.message.guild?.id !== config.GUILD_ID_PRIMARY) return;
-
-  try {
-    if (reaction.partial) await reaction.fetch();
-    if (reaction.message.partial) await reaction.message.fetch();
-    const localMongo = MongoService.getClient("local")!;
-    await DiscordUtilityService.syncReactionsToMongo(reaction.message as Message<boolean>, localMongo);
-  } catch (syncErr: unknown) {
-    // Partial fetch can fail if the message was deleted — non-critical
-    if (!(syncErr instanceof DiscordAPIError) || syncErr.code !== RESTJSONErrorCodes.UnknownMessage) {
-      console.warn(`[ReactionHighlights] MongoDB reaction remove sync failed: ${(syncErr as Error).message}`);
-    }
-  }
-
-  if (!isHighlightable(reaction.message)) return;
-  await processInOrder(client, { reaction, user, removed: true });
+async function handleReactionsRemoved(client: Client, message: Message | PartialMessage) {
+  if (message.guild?.id !== config.GUILD_ID_PRIMARY) return;
+  if (!(await syncReactions(message))) return;
+  await inLine(() => updateHighlight(client, message, false));
 }
 
-export default { handleReactionCreate, handleReactionRemove, processCreateReaction };
+/** Listens for everything a card depends on. */
+function listen(client: Client, mongo: MongoClient) {
+  const removed = (name: string, message: Message | PartialMessage) =>
+    void runEventHandler(name, () => handleReactionsRemoved(client, message));
+
+  client.on(Events.MessageReactionAdd, (reaction, user) =>
+    void runEventHandler("messageReactionAdd", () => handleReactionCreate(client, mongo, reaction, user)));
+  client.on(Events.MessageReactionRemove, ({ message }) => removed("messageReactionRemove", message));
+  client.on(Events.MessageReactionRemoveEmoji, ({ message }) => removed("messageReactionRemoveEmoji", message));
+  client.on(Events.MessageReactionRemoveAll, (message) => removed("messageReactionRemoveAll", message));
+  client.on(Events.Raw, (packet: GatewayDispatchPayload) =>
+    void runEventHandler("raw", () => handleGatewayEvent(client, packet)));
+  void runEventHandler("highlightIndexes", ensureHighlightIndexes);
+}
+
+export default { listen };

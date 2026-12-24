@@ -44,18 +44,6 @@ const DiscordState = {
   // looked like "edited to mention the bot" and queued a second reply.
   acceptedReplyIds: new BoundedMap<string, true>(5000, 6 * 60 * 60 * 1000),
 
-  // ─── Reaction Highlights Queue ────────────────────────────────
-  isProcessingOnReactionQueue: false,
-  reactionQueue: [] as {
-    reaction:
-      | import("discord.js").MessageReaction
-      | import("discord.js").PartialMessageReaction;
-    user: import("discord.js").User | import("discord.js").PartialUser;
-  }[],
-  // Bounded maps for reaction tracking — prevents memory leaks from
-  // accumulating reaction data for every message ever reacted to.
-  reactionMessages: new BoundedMap<string, string>(2000, 4 * 60 * 60 * 1000),
-
   // ─── Typing Indicators ───────────────────────────────────────
   typingIntervals: {} as Record<string, ReturnType<typeof setInterval>>,
 

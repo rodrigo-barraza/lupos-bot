@@ -84,6 +84,7 @@ vi.mock("../../jobs/scheduled/PermanentTimeOutJob", () => ({ default: {} }));
 vi.mock("../../jobs/scheduled/RandomTagJob", () => ({ default: {} }));
 vi.mock("../../jobs/scheduled/ServerIconJob", () => ({ default: {} }));
 vi.mock("../../jobs/event-driven/ReactJob", () => ({ default: {} }));
+vi.mock("../discord/ReactionHighlights", () => ({ default: {} }));
 
 const botSettings: Record<string, string[]> = {};
 

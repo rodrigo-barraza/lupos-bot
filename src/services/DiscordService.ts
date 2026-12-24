@@ -14,8 +14,6 @@ import type {
   User,
   Presence,
   VoiceState,
-  MessageReaction,
-  PartialMessageReaction,
   PartialMessage,
   Interaction,
   ChatInputCommandInteraction,
@@ -1839,25 +1837,6 @@ async function luposOnMessageDelete(
   return DeletedMessageLogger.handleMessageDelete(client, mongo, message);
 }
 
-// ── Delegated to ReactionHighlights ─────────────────────────────
-async function luposOnReactionCreateQueue(
-  client: Client,
-  mongo: import("mongodb").MongoClient,
-  reaction: MessageReaction | PartialMessageReaction,
-  user: User,
-) {
-  return ReactionHighlights.handleReactionCreate(client, mongo, reaction, user);
-}
-
-async function luposOnReactionRemoveQueue(
-  client: Client,
-  mongo: import("mongodb").MongoClient,
-  reaction: MessageReaction | PartialMessageReaction,
-  user: User,
-) {
-  return ReactionHighlights.handleReactionRemove(client, mongo, reaction, user);
-}
-
 // Whenever a new member joins the server
 async function luposOnGuildMemberAdd(
   client: Client,
@@ -2229,8 +2208,7 @@ const DiscordService = {
       ["onEventAutoModerationActionExecution", LaughOnlyAutoMod.onExecution],
     ];
     const interactionEvents: [string, ...unknown[]][] = [
-      ["onEventMessageReactionAdd", mongo, luposOnReactionCreateQueue],
-      ["onEventMessageReactionRemove", mongo, luposOnReactionRemoveQueue],
+      ["onEventsOf", mongo, ReactionHighlights],
       ["onEventInteractionCreate", mongo, luposOnInteractionCreate],
       ["onEventMessageDelete", mongo, luposOnMessageDelete],
       ["onEventPresenceUpdate", luposOnPresenceUpdate],

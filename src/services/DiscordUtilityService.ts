@@ -43,7 +43,7 @@ interface MongoConnections {
  * in one handler can never become an unhandled promise rejection that kills
  * the process. Used by all onEvent* registration wrappers below.
  */
-async function runEventHandler(
+export async function runEventHandler(
   eventName: string,
   handler: (...args: unknown[]) => void | Promise<void>,
   ...args: unknown[]
@@ -431,37 +431,15 @@ const DiscordUtilityService = {
       }
     });
   },
-  onEventMessageReactionAdd(
+  /** A module that registers its own listeners, beside the ones here. */
+  onEventsOf(
     client: Client,
     mongo: import("mongodb").MongoClient,
-    customFunction: (...args: unknown[]) => void,
+    module: {
+      listen: (client: Client, mongo: import("mongodb").MongoClient) => void;
+    },
   ) {
-    return client.on(Events.MessageReactionAdd, (reaction, user) => {
-      void runEventHandler(
-        "messageReactionAdd",
-        customFunction,
-        client,
-        mongo,
-        reaction,
-        user,
-      );
-    });
-  },
-  onEventMessageReactionRemove(
-    client: Client,
-    mongo: import("mongodb").MongoClient,
-    customFunction: (...args: unknown[]) => void,
-  ) {
-    return client.on(Events.MessageReactionRemove, (reaction, user) => {
-      void runEventHandler(
-        "messageReactionRemove",
-        customFunction,
-        client,
-        mongo,
-        reaction,
-        user,
-      );
-    });
+    module.listen(client, mongo);
   },
   onEventGuildMemberAdd(
     client: Client,

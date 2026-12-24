@@ -12,9 +12,11 @@ import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } 
 import express from "express";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { ChannelType } from "discord.js";
+import { ChannelType, Collection, ReactionType } from "discord.js";
+import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 import { createFakeDb } from "#root/services/__tests__/support/fakeMongo.ts";
 import {
+  BOT_ID,
   CHANNEL_ID,
   FOREIGN_CHANNEL_ID,
   GUILD_ID,
@@ -140,11 +142,25 @@ describe("GET /guild/visible-channels", () => {
 });
 
 describe("POST /guild/react", () => {
-  function reactScene() {
+  /** A thumbs up by these users; Discord names a hundred at a time. */
+  function thumbsUp(normal: string[], burst: string[] = []) {
+    const fetchUsers = async ({ type, limit = 100, after = "" }: { type?: ReactionType; limit?: number; after?: string } = {}) => {
+      const ids = (type === ReactionType.Super ? burst : normal).filter((id) => id > after).slice(0, limit);
+      return new Collection(ids.map((id) => [id, { id }]));
+    };
+    return {
+      emoji: { name: "👍", id: null },
+      count: normal.length + burst.length,
+      countDetails: { normal: normal.length, burst: burst.length },
+      users: { cache: new Collection(), fetch: fetchUsers },
+    };
+  }
+
+  function reactScene(...reactions: ReturnType<typeof thumbsUp>[]) {
     const scene = makeScene();
     const message = {
       id: MESSAGE_ID,
-      reactions: { cache: { find: () => undefined } },
+      reactions: { cache: new Collection(reactions.map((reaction, index) => [String(index), reaction])) },
       react: vi.fn(async () => undefined),
     };
     scene.channel.messages.fetch.mockResolvedValue(message as never);
@@ -182,6 +198,33 @@ describe("POST /guild/react", () => {
     });
     expect(allowed).toEqual({ status: 200, body: { success: true } });
     expect(message.react).toHaveBeenCalledWith("👍");
+  });
+
+  describe("with a cooldown behind it", () => {
+    let now = Date.now();
+    beforeEach(() => {
+      now += 60_000;
+      vi.spyOn(Date, "now").mockReturnValue(now);
+    });
+    const react = () => call("POST", "/guild/react", { channelId: CHANNEL_ID, messageId: MESSAGE_ID, emoji: "👍" });
+    const others = Array.from({ length: 130 }, (_, index) => String(100000000000000000n + BigInt(index)));
+
+    it("hands the archive the message it reacted to", async () => {
+      const sync = vi.spyOn(DiscordUtilityService, "syncReactionsToMongo").mockResolvedValue(undefined);
+      const { message } = reactScene(thumbsUp(others));
+      expect((await react()).status).toBe(200);
+      expect(sync.mock.calls[0][0]).toBe(message);
+      expect(sync.mock.invocationCallOrder[0]).toBeGreaterThan(message.react.mock.invocationCallOrder[0]);
+    });
+
+    it.each([
+      ["after a hundred others", thumbsUp([...others, BOT_ID])],
+      ["with a super reaction", thumbsUp(others, [BOT_ID])],
+    ])("does not react again when it did %s (409)", async (_name, reaction) => {
+      const { message } = reactScene(reaction);
+      expect(await react()).toEqual({ status: 409, body: { alreadyReacted: true } });
+      expect(message.react).not.toHaveBeenCalled();
+    });
   });
 });
 

@@ -6,6 +6,7 @@
 // ============================================================
 
 import {
+  AttachmentFlags,
   DiscordAPIError,
   EmbedBuilder,
   MessageReferenceType,
@@ -21,7 +22,9 @@ import type {
   Message,
   MessageReaction,
   TextChannel,
+  User,
 } from "discord.js";
+import { replyChunks } from "#root/services/DiscordUtilityService.ts";
 import { mayBeRepeated } from "#root/services/discord/ChannelVisibility.ts";
 
 // Discord's limits on embeds.
@@ -34,18 +37,19 @@ const REACTION_USERS_PAGE = 100;
 
 // ─── Reactions ──────────────────────────────────────────────────
 
+/** Bots are left out of both counts: they react as part of their work. */
 export interface ReactionTally {
   /** Different people who reacted, whatever they reacted with. */
   people: number;
-  /** Most used first. */
+  /** How many people used each emoji, most used first. */
   emojis: { text: string; imageUrl: string | null; count: number }[];
 }
 
-async function fetchReactorIds(
+async function fetchReactors(
   reaction: MessageReaction,
   type: ReactionType,
-): Promise<string[]> {
-  const ids: string[] = [];
+): Promise<User[]> {
+  const reactors: User[] = [];
   let after: string | undefined;
   for (;;) {
     const page = await reaction.users.fetch({
@@ -53,22 +57,25 @@ async function fetchReactorIds(
       limit: REACTION_USERS_PAGE,
       after,
     });
-    ids.push(...page.keys());
+    reactors.push(...page.values());
     after = page.lastKey();
-    if (page.size < REACTION_USERS_PAGE) return ids;
+    if (page.size < REACTION_USERS_PAGE) return reactors;
   }
 }
 
 /**
- * Who reacted with this emoji. The cache knows only those who did since
- * the message entered it, so after a restart Discord is asked.
+ * Everyone who reacted with this emoji, bots and super reactions included.
+ * The cache knows only those who did since the message entered it, so
+ * after a restart Discord is asked. A partial user may be a bot.
  */
-async function reactorIds(reaction: MessageReaction): Promise<string[]> {
-  const known = reaction.users.cache;
-  if (known.size === reaction.count) return [...known.keys()];
-  const normal = await fetchReactorIds(reaction, ReactionType.Normal);
+export async function reactorsOf(reaction: MessageReaction): Promise<User[]> {
+  const known = [...reaction.users.cache.values()];
+  if (known.length === reaction.count && !known.some((user) => user.partial)) {
+    return known;
+  }
+  const normal = await fetchReactors(reaction, ReactionType.Normal);
   const burst = reaction.countDetails.burst
-    ? await fetchReactorIds(reaction, ReactionType.Super)
+    ? await fetchReactors(reaction, ReactionType.Super)
     : [];
   return [...normal, ...burst];
 }
@@ -87,9 +94,9 @@ export async function tallyReactions(message: Message): Promise<ReactionTally> {
   const people = new Set<string>();
   const emojis: ReactionTally["emojis"] = [];
   for (const reaction of message.reactions.cache.values()) {
-    let ids: string[];
+    let reactors: User[];
     try {
-      ids = await reactorIds(reaction);
+      reactors = await reactorsOf(reaction);
     } catch (error: unknown) {
       // The last one took it back in the meantime.
       if (
@@ -100,9 +107,11 @@ export async function tallyReactions(message: Message): Promise<ReactionTally> {
       }
       throw error;
     }
+    const members = reactors.filter((user) => !user.bot);
+    const ids = new Set(members.map((user) => user.id));
     for (const id of ids) people.add(id);
-    const count = reaction.count ?? ids.length;
-    if (count > 0) emojis.push({ ...describeEmoji(reaction), count });
+    if (ids.size === 0) continue;
+    emojis.push({ ...describeEmoji(reaction), count: ids.size });
   }
   emojis.sort((first, second) => second.count - first.count);
   return { people: people.size, emojis };
@@ -110,17 +119,19 @@ export async function tallyReactions(message: Message): Promise<ReactionTally> {
 
 /** Each emoji with its count, then a line with how many people reacted. */
 function describeTally({ people, emojis }: ReactionTally): string {
-  const summary = `\n${people} ${people === 1 ? "person" : "people"} reacted`;
+  const summary = `${people} ${people === 1 ? "person" : "people"} reacted`;
+  if (emojis.length === 0) return summary;
   let line = "";
   for (const [index, { text, count }] of emojis.entries()) {
     const next = `${line}${line && "  "}${text} ${count}`;
     const rest = `  +${emojis.length - index} more`;
-    if (next.length + rest.length + summary.length > FIELD_LIMIT) {
-      return line + rest + summary;
+    if (next.length + rest.length + summary.length >= FIELD_LIMIT) {
+      line += rest;
+      break;
     }
     line = next;
   }
-  return line + summary;
+  return `${line}\n${summary}`;
 }
 
 // ─── Pictures and other media ───────────────────────────────────
@@ -138,29 +149,33 @@ const EXTENSIONS = {
   video: /\.(mp4|mov|webm|mkv|m4v|avi)$/i,
   audio: /\.(ogg|mp3|wav|flac|m4a)$/i,
 };
-type MediaKind = keyof typeof EXTENSIONS | "file";
+type LinkedKind = "spoiler" | "video" | "audio" | "file";
 
-const LINK_LABELS: Record<Exclude<MediaKind, "image">, [string, string]> = {
+const LINK_LABELS: Record<LinkedKind, [string, string]> = {
+  spoiler: ["See the spoiler picture", "spoiler pictures"],
   video: ["Watch the video", "videos"],
   audio: ["Listen to the recording", "recordings"],
   file: ["Open the file", "files"],
 };
 
-function mediaKind({ contentType, name }: Attachment): MediaKind {
+function mediaKind(attachment: Attachment): "image" | LinkedKind {
+  const { contentType, name } = attachment;
   const kinds = Object.keys(EXTENSIONS) as (keyof typeof EXTENSIONS)[];
-  return (
-    kinds.find((kind) =>
-      contentType
-        ? contentType.startsWith(`${kind}/`)
-        : EXTENSIONS[kind].test(name),
-    ) ?? "file"
+  const kind = kinds.find((candidate) =>
+    contentType
+      ? contentType.startsWith(`${candidate}/`)
+      : EXTENSIONS[candidate].test(name),
   );
+  const { spoiler, flags } = attachment;
+  const isSpoiler = spoiler || flags.has(AttachmentFlags.IsSpoiler);
+  // An embed cannot blur a picture.
+  return kind === "image" && isSpoiler ? "spoiler" : (kind ?? "file");
 }
 
 function collectMedia(source: MediaSource, sourceUrl: string): CardMedia {
   const pictures: string[] = [];
   const links: string[] = [];
-  const counts = { video: 0, audio: 0, file: 0 };
+  const counts = { spoiler: 0, video: 0, audio: 0, file: 0 };
   for (const attachment of source.attachments.values()) {
     const kind = mediaKind(attachment);
     if (kind === "image") pictures.push(attachment.url);
@@ -171,7 +186,7 @@ function collectMedia(source: MediaSource, sourceUrl: string): CardMedia {
     if (sticker.format !== StickerFormatType.Lottie) pictures.push(sticker.url);
     else links.push(`Sticker: ${escapeMarkdown(sticker.name)}`);
   }
-  for (const kind of ["video", "audio", "file"] as const) {
+  for (const kind of Object.keys(LINK_LABELS) as LinkedKind[]) {
     const [one, many] = LINK_LABELS[kind];
     const count = counts[kind];
     if (count === 1) links.push(`[${one}](${sourceUrl})`);
@@ -189,12 +204,14 @@ export interface HighlightQuote extends MediaSource {
   label: string;
   content: string | null;
   url: string;
+  /** The message quoted; null for a forward, which holds its own copy. */
+  source: { messageId: string; channelId: string } | null;
 }
 
 /**
  * The message this one answers or forwards, or null when there is none to
- * show: it was deleted, cannot be read, or stands in a channel not
- * everyone can read. A highlight is posted without it then.
+ * show: it was deleted, is a notice Discord wrote, or stands in a channel
+ * whose messages may not be repeated. A highlight is posted without it.
  */
 export async function readQuote(
   client: Client,
@@ -207,17 +224,22 @@ export async function readQuote(
     const snapshot = message.messageSnapshots.first();
     if (!snapshot) return null;
     const { content, attachments, stickers } = snapshot;
+    const media = { attachments, stickers };
     const label = "Forwarded";
-    return { label, content, attachments, stickers, url: message.url };
+    return { label, content, ...media, url: message.url, source: null };
   }
 
   const channel = client.channels.cache.get(reference.channelId);
   if (!mayBeRepeated(channel)) return null;
   try {
-    const { content, attachments, stickers, url } = await (
-      channel as TextChannel
-    ).messages.fetch(reference.messageId);
-    return { label: "Replying To", content, attachments, stickers, url };
+    const parent = await (channel as TextChannel).messages.fetch(
+      reference.messageId,
+    );
+    if (parent.system) return null;
+    const { content, attachments, stickers, url } = parent;
+    const source = { messageId: parent.id, channelId: reference.channelId };
+    const label = "Replying To";
+    return { label, content, attachments, stickers, url, source };
   } catch (error: unknown) {
     console.warn(
       `[HighlightCard] Posting ${message.id} without the message it answers: ${(error as Error).message}`,
@@ -238,8 +260,12 @@ export interface HighlightCardParts {
   tenorImage: string | null;
 }
 
+/** Room for less than this is not worth a quote. */
+const SHORTEST_QUOTE = 40;
+
+/** Cut like a long reply, so that no ||spoiler|| is left open. */
 function clip(text: string, limit: number): string {
-  return text.length <= limit ? text : `${text.slice(0, limit - 1)}…`;
+  return text.length <= limit ? text : `${replyChunks(text, limit - 1)[0]}…`;
 }
 
 /** The message's own media, or, when it has none, the quoted message's. */
@@ -282,8 +308,10 @@ export function buildHighlightEmbeds(
   if (quote?.content) {
     const room =
       MESSAGE_EMBEDS_LIMIT - embedLength(card.data) - quote.label.length;
-    const value = clip(quote.content, Math.min(FIELD_LIMIT, room));
-    card.spliceFields(0, 0, { name: quote.label, value });
+    if (room >= SHORTEST_QUOTE) {
+      const value = clip(quote.content, Math.min(FIELD_LIMIT, room));
+      card.spliceFields(0, 0, { name: quote.label, value });
+    }
   }
 
   const gallery = pictures

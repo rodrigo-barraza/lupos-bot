@@ -24,13 +24,14 @@ import type {
   MessageReaction,
   Guild,
 } from "discord.js";
-import type { Db } from "mongodb";
+import type { Db, MongoClient } from "mongodb";
 
 import DiscordWrapper, {
   hasGatewayIntent,
 } from "#root/wrappers/DiscordWrapper.ts";
 import config from "#root/config.ts";
 import utilities from "#root/utilities.ts";
+import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 import DmCampaignService from "#root/services/DmCampaignService.ts";
 import PrismService from "#root/services/PrismService.ts";
 import {
@@ -68,6 +69,7 @@ import {
   summariseActivity,
   summariseAuthors,
 } from "#root/services/discord/MessageStats.ts";
+import { reactorsOf } from "#root/services/discord/HighlightCard.ts";
 import { readPresencePanels } from "#root/services/discord/PresencePanels.ts";
 import { WordCounter } from "#root/utilities/WordCounter.ts";
 import {
@@ -1065,57 +1067,24 @@ router.post(
           return r.emoji.name === emoji && !r.emoji.id;
         },
       );
-
-      if (existingReaction) {
-        const users = await existingReaction.users.fetch();
-        if (users.has(botId)) {
-          return res.status(409).json({ alreadyReacted: true });
-        }
+      const reactors = existingReaction
+        ? await reactorsOf(existingReaction)
+        : [];
+      if (reactors.some((user) => user.id === botId)) {
+        return res.status(409).json({ alreadyReacted: true });
       }
 
       // ── React ───────────────────────────────────────────────────
       await message.react(reactionIdentifier);
 
-      // ── Sync reactions to MongoDB ───────────────────────────────
-      // Re-fetch the message to get the updated reaction cache,
-      // then write the fresh reaction data to the stored document.
-      // This keeps the SSE stream (which reads from MongoDB) in sync.
-      try {
-        const freshMessage = await channel.messages.fetch(messageId);
-        const MongoService = (await import("#root/services/MongoService.ts"))
-          .default;
-        const localMongo = MongoService.getClient("local");
-        if (!localMongo)
-          throw new Error("MongoService: local client not initialized");
-        const db = localMongo.db("lupos");
-        const collection = db.collection("Messages");
-
-        const transformedReactions = freshMessage.reactions.cache.map(
-          (r: MessageReaction) => ({
-            count: r.count,
-            countDetails: {
-              burst: r.countDetails?.burst || 0,
-              normal: r.countDetails?.normal || 0,
-            },
-            emoji: {
-              animated: r.emoji.animated || false,
-              id: r.emoji.id || null,
-              name: r.emoji.name || null,
-            },
-          }),
-        );
-
-        await collection.updateOne(
-          { id: messageId },
-          { $set: { reactions: transformedReactions } },
-        );
-      } catch (syncErr: unknown) {
-        // Non-critical — the reaction was added on Discord, MongoDB sync can lag
-        console.warn(
-          "[guild/react] MongoDB sync failed:",
-          (syncErr as Error).message,
-        );
-      }
+      // discord.js has added it to `message`; the archive's copy follows,
+      // for the SSE stream that reads it.
+      const { default: MongoService } =
+        await import("#root/services/MongoService.ts");
+      await DiscordUtilityService.syncReactionsToMongo(
+        message,
+        MongoService.getClient("local") as MongoClient,
+      );
 
       res.json({ success: true });
     } catch (error: unknown) {
