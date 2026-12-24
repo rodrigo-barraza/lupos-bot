@@ -12,7 +12,5 @@ export {
   FORBIDDEN_COMBO_MAX_ACCOUNT_AGE_MS,
   FORBIDDEN_COMBO_MAX_JOIN_AGE_MS,
   MONGO_DB_NAME,
-  DEFAULT_LIGHT_CYCLE,
-  RAINBOW_LIGHT_CYCLE,
 } from "./constants/GameConstants.ts";
 export { EXCLUDE_SOFT_DELETED } from "./constants/QueryFilters.ts";

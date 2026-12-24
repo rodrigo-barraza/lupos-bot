@@ -56,7 +56,6 @@ const config = {
   DATABASE_URL: process.env.MONGO_URI,
 
   // ─── Service URLs ──────────────────────────────────────────────
-  LIGHTS_SERVICE_URL: process.env.LIGHTS_SERVICE_URL,
   TOOLS_SERVICE_URL: process.env.TOOLS_SERVICE_URL,
 
   // ─── Monitoring (Optional — dead-man's-switch heartbeat) ────────

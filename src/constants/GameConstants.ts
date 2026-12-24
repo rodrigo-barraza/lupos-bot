@@ -83,10 +83,3 @@ export const FORBIDDEN_COMBO_MAX_JOIN_AGE_MS = 28 * MILLISECONDS_PER_DAY; // 4 w
  * MongoDB database name.
  */
 export const MONGO_DB_NAME = "lupos";
-
-/**
- * Light cycle palette names.
- * Passed to LightsService.cycleColor() as the second argument.
- */
-export const DEFAULT_LIGHT_CYCLE = "purples";
-export const RAINBOW_LIGHT_CYCLE = "rainbow";
