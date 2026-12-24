@@ -35,6 +35,10 @@ const NOT_IN_GUILD_CODES = new Set<unknown>([
   RESTJSONErrorCodes.UnknownUser,
 ]);
 
+export function isNotInGuild(error: unknown): boolean {
+  return NOT_IN_GUILD_CODES.has((error as { code?: unknown })?.code);
+}
+
 const recentReads = new Map<string, Promise<ListedMember[]>>();
 
 async function readAllMembers(guild: Guild): Promise<ListedMember[]> {
@@ -82,9 +86,7 @@ export async function changeRole(
     }
     return "done";
   } catch (error: unknown) {
-    if (NOT_IN_GUILD_CODES.has((error as { code?: unknown })?.code)) {
-      return "gone";
-    }
+    if (isNotInGuild(error)) return "gone";
     console.error(
       `❌ [guildRoles] Could not ${action} role ${roleId} for ${userId}:`,
       error,
