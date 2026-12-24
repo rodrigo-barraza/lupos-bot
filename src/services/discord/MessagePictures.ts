@@ -16,7 +16,10 @@ import type {
 } from "discord.js";
 
 import AIService from "#root/services/AIService.ts";
-import type { AskedFor, CaptionMapObject } from "#root/services/AIService.ts";
+import type {
+  CaptionMapObject,
+  CaptionOptions,
+} from "#root/services/AIService.ts";
 import type { StickerPart } from "#root/services/discord/MessageEnvelope.ts";
 import utilities from "#root/utilities.ts";
 
@@ -33,14 +36,14 @@ export interface MessagePicture {
 export async function describePictures(
   imageUrls: string[],
   localMongo: import("mongodb").MongoClient,
-  askedFor: AskedFor = {},
+  options: CaptionOptions = {},
 ): Promise<(MessagePicture | CaptionMapObject)[]> {
   if (!imageUrls.length) return [];
   const { imagesMap, unreadable } = await AIService.captionImages(
     imageUrls,
     localMongo,
     "IMAGE",
-    askedFor,
+    options,
   );
   const captioned = new Map(
     [...imagesMap.values()].map((picture) => [picture.url, picture]),
@@ -52,6 +55,32 @@ export async function describePictures(
         ...(unreadable?.includes(url) && { unreadable: true }),
       },
   );
+}
+
+/**
+ * The most pictures a request can count on being seen: Gemini keeps the 14
+ * newest, and the ones a message is about come after all of these.
+ */
+const PICTURES_SEEN = 10;
+
+/**
+ * The members' messages, newest first, whose pictures he will see for
+ * himself and not only read about. His own are never sent back to him. A
+ * link counts as a picture, since nobody has opened it yet.
+ */
+export function messagesSeen(messages: Message[], botId: string): Set<string> {
+  const seen = new Set<string>();
+  let pictures = 0;
+  for (const { id, author, attachments, content } of messages.toReversed()) {
+    if (author?.id === botId) continue;
+    pictures += [...(attachments?.values() ?? [])].filter((attachment) =>
+      attachment.contentType?.startsWith("image/"),
+    ).length;
+    pictures += content?.match(/https?:\/\//g)?.length ?? 0;
+    if (pictures > PICTURES_SEEN) break;
+    seen.add(id);
+  }
+  return seen;
 }
 
 /**
@@ -95,8 +124,7 @@ export async function splitEmojiNameAndId(emoji: string) {
 export async function extractEmojisFromAllMessage(
   message: Message,
   localMongo: import("mongodb").MongoClient,
-  type: string = "EMOJI",
-  askedFor: AskedFor = {},
+  options: CaptionOptions = {},
 ) {
   // Returns a Collection of emojis, each with its url and its caption when
   // it has one
@@ -117,8 +145,8 @@ export async function extractEmojisFromAllMessage(
     const { imagesMap, unreadable } = await AIService.captionImages(
       emojiUrls,
       localMongo,
-      type,
-      askedFor,
+      "EMOJI",
+      options,
     );
     const captioned = new Map(
       [...imagesMap.values()].map((emojiData) => [emojiData.url, emojiData]),
@@ -136,7 +164,7 @@ export async function extractEmojisFromAllMessage(
 export async function collectStickerPart(
   message: Message,
   localMongo: import("mongodb").MongoClient,
-  askedFor: AskedFor = {},
+  options: CaptionOptions = {},
 ): Promise<StickerPart | undefined> {
   if (message.stickers.size !== 1) return undefined;
   const sticker = message.stickers.first();
@@ -145,7 +173,7 @@ export async function collectStickerPart(
     [sticker.url],
     localMongo,
     "STICKER",
-    askedFor,
+    options,
   );
   return {
     name: sticker.name,

@@ -47,6 +47,14 @@ export interface AskedFor {
   askedBy?: Message;
 }
 
+export interface CaptionOptions extends AskedFor {
+  /**
+   * The picture itself goes along with the request, so its description
+   * only helps: a new one is written for the next time, not waited for.
+   */
+  shown?: boolean;
+}
+
 export interface GenerateVisionOptions extends AskedFor {
   model?: string;
   provider?: string;
@@ -55,7 +63,7 @@ export interface GenerateVisionOptions extends AskedFor {
 export interface CaptionedImages {
   images: string[];
   imagesMap: Map<string, CaptionMapObject>;
-  /** URLs whose file could not be opened (gone, refused or too large). */
+  /** URLs whose file is known not to open (gone, refused or too large). */
   unreadable: string[];
 }
 
@@ -82,6 +90,12 @@ class UnreadableImageError extends Error {}
 // the picture goes without one, instead of the answer waiting on it.
 const CAPTION_LOOKUP_TIMEOUT_MS = 3_000;
 
+// How long an answer waits for descriptions: enough to find a kept one when
+// the picture is shown as well, enough to have one written when the words
+// are all he gets.
+const SHOWN_CAPTION_WAIT_MS = 1_500;
+const CAPTION_WAIT_MS = 10_000;
+
 // The most a speech-to-text request takes.
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 
@@ -92,7 +106,6 @@ const CAPTION_COLLECTION_MAP = {
   VIDEO: "VideoCaptions",
   AVATAR: "AvatarCaptions",
   BANNER: "BannerCaptions",
-  SMALL: "SmallCaptions",
 };
 
 /** `work`'s answer, or a rejection when it takes longer than `ms`. */
@@ -236,16 +249,15 @@ const AIService = {
   },
   // Caption images and store data in MongoDB. Each (type, url) is
   // captioned once at a time and its caption reused for a few minutes
-  // (captionMemo): the reference-image step prefetches the trigger's
-  // SMALL captions while the history is still being read, and joins
-  // that request here instead of starting its own.
-  // Never throws: a picture that could not be described is missing from
-  // the result, and the caller shows it without a caption.
+  // (captionMemo), so a caption prefetched as a message is accepted is
+  // joined here, not started again.
+  // Never throws: a picture whose description failed or is still being
+  // written is missing from the result, and the caller shows it without.
   async captionImages(
     imageUrls: string[],
     localMongo: MongoClient,
     type: string,
-    { askedBy }: AskedFor = {},
+    { askedBy, shown = false }: CaptionOptions = {},
   ): Promise<CaptionedImages> {
     const captioned: CaptionedImages = {
       images: [],
@@ -255,23 +267,30 @@ const AIService = {
     if (!(type in CAPTION_COLLECTION_MAP) || !imageUrls?.length) {
       return captioned;
     }
+    const describe = (imageUrl: string) =>
+      AIService._captionOneImage(imageUrl, localMongo, type, askedBy).catch(
+        (error: unknown) => {
+          console.warn(
+            `🖼️ [AIService] No ${type} caption for ${imageUrl}: ${(error as Error)?.message ?? error}`,
+          );
+          throw error;
+        },
+      );
     // Process all images in parallel — each checks cache first,
     // then fires vision call only for uncached images
     const results = await Promise.all(
       imageUrls.map((imageUrl) =>
-        captionMemo
-          .get(`${type}\u0000${imageUrl}`, () =>
-            AIService._captionOneImage(imageUrl, localMongo, type, askedBy),
-          )
-          .catch((error: unknown) => {
-            if (error instanceof UnreadableImageError) {
-              captioned.unreadable.push(imageUrl);
-            }
-            console.warn(
-              `🖼️ [AIService] No ${type} caption for ${imageUrl}: ${(error as Error)?.message ?? error}`,
-            );
-            return null;
-          }),
+        answerWithin(
+          shown ? SHOWN_CAPTION_WAIT_MS : CAPTION_WAIT_MS,
+          captionMemo.get(`${type}\u0000${imageUrl}`, () =>
+            describe(imageUrl),
+          ),
+        ).catch((error: unknown) => {
+          if (error instanceof UnreadableImageError) {
+            captioned.unreadable.push(imageUrl);
+          }
+          return null;
+        }),
       ),
     );
     for (const result of results) {
@@ -323,10 +342,7 @@ const AIService = {
     }
 
     // Uncached — fire vision call
-    const prompt =
-      type === "SMALL"
-        ? `Describe this image in a short sentence, 10 words or less. Make no mention about the quality, resolution, or pixelation.`
-        : `Describe this ${type.toLowerCase()}. Make no mention about the quality, resolution, or pixelation.`;
+    const prompt = `Describe this ${type.toLowerCase()}. Make no mention about the quality, resolution, or pixelation.`;
     const { response, model, provider, error } =
       await AIService.generateVision(imageUrl, prompt, { askedBy });
     const caption = response?.choices[0]?.message?.content;

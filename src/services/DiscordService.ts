@@ -80,7 +80,6 @@ import type { AttachmentPart } from "#root/services/discord/MessageEnvelope.ts";
 import {
   buildAndGenerateReply,
   prefetchRepliedImageCaption,
-  prefetchTriggerReferenceCaptions,
 } from "#root/services/discord/PromptBuilder.ts";
 import type { TurnUsage } from "#root/services/discord/PromptBuilder.ts";
 import PrepTimings from "#root/services/discord/PrepTimings.ts";
@@ -1492,11 +1491,9 @@ async function acceptAndQueueReply(
   DiscordState.markAcceptedForReply((message as Message).id);
   const timings = new PrepTimings((message as Message).createdTimestamp);
 
-  // The trigger's own captions — the ones its history extraction and its
-  // reference-image step will ask for — start now, alongside the history
-  // fetch (and any wait in the queue), instead of after them.
+  // The trigger's own captions start now, alongside the history fetch
+  // (and any wait in the queue), instead of after them.
   prefetchMessageCaptions(message as Message, localMongo);
-  prefetchTriggerReferenceCaptions(message as Message, localMongo);
 
   // START TYPING — always restart: an existing entry may hold a dead
   // interval (sendTyping failures self-clear the timer without deleting

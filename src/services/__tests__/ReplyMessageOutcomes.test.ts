@@ -95,7 +95,6 @@ vi.mock("../discord/ConversationExtractor", () => ({
 }));
 vi.mock("../discord/PromptBuilder", () => ({
   buildAndGenerateReply: vi.fn(),
-  prefetchTriggerReferenceCaptions: vi.fn(),
   prefetchRepliedImageCaption: vi.fn(),
 }));
 vi.mock("../../jobs/scheduled/BirthdayJob", () => ({ default: {} }));

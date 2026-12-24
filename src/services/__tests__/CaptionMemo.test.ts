@@ -24,7 +24,7 @@ const { traceIdOf } = await import("#root/utilities/traceIds.ts");
 
 const IMAGE_URL = "https://cdn.discordapp.com/attachments/1/2/cat.png";
 
-/** One fake Mongo collection per caption type (ImageCaptions, SmallCaptions, …). */
+/** One fake Mongo collection per caption type (ImageCaptions, EmojiCaptions, …). */
 function fakeMongo() {
   const collections = new Map<string, ReturnType<typeof fakeCollection>>();
   function fakeCollection() {
@@ -43,7 +43,7 @@ function fakeMongo() {
     return collections.get(name)!;
   };
   return {
-    collection: collectionNamed("SmallCaptions"),
+    collection: collectionNamed("EmojiCaptions"),
     client: { db: () => ({ collection: collectionNamed }) } as never,
   };
 }
@@ -81,8 +81,8 @@ describe("AIService.captionImages — shared captions", () => {
     // Each test uses its own URL: the caption memo is module-wide.
     const url = `${IMAGE_URL}?case=shared`;
     const [prefetched, joined] = await Promise.all([
-      AIService.captionImages([url], client, "SMALL"),
-      AIService.captionImages([url], client, "SMALL"),
+      AIService.captionImages([url], client, "EMOJI"),
+      AIService.captionImages([url], client, "EMOJI"),
     ]);
     expect(prefetched.images).toEqual(["a cat"]);
     expect(joined.images).toEqual(["a cat"]);
@@ -95,17 +95,17 @@ describe("AIService.captionImages — shared captions", () => {
     expect(downloads).toBe(1);
   });
 
-  it("keeps caption types apart (IMAGE and SMALL are different prompts)", async () => {
+  it("keeps caption types apart (IMAGE and EMOJI are different prompts)", async () => {
     const { client } = fakeMongo();
     const url = `${IMAGE_URL}?case=types`;
     await AIService.captionImages([url], client, "IMAGE");
-    await AIService.captionImages([url], client, "SMALL");
+    await AIService.captionImages([url], client, "EMOJI");
     expect(PrismService.captionImage).toHaveBeenCalledTimes(2);
     const prompts = vi
       .mocked(PrismService.captionImage)
       .mock.calls.map((call) => call[0].prompt);
     expect(prompts[0]).toContain("Describe this image.");
-    expect(prompts[1]).toContain("10 words or less");
+    expect(prompts[1]).toContain("Describe this emoji.");
     expect(downloads).toBe(1); // the hash of immutable media is shared
   });
 
@@ -125,6 +125,45 @@ describe("AIService.captionImages — shared captions", () => {
     ).toEqual(["a cat"]);
   });
 
+  it("does not hold up an answer for the words of a picture that is shown as well", async () => {
+    vi.useFakeTimers();
+    const { client } = fakeMongo();
+    const url = `${IMAGE_URL}?case=shown`;
+    let describe = (_result: unknown) => {};
+    vi.mocked(PrismService.captionImage).mockReturnValueOnce(
+      new Promise((resolve) => {
+        describe = resolve;
+      }) as never,
+    );
+    const shown = AIService.captionImages([url], client, "IMAGE", {
+      shown: true,
+    });
+    const unseen = AIService.captionImages([url], client, "IMAGE");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await shown).toMatchObject({ images: [], unreadable: [] });
+    // Written all the same, for whoever has only the words.
+    describe({ text: "a cat", model: "m", provider: "p" });
+    expect((await unseen).images).toEqual(["a cat"]);
+    expect(PrismService.captionImage).toHaveBeenCalledOnce();
+    vi.useRealTimers();
+  });
+
+  it("does not wait without end for words that are all he gets", async () => {
+    vi.useFakeTimers();
+    const { client } = fakeMongo();
+    vi.mocked(PrismService.captionImage).mockReturnValueOnce(
+      new Promise(() => {}) as never,
+    );
+    const hung = AIService.captionImages(
+      [`${IMAGE_URL}?case=vision-hung`],
+      client,
+      "IMAGE",
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect((await hung).images).toEqual([]);
+    vi.useRealTimers();
+  });
+
   it("a caption cache that fails or hangs leaves the picture without a caption", async () => {
     vi.useFakeTimers();
     vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -133,7 +172,7 @@ describe("AIService.captionImages — shared captions", () => {
     const failed = await AIService.captionImages(
       [`${IMAGE_URL}?case=mongo-down`],
       client,
-      "SMALL",
+      "EMOJI",
     );
     expect(failed).toMatchObject({ images: [], unreadable: [] });
 
@@ -141,7 +180,7 @@ describe("AIService.captionImages — shared captions", () => {
     const hung = AIService.captionImages(
       [`${IMAGE_URL}?case=mongo-hung`],
       client,
-      "SMALL",
+      "EMOJI",
     );
     await vi.advanceTimersByTimeAsync(5_000);
     expect((await hung).images).toEqual([]);
@@ -156,7 +195,7 @@ describe("AIService.captionImages — shared captions", () => {
     const { images } = await AIService.captionImages(
       [`${IMAGE_URL}?case=insert`],
       client,
-      "SMALL",
+      "EMOJI",
     );
     expect(images).toEqual(["a cat"]);
   });

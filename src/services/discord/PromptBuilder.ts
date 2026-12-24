@@ -608,47 +608,11 @@ function buildParticipantRosterLine(
 }
 
 /**
- * Start the SMALL captions buildAndGenerateReply will need for the
- * trigger's own reference images — its image/video attachments and its
- * custom emojis — so its captionImages calls join requests already
- * running (AIService's caption memo) instead of starting vision calls
- * one after another once the history is read. Called at acceptance.
- * Mirrors the selection in buildAndGenerateReply exactly: a mismatch
- * would only cost an unused caption, never change the prompt.
+ * Start the caption of the picture the trigger replies to, as soon as the
+ * history slice this turn extracts is chosen, when that message is not in
+ * the slice (the extraction captions those). Picks the picture
+ * ReferenceImages will; a mismatch would only cost an unused caption.
  * Fire-and-forget; never throws.
- */
-export function prefetchTriggerReferenceCaptions(
-  message: Message,
-  localMongo: import("mongodb").MongoClient,
-): void {
-  // "Attached image/video from message"
-  prefetch(async () => {
-    if (!message.attachments || message.attachments.size === 0) return;
-    const urls: string[] =
-      await DiscordUtilityService.extractImageUrlsFromMessage(message);
-    for (const attachment of message.attachments.values()) {
-      if (attachment.contentType?.startsWith("video/")) {
-        urls.push(attachment.url);
-      }
-    }
-    if (!urls.length) return;
-    await AIService.captionImages(urls, localMongo, "SMALL", {
-      askedBy: message,
-    });
-  });
-  prefetch(() =>
-    extractEmojisFromAllMessage(message, localMongo, "SMALL", {
-      askedBy: message,
-    }),
-  );
-}
-
-/**
- * Start the SMALL caption of "THE IMAGE BEING DISCUSSED" — the first
- * image of the message the trigger replies to — as soon as the history
- * slice this turn extracts is chosen: as captioned in that slice when the
- * replied-to message is in it, else its first image attachment. Same
- * mirror/fire-and-forget rules as prefetchTriggerReferenceCaptions.
  */
 export function prefetchRepliedImageCaption({
   message,
@@ -663,29 +627,21 @@ export function prefetchRepliedImageCaption({
 }): void {
   prefetch(async () => {
     const referenceId = message.reference?.messageId;
-    if (!referenceId) return;
+    if (!referenceId || extractedMessageIds.has(referenceId)) return;
     const referenced =
       recentMessages.get(referenceId) ??
       message.channel?.messages?.cache?.get(referenceId);
-    if (!referenced) return;
-    let url: string | null;
-    if (extractedMessageIds.has(referenceId)) {
-      const [firstImageUrl] =
-        await DiscordUtilityService.extractImageUrlsFromMessage(referenced);
-      url = firstImageUrl ?? null;
-    } else {
-      const imageAttachment = referenced.attachments?.find(
-        (attachment: import("discord.js").Attachment) =>
-          !!attachment.contentType?.startsWith("image/"),
-      );
-      url = imageAttachment
-        ? imageAttachment.proxyURL || imageAttachment.url
-        : null;
-    }
-    if (!url) return;
-    await AIService.captionImages([url], localMongo, "SMALL", {
-      askedBy: message,
-    });
+    const image = referenced?.attachments?.find(
+      (attachment: import("discord.js").Attachment) =>
+        !!attachment.contentType?.startsWith("image/"),
+    );
+    if (!image) return;
+    await AIService.captionImages(
+      [image.proxyURL || image.url],
+      localMongo,
+      "IMAGE",
+      { askedBy: message },
+    );
   });
 }
 
@@ -829,17 +785,20 @@ async function describeReferences(
   references: ReferenceImage[],
   localMongo: import("mongodb").MongoClient,
 ): Promise<string | null> {
-  if (references.length === 0) return null;
-  const { imagesMap } = await AIService.captionImages(
-    references.map(({ url }) => url),
-    localMongo,
-    "SMALL",
-  );
-  const captions = new Map(
-    [...imagesMap.values()].map(({ url, caption }) => [url, caption]),
-  );
-  for (const reference of references) {
-    reference.caption = captions.get(reference.url) ?? reference.caption;
+  const undescribed = references.filter(({ caption }) => !caption);
+  if (undescribed.length) {
+    const { imagesMap } = await AIService.captionImages(
+      undescribed.map(({ url }) => url),
+      localMongo,
+      "IMAGE",
+      { shown: true },
+    );
+    const captions = new Map(
+      [...imagesMap.values()].map(({ url, caption }) => [url, caption]),
+    );
+    for (const reference of undescribed) {
+      reference.caption = captions.get(reference.url);
+    }
   }
   return referencesBlock(references);
 }
@@ -949,13 +908,13 @@ export async function buildAndGenerateReply({
   // Messages whose ruled pictures this turn draws on (replied-to, chain,
   // re-uploaded files).
   let imageRuleRecords: ImageRulesRecord[] = [];
-  // The trigger's custom emojis ride as reference images with SMALL
-  // captions. Started now, awaited where they are added below — the
-  // captions don't depend on anything in between.
+  // The trigger's custom emojis ride as reference images. Started now,
+  // awaited where they are added below — the captions don't depend on
+  // anything in between.
   const emojisInMessagePromise = extractEmojisFromAllMessage(
     message,
     localMongo,
-    "SMALL",
+    { shown: true },
   );
   emojisInMessagePromise.catch(() => {}); // surfaces at its await below
   try {
@@ -1628,10 +1587,10 @@ export async function buildAndGenerateReply({
           const emojiName = emojiData
             ? emojiData.name
             : emojiObject.name || emoji;
-          const caption = emojiObject.caption || "";
           addReference(references, {
             url: emojiObject.url,
-            label: `Emoji: ${emojiName}${caption ? ` — ${caption}` : ""}`,
+            label: `Emoji: ${emojiName}`,
+            caption: emojiObject.caption,
           });
         }
       }

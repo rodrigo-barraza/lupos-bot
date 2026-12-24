@@ -42,6 +42,7 @@ import {
   avatarUrlOf,
   collectStickerPart,
   describePictures,
+  messagesSeen,
   extractEmojisFromAllMessage,
 } from "#root/services/discord/MessagePictures.ts";
 import type { MessagePicture } from "#root/services/discord/MessagePictures.ts";
@@ -85,7 +86,7 @@ export function prefetchMessageCaptions(
     ),
   );
   prefetch(() =>
-    extractEmojisFromAllMessage(message, localMongo, "EMOJI", askedFor),
+    extractEmojisFromAllMessage(message, localMongo, askedFor),
   );
   prefetch(() => collectStickerPart(message, localMongo, askedFor));
 }
@@ -230,6 +231,7 @@ export async function extractContentFromMessages(
   // are network round trips; they run concurrently and each message's
   // captions start as soon as its own links are resolved.
   const linkProbes: Promise<string[]>[] = [];
+  const seen = messagesSeen(recentXMessages, client.user!.id);
   const firstPassStartedAt = performance.now();
   /** Queue IMAGE captions for a message once its image URLs are known. */
   const queueImageCaptions = (recentMessage: Message) => {
@@ -239,7 +241,9 @@ export async function extractContentFromMessages(
     allPromises.images.push({
       message: recentMessage,
       promise: imageUrlsPromise.then((imageUrls) =>
-        describePictures(imageUrls, localMongo),
+        describePictures(imageUrls, localMongo, {
+          shown: seen.has(recentMessage.id),
+        }),
       ),
     });
   };
@@ -259,7 +263,6 @@ export async function extractContentFromMessages(
     // Pre-calculate message sequences
     const messageSequenceInfo = new Map();
     let currentSequenceAuthor = null;
-    let _currentSequenceStart = -1;
     let currentSequenceMessages: number[] = [];
 
     for (let i = 0; i < recentXMessages.length; i++) {
@@ -282,7 +285,6 @@ export async function extractContentFromMessages(
         }
         // Reset for bot message
         currentSequenceAuthor = null;
-        _currentSequenceStart = -1;
         currentSequenceMessages = [];
         // Bot messages don't get sequence info
         messageSequenceInfo.set(i, { xOfY: 0, total: 0 });
@@ -304,7 +306,6 @@ export async function extractContentFromMessages(
           }
           // Start new sequence
           currentSequenceAuthor = message.author.id;
-          _currentSequenceStart = i;
           currentSequenceMessages = [i];
         } else {
           // Same author - continue sequence
@@ -393,7 +394,10 @@ export async function extractContentFromMessages(
         // Queue emoji extraction
         allPromises.emojis.push({
           messageId: recentMessage.id,
-          promise: extractEmojisFromAllMessage(recentMessage, localMongo),
+          // The emojis of the message he answers are shown to him as well.
+          promise: extractEmojisFromAllMessage(recentMessage, localMongo, {
+            shown: isLastMessage,
+          }),
         });
 
         // Queue audio transcription
