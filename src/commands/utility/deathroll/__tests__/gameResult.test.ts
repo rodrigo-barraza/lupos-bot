@@ -1,8 +1,8 @@
+import type { Db } from "mongodb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import config from "#root/config.ts";
 import { collection, startOver } from "../../__tests__/support/gameHarness.ts";
 import type { GameState } from "../types.ts";
-import { MIN_RD, RD_DECREASE_PER_GAME } from "../mmr.ts";
+import { RD_DECREASE_PER_GAME } from "../mmr.ts";
 
 vi.mock(
   "#root/services/MongoService.ts",
@@ -11,6 +11,7 @@ vi.mock(
 );
 
 const { payGame } = await import("../persistence.ts");
+const { recountPlayers } = await import("../playerNumbers.ts");
 
 const DAY = 24 * 60 * 60_000;
 const GUILD = "guild";
@@ -35,19 +36,6 @@ async function save(result: "win" | "loss", day: number) {
     loserId,
     winnerInfo: named(winnerId),
     loserInfo: named(loserId),
-  });
-}
-
-/** What was known of the player when these games began. */
-function played(extra: Record<string, unknown> = {}) {
-  collection("DeathRollUserStats").documents.push({
-    userId: "player",
-    guildId: GUILD,
-    mmr: 1000,
-    rd: 100,
-    mmrSeason: config.DEATHROLL_SEASON,
-    lastPlayedAt: start,
-    ...extra,
   });
 }
 
@@ -118,39 +106,43 @@ describe("a deathroll that is settled after a newer one", () => {
     expect(statsOf("player").mmr).toBe(mmr);
     expect(statsOf("player").rd).toBeCloseTo(rd as number);
   });
-
-  it("moves a rating on that is older than the history", async () => {
-    played({ mmr: 1200 });
-    await save("win", 2);
-    const { mmr } = statsOf("player");
-    await save("loss", 1);
-    expect(statsOf("player").mmr).toBeLessThan(mmr as number);
-    expect(statsOf("player").mmr).toBeGreaterThan(1100);
-  });
-
-  it("keeps a best streak that is older than the history", async () => {
-    played({ bestStreak: 7 });
-    await save("win", 2);
-    await save("win", 1);
-    expect(statsOf("player")).toMatchObject({
-      currentStreak: 2,
-      bestStreak: 7,
-    });
-  });
 });
 
 describe("the rating's inactivity", () => {
   it("ends with the game, however late that is settled", async () => {
-    played();
-    await save("win", 10);
-    expect(statsOf("player").rd).toBeCloseTo(100 + 10 - RD_DECREASE_PER_GAME);
+    for (const day of [0, 0.1, 0.2, 0.3]) await save("win", day);
+    const { rd } = statsOf("player");
+    await save("win", 10.3);
+    expect(statsOf("player").rd).toBeCloseTo(
+      (rd as number) + 10 - RD_DECREASE_PER_GAME,
+    );
+  });
+});
+
+describe("numbers that were stored before streaks were counted", () => {
+  beforeEach(async () => {
+    for (const day of [1, 2, 3]) await save("win", day);
+    Object.assign(statsOf("player"), { bestStreak: 1, currentStreak: 1 });
   });
 
-  it("is not added by a late game that is older than the last one", async () => {
-    played({ rd: MIN_RD + 20 });
-    await save("loss", -1);
-    expect(statsOf("player").rd).toBeCloseTo(
-      MIN_RD + 20 - RD_DECREASE_PER_GAME,
-    );
+  it("are right again with the next game", async () => {
+    await save("loss", 4);
+    expect(statsOf("player")).toMatchObject({
+      currentStreak: -1,
+      bestStreak: 3,
+    });
+  });
+
+  it("are corrected by the recount, which first only says how many", async () => {
+    const db = { collection } as unknown as Db;
+    const expected = { players: 4, alreadyRight: 3, corrected: 1 };
+    expect(await recountPlayers(db, false)).toMatchObject(expected);
+    expect(statsOf("player").bestStreak).toBe(1);
+    expect(await recountPlayers(db, true)).toMatchObject(expected);
+    expect(statsOf("player")).toMatchObject({
+      currentStreak: 3,
+      bestStreak: 3,
+    });
+    expect(await recountPlayers(db, true)).toMatchObject({ alreadyRight: 4 });
   });
 });

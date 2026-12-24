@@ -1,3 +1,4 @@
+import config from "#root/config.ts";
 import { describe, it, expect } from "vitest";
 import {
   BASE_MMR,
@@ -7,6 +8,7 @@ import {
   RD_DECREASE_PER_GAME,
   computeLossStatsUpdate,
   computeWinStatsUpdate,
+  replayGames,
 } from "../mmr.ts";
 import type { UserStats } from "../types.ts";
 
@@ -110,5 +112,15 @@ describe("deathroll per-player stat updates", () => {
       const loss = computeLossStatsUpdate(stats, 1);
       expect(win.mmr - 1050).toBe(1050 - loss.mmr);
     });
+  });
+});
+
+describe("replayGames", () => {
+  it("starts a rating over with a season, and keeps the streak", () => {
+    const won = { winnerId: "a", endedAt: 1 };
+    const season = config.DEATHROLL_SEASON;
+    const stats = replayGames("a", [won, won, { ...won, season }]);
+    expect(stats?.mmr).toBe(replayGames("a", [{ ...won, season }])?.mmr);
+    expect(stats?.currentStreak).toBe(3);
   });
 });

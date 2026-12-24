@@ -197,6 +197,29 @@ export function computeLossStatsUpdate(
   };
 }
 
+/** What a player's numbers take from a game in the history. */
+export interface HistoryGame {
+  winnerId: string;
+  endedAt: number;
+  timeoutMultiplier?: number;
+  season?: UserStats["mmrSeason"];
+}
+
+/** A player's numbers after these games of theirs, given as they ended. */
+export function replayGames(userId: string, games: HistoryGame[]) {
+  let stats: Partial<UserStats> | null = null;
+  for (const { winnerId, endedAt, timeoutMultiplier, season } of games) {
+    const computeStats =
+      winnerId === userId ? computeWinStatsUpdate : computeLossStatsUpdate;
+    stats = {
+      ...computeStats(stats, timeoutMultiplier || 1, endedAt),
+      mmrSeason: season,
+      lastPlayedAt: endedAt,
+    };
+  }
+  return stats;
+}
+
 /**
  * Returns { title, emoji } for the given MMR value.
  */
