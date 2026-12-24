@@ -114,6 +114,10 @@ describe("rescrape:channels", () => {
 
   it("lets a live write land before the database is closed", async () => {
     void archiveWrites.inMessageOrder(["live"], async () => {
+      await vi.waitFor(() => expect(order).toContain("discord"), {
+        timeout: 4_000,
+      });
+      // Time enough for a shutdown that does not wait to close the database.
       await new Promise((resolve) => setTimeout(resolve, 20));
       order.push("live write");
     });

@@ -79,14 +79,25 @@ async function startProcess(...args: string[]) {
   await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-beforeEach(() => {
-  vi.clearAllMocks();
-  calls.readyListeners.length = 0;
+function isolateProcess() {
   // The process-wide handlers belong to the bot, not to the test runner.
   vi.spyOn(process, "on").mockReturnThis();
   for (const method of ["log", "warn", "error"] as const) {
     vi.spyOn(console, method).mockImplementation(() => {});
   }
+}
+
+// The first start compiles its modules, which outlasts a test's time on a
+// busy machine.
+beforeAll(async () => {
+  isolateProcess();
+  await startProcess();
+}, 60_000);
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  calls.readyListeners.length = 0;
+  isolateProcess();
 });
 
 afterEach(() => {
