@@ -813,7 +813,7 @@ async function luposOnReady(
 
     if (config.EMOJI_ID_FLAG && config.ROLE_ID_FLAG) {
       startIndependently("ReactJob", () =>
-        EventReactJob.startJob(client, mongo),
+        EventReactJob.startJob(client),
       );
     }
 

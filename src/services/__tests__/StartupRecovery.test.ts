@@ -74,6 +74,9 @@ for (const job of [
 ]) {
   vi.doMock(`#root/jobs/${job}.ts`, () => ({ default: { startJob() {} } }));
 }
+vi.mock("#root/services/discord/ArchiveCatchUp.ts", () => ({
+  default: { prepare: async () => {}, start: async () => {} },
+}));
 vi.mock("#root/services/discord/LaughOnlyAutoMod.ts", () => ({
   default: { start() {}, onExecution() {} },
 }));

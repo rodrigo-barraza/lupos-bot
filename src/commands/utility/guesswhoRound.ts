@@ -20,6 +20,7 @@ import type {
   Message,
 } from "discord.js";
 import { WRONG_GUESS_ROASTS } from "../../constants/GuessWhoConstants.ts";
+import { clipped } from "#root/services/discord/ReplyChunks.ts";
 import { getMongoDb } from "./commandUtils.ts";
 import { replyPrivately } from "./deathroll/posting.ts";
 import { GUESSWHO_CORRECT_GOLD } from "./gold/goldMath.ts";
@@ -106,7 +107,7 @@ function fitGuesses(lines: string[]): string {
         : `-# +${hidden} earlier guess${hidden === 1 ? "" : "es"}\n${shown}`;
     if (text.length <= FIELD_VALUE_LIMIT) return text;
   }
-  return (lines.at(-1) ?? "").slice(0, FIELD_VALUE_LIMIT);
+  return clipped(lines.at(-1) ?? "", FIELD_VALUE_LIMIT);
 }
 
 function quoteLines(text: string): string {

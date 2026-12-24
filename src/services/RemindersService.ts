@@ -36,6 +36,7 @@ import type {
 import type { Collection } from "mongodb";
 import MongoService from "#root/services/MongoService.ts";
 import { errorMessage, isRefusal } from "#root/services/discord/errors.ts";
+import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
 import {
   ActionError,
   assertBotCan,
@@ -399,7 +400,7 @@ export async function createReminder(
         await reminders.insertOne({ ...document });
         break;
       } catch (error: unknown) {
-        if ((error as { code?: number }).code !== 11000 || attempt >= 2) {
+        if (!isDuplicateKeyError(error) || attempt >= 2) {
           throw error;
         }
         document.id = newReminderId();

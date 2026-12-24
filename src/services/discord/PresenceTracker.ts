@@ -21,6 +21,7 @@ import config from "#root/config.ts";
 import { GAME_ROLE_MAPPINGS, MONGO_DB_NAME } from "#root/constants.ts";
 import { rolesVideogames } from "#root/arrays/roles.ts";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
+import { clipped } from "#root/services/discord/ReplyChunks.ts";
 import ScraperService from "#root/services/ScraperService.ts";
 import MongoService from "#root/services/MongoService.ts";
 import LogFormatter from "#root/formatters/LogFormatter.ts";
@@ -144,11 +145,7 @@ function buildStreamEmbed(
 
   // Add title from description (max 256 characters)
   if (metadata?.description) {
-    const title =
-      metadata.description.length > 256
-        ? metadata.description.substring(0, 253) + "..."
-        : metadata.description;
-    embed.setTitle(title);
+    embed.setTitle(clipped(metadata.description, 256));
   }
   return embed;
 }

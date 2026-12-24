@@ -108,7 +108,7 @@ async function handleReactionCreate(client: Client, mongo: MongoClient, reaction
   // No guild on a reaction in a DM.
   if (message.guild?.id !== config.GUILD_ID_PRIMARY) return;
 
-  await EventReactJob.processJob(client, mongo, reaction as MessageReaction, user as User);
+  await EventReactJob.processJob(client, reaction as MessageReaction, user as User);
 
   // Always sync regardless of channel — keeps the Messages
   // collection current for the SSE-powered DiscordChatComponent.

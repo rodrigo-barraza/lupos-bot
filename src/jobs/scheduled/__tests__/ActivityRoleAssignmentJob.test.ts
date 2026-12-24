@@ -22,6 +22,9 @@ const mongo = { db: () => db } as unknown as MongoClient;
 
 let job: typeof import("#root/jobs/scheduled/ActivityRoleAssignmentJob.ts");
 
+// The first load can take longer than a hook may on a busy machine.
+await import("#root/jobs/scheduled/ActivityRoleAssignmentJob.ts");
+
 beforeEach(async () => {
   vi.resetModules(); // who holds what is remembered per process
   db.reset();

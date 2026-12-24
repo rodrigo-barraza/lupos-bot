@@ -24,12 +24,12 @@ import type {
   TextChannel,
   User,
 } from "discord.js";
-import { replyChunks } from "#root/services/DiscordUtilityService.ts";
 import {
   mayBeRepeated,
   threadParentId,
 } from "#root/services/discord/ChannelVisibility.ts";
 import { isGone } from "#root/services/discord/ReadErrors.ts";
+import { clipped } from "#root/services/discord/ReplyChunks.ts";
 
 // Discord's limits on embeds.
 const FIELD_LIMIT = 1024;
@@ -277,11 +277,6 @@ export interface HighlightCardParts {
 /** Room for less than this is not worth a quote. */
 const SHORTEST_QUOTE = 40;
 
-/** Cut like a long reply, so that no ||spoiler|| is left open. */
-function clip(text: string, limit: number): string {
-  return text.length <= limit ? text : `${replyChunks(text, limit - 1)[0]}…`;
-}
-
 /** The message's own media, or, when it has none, the quoted message's. */
 function cardMedia(parts: HighlightCardParts): CardMedia {
   const { message, quote, tenorImage } = parts;
@@ -323,7 +318,7 @@ export function buildHighlightEmbeds(
     const room =
       MESSAGE_EMBEDS_LIMIT - embedLength(card.data) - quote.label.length;
     if (room >= SHORTEST_QUOTE) {
-      const value = clip(quote.content, Math.min(FIELD_LIMIT, room));
+      const value = clipped(quote.content, Math.min(FIELD_LIMIT, room));
       card.spliceFields(0, 0, { name: quote.label, value });
     }
   }

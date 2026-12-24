@@ -25,6 +25,7 @@ import config from "#root/config.ts";
 import { MONGO_DB_NAME } from "#root/constants.ts";
 import MongoService from "#root/services/MongoService.ts";
 import ButtonRouter from "#root/services/discord/ButtonRouter.ts";
+import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 
 export const MONTHS = [
@@ -56,7 +57,6 @@ const WHITEMANE_EMOJI = "<:whitemanejudge:880889135555047424>";
 // Discord API error: "Cannot send messages to this user" (DMs closed)
 const ERROR_CODE_DMS_CLOSED = 50007;
 // MongoDB: a document with that _id exists
-const ERROR_CODE_DUPLICATE_KEY = 11000;
 
 export interface UserBirthdayDocument {
   userId: string;
@@ -125,7 +125,7 @@ async function claimWelcome(userId: string): Promise<boolean> {
     await getWelcomeCollection().insertOne({ _id: userId, sentAt: new Date() });
     return true;
   } catch (error: unknown) {
-    if ((error as { code?: unknown })?.code === ERROR_CODE_DUPLICATE_KEY) {
+    if (isDuplicateKeyError(error)) {
       return false;
     }
     throw error;

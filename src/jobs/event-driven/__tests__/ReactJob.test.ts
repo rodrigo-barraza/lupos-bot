@@ -4,7 +4,6 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { MessageReaction, User } from "discord.js";
-import type { MongoClient } from "mongodb";
 import {
   makeFakeGuild,
   networkError,
@@ -20,12 +19,13 @@ vi.mock("#root/config.ts", () => ({
   },
 }));
 
-/** The job stores nothing. */
-const mongo = {} as MongoClient;
 const flagReaction = { emoji: { id: "55" } } as MessageReaction;
 
 type Job = typeof import("#root/jobs/event-driven/ReactJob.ts");
 let job: Job;
+// The first load can take longer than a hook may on a busy machine.
+await import("#root/jobs/event-driven/ReactJob.ts");
+
 /** A fresh process, over the same guild. */
 async function restart() {
   vi.resetModules();
@@ -44,7 +44,7 @@ afterEach(() => {
 });
 
 function react(scene: ReturnType<typeof makeFakeGuild>, userId: string) {
-  return job.default.processJob(scene.client, mongo, flagReaction, {
+  return job.default.processJob(scene.client, flagReaction, {
     id: userId,
   } as User);
 }
@@ -134,7 +134,7 @@ describe("ReactJob", () => {
       roleIds: [FLAG],
     });
     scene.removeRole.mockRejectedValueOnce(networkError());
-    await job.default.startJob(scene.client, mongo);
+    await job.default.startJob(scene.client);
     await vi.advanceTimersByTimeAsync(31 * MINUTE);
     expect(scene.holders(FLAG)).toEqual(["1"]);
     await vi.advanceTimersByTimeAsync(MINUTE);

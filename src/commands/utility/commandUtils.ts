@@ -14,6 +14,7 @@ import type {
   SlashCommandBuilder,
   SlashCommandIntegerOption,
   SlashCommandOptionsOnlyBuilder,
+  User,
 } from "discord.js";
 import { Db } from "mongodb";
 import { chromium } from "playwright";
@@ -197,6 +198,15 @@ export function getMedal(index: number): string {
     default:
       return "  ";
   }
+}
+
+/** The picture someone goes by in this server, or else everywhere. */
+export function serverAvatarOf(
+  { guild }: ChatInputCommandInteraction,
+  user: User,
+): string {
+  const member = guild?.members.cache.get(user.id);
+  return (member ?? user).displayAvatarURL({ size: 128 });
 }
 
 /** Discord's maximum embed description length. */

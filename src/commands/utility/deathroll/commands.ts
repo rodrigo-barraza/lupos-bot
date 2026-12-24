@@ -11,7 +11,7 @@ import type {
   User,
 } from "discord.js";
 import config from "#root/config.ts";
-import { truncateAtLineBoundary } from "../commandUtils.ts";
+import { serverAvatarOf, truncateAtLineBoundary } from "../commandUtils.ts";
 import {
   BASE_TIMEOUT_MINUTES,
   PLACEMENT_GAMES,
@@ -209,7 +209,7 @@ export async function executeDeathrollStats(
     const embed = new EmbedBuilder()
       .setTitle(`🎲 Deathroll Stats · Season ${config.DEATHROLL_SEASON}`)
       .setColor(0xe74c3c)
-      .setThumbnail(targetUser.displayAvatarURL({ size: 128 }))
+      .setThumbnail(serverAvatarOf(interaction, targetUser))
       .setTimestamp();
 
     if (!profile || profile.totalGames === 0) {

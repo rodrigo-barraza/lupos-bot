@@ -280,6 +280,10 @@ export class FakeMember {
     return until ? new Date(until) : null;
   }
 
+  displayAvatarURL() {
+    return "https://example.com/server-avatar.png";
+  }
+
   async timeout(duration: number | null) {
     discordCall("timeout");
     this.timeouts.push(duration);
@@ -311,6 +315,7 @@ export class FakeGuild {
   };
 
   members = {
+    cache: this.#members,
     me: { permissions: { has: () => true } },
     fetch: async (wanted: string | { user: string }) => {
       const id = typeof wanted === "string" ? wanted : wanted.user;

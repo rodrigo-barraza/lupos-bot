@@ -99,6 +99,8 @@ async function run(
 ): Promise<Reply> {
   const everyone = { [GUILD_ID]: [ViewChannel, ReadMessageHistory] };
   const requester = makeMember({ id: REQUESTER_ID, username: "ana" });
+  const displayAvatarURL = () => "https://example.com/ana.png";
+  Object.assign(requester.user, { displayAvatarURL });
   const guild = Object.assign(
     makeGuild({
       members: [

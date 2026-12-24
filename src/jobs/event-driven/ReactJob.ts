@@ -3,7 +3,6 @@ import { RoleHolders } from "#root/jobs/guildRoles.ts";
 import { runEvery } from "#root/jobs/schedule.ts";
 import config from "#root/config.ts";
 import type { Client, Guild, MessageReaction, User } from "discord.js";
-import type { MongoClient } from "mongodb";
 
 interface QueueItem {
   reaction: MessageReaction;
@@ -86,12 +85,11 @@ export async function clearReactors(client: Client): Promise<void> {
 }
 
 const ReactJob = {
-  async startJob(client: Client, _mongo: MongoClient): Promise<void> {
+  async startJob(client: Client): Promise<void> {
     runEvery("ReactJob", 1000 * 60, () => clearReactors(client));
   },
   async processJob(
     client: Client,
-    _mongo: MongoClient,
     reaction: MessageReaction,
     user: User,
   ): Promise<void> {

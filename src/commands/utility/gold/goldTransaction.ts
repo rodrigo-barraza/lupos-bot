@@ -18,6 +18,7 @@ import type {
   IndexSpecification,
 } from "mongodb";
 import utilities from "#root/utilities.ts";
+import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
 import { getMongoDb } from "../commandUtils.ts";
 
 /**
@@ -129,10 +130,6 @@ export async function checkTransactions() {
       utilities.errorMessage(error),
     );
   }
-}
-
-function isDuplicateKeyError(error: unknown) {
-  return (error as { code?: number }).code === 11000;
 }
 
 /** Thrown inside a transaction to undo it, because a rule says no. */

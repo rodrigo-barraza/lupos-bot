@@ -29,6 +29,9 @@ const mongo = {} as MongoClient;
 let getUserIdsForMonth: ReturnType<typeof vi.spyOn>;
 let assignBirthdayRoles: typeof import("#root/jobs/scheduled/BirthdayJob.ts").assignBirthdayRoles;
 
+// The first load can take longer than a hook may on a busy machine.
+await import("#root/jobs/scheduled/BirthdayJob.ts");
+
 beforeEach(async () => {
   vi.resetModules(); // the shared member list outlives a pass on purpose
   vi.useFakeTimers({ now: new Date("2026-12-24T10:00:00Z") });

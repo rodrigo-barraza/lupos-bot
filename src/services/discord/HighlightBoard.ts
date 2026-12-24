@@ -39,7 +39,7 @@ import type {
   StoredPost,
 } from "#root/services/discord/HighlightPosts.ts";
 import { isClosed, isGone } from "#root/services/discord/ReadErrors.ts";
-import utilities from "#root/utilities.ts";
+import { avatarUrlOf } from "#root/utilities/discord-format.ts";
 import BoundedMap from "#root/utilities/BoundedMap.ts";
 
 /** Different people whose reactions make a message a highlight. */
@@ -165,7 +165,7 @@ async function draw(
   const embeds = buildHighlightEmbeds({
     message,
     authorName,
-    avatarUrl: utilities.getDiscordAvatarUrl(author.id, author.avatar) || "",
+    avatarUrl: avatarUrlOf(author, message.member) ?? "",
     tally,
     quote,
     tenorImage,

@@ -21,6 +21,7 @@ import type {
   TranscriptionMapObject,
 } from "#root/services/AIService.ts";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
+import { avatarUrlOf } from "#root/utilities/discord-format.ts";
 import utilities from "#root/utilities.ts";
 import LogFormatter from "#root/formatters/LogFormatter.ts";
 import {
@@ -39,7 +40,6 @@ import type PrepTimings from "#root/services/discord/PrepTimings.ts";
 import { withLentContent } from "#root/services/discord/LentMessages.ts";
 import {
   allPicturesOf,
-  avatarUrlOf,
   canBeShown,
   collectStickerPart,
   describePictures,

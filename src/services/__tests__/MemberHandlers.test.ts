@@ -23,7 +23,12 @@ vi.mock("hex-color-to-color-name", () => ({
 }));
 vi.mock("#root/config.ts", () => ({ default: { GUILD_ID_PRIMARY: "1" } }));
 vi.mock("#root/wrappers/DiscordWrapper.ts", () => ({
-  default: { createClient: () => ({}), getClient: vi.fn(), clients: [] },
+  default: {
+    createClient: () => ({}),
+    getClient: vi.fn(),
+    login: vi.fn(),
+    clients: [],
+  },
 }));
 vi.mock("#root/services/MongoService.ts", () => ({
   default: { createClient: vi.fn(), getClient: () => ({}) },
@@ -48,6 +53,9 @@ vi.mock("#root/services/AccountGuardService.ts", () => ({
 }));
 vi.mock("#root/services/discord/RolePicker.ts", () => ({
   generateRolesEmbedMessage: refreshRolePicker,
+}));
+vi.mock("#root/services/discord/ArchiveCatchUp.ts", () => ({
+  default: { prepare: async () => {}, start: async () => {} },
 }));
 vi.mock("#root/formatters/LogFormatter.ts", () => ({
   default: new Proxy({}, { get: () => () => [] }),

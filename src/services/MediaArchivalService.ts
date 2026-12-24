@@ -13,6 +13,8 @@ import type { Message } from "discord.js";
 import crypto from "crypto";
 import { guardedFetch, readCapped } from "#root/utilities/GuardedFetch.ts";
 import { inferExtension } from "#root/utilities/MediaExtensions.ts";
+import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
+import { WEB_ADDRESS } from "#root/utilities/strings.ts";
 import MinioWrapper from "#root/wrappers/MinioWrapper.ts";
 import ScraperService from "#root/services/ScraperService.ts";
 import utilities from "#root/utilities.ts";
@@ -208,7 +210,7 @@ const MediaArchivalService = {
       hashCache.set(archiveRef.hash, archiveRef);
     } catch (error: unknown) {
       // Duplicate key is fine — another concurrent write won
-      if ((error as Error & { code?: number }).code !== 11000) {
+      if (!isDuplicateKeyError(error)) {
         console.error(`📦 MediaArchivalService: register error: ${(error as Error).message}`);
       }
     }
@@ -309,11 +311,11 @@ const MediaArchivalService = {
       }
 
       // Direct image URLs in content
-      const contentUrls = message.content.match(/https?:\/\/[^\s]+/g);
+      const contentUrls = message.content.match(new RegExp(WEB_ADDRESS, "g"));
       if (contentUrls) {
         for (let contentUrl of contentUrls) {
-          // Strip trailing angle brackets, parens, punctuation from Discord markdown
-          contentUrl = contentUrl.replace(/[>)}\].,;:!?]+$/, "");
+          // Strip the punctuation and Markdown of the sentence around it
+          contentUrl = contentUrl.replace(/[}\].,;:!?*|]+$/, "");
           if (contentUrl.includes("tenor.com/view/")) continue; // Already handled
           try {
             const isImage = await utilities.isImageUrl(contentUrl);

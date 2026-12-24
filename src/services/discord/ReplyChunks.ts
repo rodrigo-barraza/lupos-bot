@@ -123,6 +123,11 @@ function endOfMessage(
   }
 }
 
+/** Cut like a long reply, so that no ||spoiler|| is left open. */
+export function clipped(text: string, limit: number): string {
+  return text.length <= limit ? text : `${replyChunks(text, limit - 1)[0]}…`;
+}
+
 /** The reply as messages of at most `limit` characters. */
 export function replyChunks(text: string, limit: number): string[] {
   const blocks = blocksOf(text);

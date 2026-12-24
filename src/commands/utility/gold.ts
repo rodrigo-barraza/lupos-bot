@@ -12,6 +12,7 @@ import {
   clearGameTimeoutRecord,
   isGameTimeout,
   isTimedOut,
+  serverAvatarOf,
 } from "./commandUtils.ts";
 import {
   claimDaily,
@@ -52,7 +53,7 @@ async function executeBalance(interaction: ChatInputCommandInteraction) {
   const embed = new EmbedBuilder()
     .setTitle(`${GOLD_EMOJI} Gold Balance`)
     .setColor(GOLD_COLOR)
-    .setThumbnail(targetUser.displayAvatarURL({ size: 128 }))
+    .setThumbnail(serverAvatarOf(interaction, targetUser))
     .setTimestamp();
 
   if (!wallet) {

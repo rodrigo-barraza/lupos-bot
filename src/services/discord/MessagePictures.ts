@@ -17,7 +17,7 @@ import type {
   PictureFailure,
 } from "#root/services/AIService.ts";
 import type { StickerPart } from "#root/services/discord/MessageEnvelope.ts";
-import utilities from "#root/utilities.ts";
+import { avatarUrlOf } from "#root/utilities/discord-format.ts";
 
 /** One picture of a message, as the prompt shows it. */
 export interface MessagePicture {
@@ -202,19 +202,6 @@ export async function collectStickerPart(
     // Handle for image tools — Discord sticker CDN URLs are plain http(s)
     ...(sticker.url?.startsWith("http") ? { url: sticker.url } : {}),
   };
-}
-
-/** Someone's picture: their avatar for this server, else their own. */
-export function avatarUrlOf(user: User, member?: GuildMember | null) {
-  if (!user.avatar && !member?.avatar) return null;
-  return utilities.getDiscordAvatarUrl(
-    user.id,
-    user.avatar,
-    512,
-    member?.avatar
-      ? { guildId: member.guild.id, avatarHash: member.avatar }
-      : null,
-  );
 }
 
 /**

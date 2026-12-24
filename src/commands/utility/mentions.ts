@@ -8,6 +8,7 @@ import {
   addTimePeriodOptions,
   resolvePeriod,
   getMedal,
+  serverAvatarOf,
 } from "./commandUtils.ts";
 import { COUNTED_MESSAGES } from "#root/constants/QueryFilters.ts";
 import { scopeStatsToEveryone } from "#root/services/discord/ChannelVisibility.ts";
@@ -74,10 +75,7 @@ export default {
         text: `From ${startDate.toLocaleDateString()} to ${now.toLocaleDateString()}`,
       });
 
-    // Set thumbnail to target user's avatar
-    if (targetUser.avatar) {
-      embed.setThumbnail(targetUser.displayAvatarURL());
-    }
+    embed.setThumbnail(serverAvatarOf(interaction, targetUser));
 
     // Add leaderboard fields
     if (mentioners.length === 0) {

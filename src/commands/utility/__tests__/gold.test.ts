@@ -63,6 +63,13 @@ describe("/gold balance", () => {
   const description = async () =>
     (await run(alice, "balance")).embeds[0].data.description;
 
+  it("shows the picture they go by in this server", async () => {
+    const [embed] = (await run(alice, "balance")).embeds;
+    expect(embed.data.thumbnail?.url).toBe(
+      "https://example.com/server-avatar.png",
+    );
+  });
+
   it("shows a streak only while the next claim would continue it", async () => {
     const claimed = { dailyStreak: 6, bestDailyStreak: 6 };
     Object.assign(wallet("11")!, claimed, { lastDailyAt: Date.now() - HOUR });

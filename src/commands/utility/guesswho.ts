@@ -13,6 +13,7 @@ import {
 } from "./commandUtils.ts";
 import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
 import { computeVisibleChannels } from "#root/services/discord/ChannelVisibility.ts";
+import { clipped } from "#root/services/discord/ReplyChunks.ts";
 import { playRound } from "./guesswhoRound.ts";
 import type { GuessOption } from "./guesswhoRound.ts";
 
@@ -302,10 +303,7 @@ export default {
     shuffleArray(allOptions);
 
     // Truncate message if too long
-    let displayContent = message.content;
-    if (displayContent.length > 500) {
-      displayContent = displayContent.substring(0, 497) + "...";
-    }
+    const displayContent = clipped(message.content, 500);
 
     await playRound(
       interaction,

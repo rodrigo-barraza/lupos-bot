@@ -24,7 +24,7 @@ import {
   recordDeletedThread,
 } from "#root/services/discord/DeletedThreads.ts";
 import { listShownChannels } from "#root/services/discord/HighlightPosts.ts";
-import { archivableChannels } from "#root/services/discord/MessageArchive.ts";
+import { archivableChannels } from "#root/services/discord/ArchivableChannels.ts";
 import ReactionHighlights from "#root/services/discord/ReactionHighlights.ts";
 
 /** Slow enough to leave Discord's rate limits to the members' requests. */

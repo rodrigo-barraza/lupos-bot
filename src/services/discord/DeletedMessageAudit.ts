@@ -8,18 +8,22 @@
 // ============================================================
 
 import { EmbedBuilder, embedLength } from "discord.js";
-import type { Client, Message, TextChannel } from "discord.js";
+import type { Client, GuildMember, Message, TextChannel } from "discord.js";
 import type { Document, MongoClient } from "mongodb";
 import config from "#root/config.ts";
 import { MONGO_DB_NAME } from "#root/constants.ts";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 import { errorMessage } from "#root/services/discord/errors.ts";
+import { clipped } from "#root/services/discord/ReplyChunks.ts";
 import utilities from "#root/utilities.ts";
+import { avatarUrlOf } from "#root/utilities/discord-format.ts";
 
 const DELETED_COLOR = 0xed4245; // Discord red color
 
 /** What Discord takes of text in the embeds of one message together. */
 const MESSAGE_EMBED_TEXT_LIMIT = 6000;
+/** Discord takes at most this many characters in one field. */
+const FIELD_LIMIT = 1024;
 
 /** Deletions shown in full before a burst is summarised... */
 export const ENTRY_ALLOWANCE = 10;
@@ -46,7 +50,7 @@ export interface DeletedMessage {
   guildId: string;
   channelId: string;
   authorId: string;
-  authorAvatar: string;
+  authorAvatarUrl: string | null;
   authorIsBot: boolean;
   /** Null when nothing is known of who wrote it. */
   name: string | null;
@@ -70,7 +74,7 @@ export function deletedFromMessage(message: Message): DeletedMessage {
     guildId: message.guildId ?? "",
     channelId: message.channelId,
     authorId: message.author.id,
-    authorAvatar: message.author.avatar ?? "",
+    authorAvatarUrl: avatarUrlOf(message.author, message.member),
     authorIsBot: message.author.bot,
     name: DiscordUtilityService.getDisplayNameFromUserOrMember({
       member: message.member ?? undefined,
@@ -111,7 +115,10 @@ function deletedFromDocument(document: Document): DeletedMessage {
     guildId: document.guildId ?? "",
     channelId: document.channelId,
     authorId: author.id ?? "",
-    authorAvatar: author.avatar ?? "",
+    authorAvatarUrl: avatarUrlOf(author, {
+      avatar: document.member?.avatar,
+      guild: { id: document.guildId },
+    } as GuildMember),
     authorIsBot: Boolean(author.bot),
     name:
       author.displayName ??
@@ -151,10 +158,6 @@ export async function deletedFromArchive(
   }
 }
 
-function clip(text: string, limit: number): string {
-  return text.length > limit ? `${text.substring(0, limit - 3)}...` : text;
-}
-
 function buildMainEmbed(client: Client, deleted: DeletedMessage) {
   const channelName = DiscordUtilityService.getChannelName(
     client,
@@ -170,9 +173,7 @@ function buildMainEmbed(client: Client, deleted: DeletedMessage) {
     .setURL(messageURL)
     .setAuthor({
       name: deleted.name as string,
-      iconURL:
-        utilities.getDiscordAvatarUrl(deleted.authorId, deleted.authorAvatar) ||
-        undefined,
+      iconURL: deleted.authorAvatarUrl ?? undefined,
       url: messageURL,
     })
     .setColor(DELETED_COLOR)
@@ -180,7 +181,7 @@ function buildMainEmbed(client: Client, deleted: DeletedMessage) {
     .setFooter({ text: `ID: ${deleted.id} • User ID: ${deleted.authorId}` });
 
   if (deleted.content) {
-    embed.setDescription(clip(deleted.content, 4096));
+    embed.setDescription(clipped(deleted.content, 4096));
   } else if (deleted.attachments.length + deleted.stickers.length === 0) {
     embed.setDescription("*No text content*");
   }
@@ -201,7 +202,7 @@ async function addRepliedMessage(
     const replied = await channel.messages.fetch(repliesTo.messageId);
     embed.addFields({
       name: `↩️ Replying to ${replied.author?.tag || "Unknown User"}`,
-      value: clip(replied.content || "*No text content*", 1024),
+      value: clipped(replied.content || "*No text content*", FIELD_LIMIT),
       inline: false,
     });
   } catch {
@@ -211,6 +212,17 @@ async function addRepliedMessage(
       value: "*[Original message unavailable]*",
     });
   }
+}
+
+/** The lines that fit a field whole, for half a link is no link. */
+function fitField(lines: string[]): string {
+  for (let count = lines.length; count > 1; count--) {
+    const rest = lines.length - count;
+    const more = rest > 0 ? [`… and ${rest} more`] : [];
+    const text = [...lines.slice(0, count), ...more].join("\n");
+    if (text.length <= FIELD_LIMIT) return text;
+  }
+  return clipped(lines[0], FIELD_LIMIT);
 }
 
 /** Lists the attachments; returns embeds for the images past the first. */
@@ -227,7 +239,7 @@ function addAttachments(
   });
   embed.addFields({
     name: `📎 Attachments (${attachments.length})`,
-    value: lines.join("\n").substring(0, 1024),
+    value: fitField(lines),
     inline: false,
   });
 
@@ -245,10 +257,9 @@ function addStickers(embed: EmbedBuilder, stickers: DeletedSticker[]): void {
   if (stickers.length === 0) return;
   embed.addFields({
     name: `🎴 Stickers (${stickers.length})`,
-    value: stickers
-      .map((sticker) => `**${sticker.name}** • [View](${sticker.url})`)
-      .join("\n")
-      .substring(0, 1024),
+    value: fitField(
+      stickers.map((sticker) => `**${sticker.name}** • [View](${sticker.url})`),
+    ),
     inline: false,
   });
   // Show first sticker if no attachments were shown
@@ -263,7 +274,7 @@ function fitToMessage(embed: EmbedBuilder): void {
   const { description = "" } = embed.data;
   const excess = embedLength(embed.data) - MESSAGE_EMBED_TEXT_LIMIT;
   if (excess > 0) {
-    embed.setDescription(clip(description, description.length - excess));
+    embed.setDescription(clipped(description, description.length - excess));
   }
 }
 
@@ -312,7 +323,7 @@ async function postSummary(client: Client): Promise<void> {
   await post(client, [
     new EmbedBuilder()
       .setTitle(`🗑️ ${total} more deleted message${total === 1 ? "" : "s"}`)
-      .setDescription(clip(lines.join("\n"), 4096))
+      .setDescription(clipped(lines.join("\n"), 4096))
       .setColor(DELETED_COLOR)
       .setTimestamp(new Date()),
   ]);

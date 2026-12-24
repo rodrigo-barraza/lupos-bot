@@ -32,7 +32,7 @@ vi.mock("#root/services/DiscordUtilityService.ts", () => ({
     return run;
   },
 }));
-vi.mock("#root/services/discord/MessageArchive.ts", () => ({
+vi.mock("#root/services/discord/ArchivableChannels.ts", () => ({
   archivableChannels: fakes.archivableChannels,
 }));
 vi.mock("#root/services/discord/ReactionHighlights.ts", () => ({

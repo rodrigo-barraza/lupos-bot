@@ -63,6 +63,7 @@ const uncached = (id: string, fields: Record<string, unknown> = {}) => ({
 interface PostedEmbed {
   data: {
     title?: string;
+    author?: { icon_url?: string };
     description?: string;
     image?: { url: string };
     fields?: { name: string; value: string }[];
@@ -148,7 +149,7 @@ describe("a deleted message this process does not hold", () => {
     };
     const archive = archiveOf(
       archived("1", {
-        content: "w".repeat(4_000),
+        content: "w".repeat(4_096),
         attachments: Array.from({ length: 10 }, () => file),
         reference: { channelId: "general", messageId: "0" },
       }),
@@ -162,7 +163,24 @@ describe("a deleted message this process does not hold", () => {
     const [entry] = posts();
     expect(entry.fields).toHaveLength(2);
     expect(embedLength(entry as never)).toBe(6_000);
-    expect(entry.description).toMatch(/^w{3000,}\.\.\.$/);
+    expect(entry.description).toMatch(/^w{3000,}…$/);
+    expect(entry.fields?.[1].value).toMatch(
+      /^(\*\*\d\.\*\* \[.*\]\(.*\) • .*\n)+… and \d more$/,
+    );
+  });
+
+  it("is shown with the picture its author has in this server", async () => {
+    const archive = archiveOf(
+      archived("1", { member: { displayName: "Someone", avatar: "abc" } }),
+    );
+    await DeletedMessageLogger.handleMessageDelete(
+      client,
+      archive.mongo,
+      uncached("1") as never,
+    );
+    expect(posts()[0].author?.icon_url).toContain(
+      "/guilds/guild/users/7/avatars/abc",
+    );
   });
 
   it("is only marked when it is nobody's to see: another server, a bot, no copy", async () => {
