@@ -254,10 +254,24 @@ describe("CensorService", () => {
       "Dick Van Dyke",
       "a honky tonk bar",
       "spick and span",
+      "splice the video, then a spliced loop and some gene-splicing",
+      "the zamboni from Kilkenny",
+      "Fagan and Sambora",
+      "a silklike, milklike sheen",
+      "inauspiciously quiet",
+      "the darkliest corner",
+      "a pollack fillet with fagottini",
     ])("lets %s through", (text) => {
       expect(CensorService.containsFlaggedWords(text)).toBe(false);
       expect(CensorService.removeFlaggedWords(text)).toBe(text);
     });
+
+    it.each(["spllc", "sp.lic", "kliike", "k!ke", "faggan0t", "sambo"])(
+      "still catches %s beside them",
+      (text) => {
+        expect(CensorService.containsFlaggedWords(`splice ${text}`)).toBe(true);
+      },
+    );
 
     it("a harmless phrase does not cover the slur beside it", () => {
       expect(CensorService.containsFlaggedWords("maine coon, you coon")).toBe(
@@ -289,6 +303,18 @@ describe("CensorService", () => {
       const censored = CensorService.removeFlaggedWords(`${link} you kike`);
       expect(censored).toContain(link);
       expect(censored).not.toContain("kike");
+    });
+
+    it.each([
+      ["a labelled link", "[a page](https://example.com/a)"],
+      ["one with brackets of its own", "[a](https://example.com/a_(b))"],
+      ["one labelled by itself", "[https://a.example](https://a.example)"],
+      ["one without a preview", "[a](<https://example.com/a>)"],
+    ])("reads what is stuck to the end of %s", (_, link) => {
+      expect(CensorService.containsFlaggedWords(`${link}kike`)).toBe(true);
+      expect(CensorService.removeFlaggedWords(`${link}kike`)).toBe(
+        `${link}||****||`,
+      );
     });
 
     it("still reads the words around a link", () => {

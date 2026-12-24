@@ -3,13 +3,36 @@
 // ============================================================
 
 /**
+ * A web address, as a regular-expression source. It ends at white space,
+ * at an angle bracket, and where the Markdown around it goes on: at the
+ * `](` after a label, and at a closing parenthesis it did not open itself.
+ */
+const LINK =
+  "https?://(?:\\((?:[^\\s<>()]|\\([^\\s<>()]*\\))*\\)|\\](?!\\()|[^\\s<>()\\]])+";
+
+/**
  * A link, or a whole Discord token — `<@ID>`, `<@!ID>`, `<@&ID>`, `<#ID>`,
  * `<:name:ID>`, `<a:name:ID>`, `</command:ID>`, `<t:SECONDS:R>` — as a
  * regular-expression source. Text that is repaired, censored or cut goes
  * around these: a change inside one leaves broken text in the channel.
  */
 export const LINK_OR_TOKEN =
-  "https?://[^\\s<>]+|<(?:@[!&]?\\d+|#\\d+|a?:\\w+:\\d+|/[^:>]+:\\d+|t:-?\\d+(?::\\w)?)>";
+  `${LINK}|` +
+  "<(?:@[!&]?\\d+|#\\d+|a?:\\w+:\\d+|/[^:>]+:\\d+|t:-?\\d+(?::\\w)?)>";
+
+/** A labelled link, or one whose preview `<…>` holds back, with its marks. */
+export const MARKED_LINK = `\\[[^\\]\\n]*\\]\\(<?${LINK}>?\\)|<${LINK}>`;
+
+const CHARACTERS = new Intl.Segmenter("en", { granularity: "grapheme" });
+
+/**
+ * The last place at or before `at` to cut the text without splitting what
+ * a reader sees as one character: an emoji of several parts, a flag, a
+ * letter and its accents.
+ */
+export function characterBoundary(text: string, at: number): number {
+  return CHARACTERS.segment(text).containing(at)?.index ?? at;
+}
 
 const MENTIONS_TO_FIX = new RegExp(
   `(?<whole>${LINK_OR_TOKEN})` +

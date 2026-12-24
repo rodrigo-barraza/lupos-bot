@@ -28,6 +28,7 @@ import type { Message } from "discord.js";
 import config from "#root/config.ts";
 import PrismService from "#root/services/PrismService.ts";
 import { isSnowflakeAfter } from "#root/services/discord/ChannelSessionCache.ts";
+import { characterBoundary } from "#root/utilities/strings.ts";
 
 /** Ambient knobs — the one place these numbers live. */
 export const AMBIENT_LIMITS = {
@@ -326,7 +327,7 @@ function transcriptLine(
     .replace(/\s+/g, " ")
     .trim();
   if (text.length > AMBIENT_LIMITS.maxLineChars) {
-    text = `${text.slice(0, AMBIENT_LIMITS.maxLineChars)}…`;
+    text = `${text.slice(0, characterBoundary(text, AMBIENT_LIMITS.maxLineChars))}…`;
   }
   if (transcriptMessage.attachments?.size) text += " [attachment]";
   if (transcriptMessage.stickers?.size) text += " [sticker]";

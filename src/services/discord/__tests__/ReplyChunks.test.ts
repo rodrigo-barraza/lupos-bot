@@ -64,6 +64,8 @@ describe("replyChunks", () => {
       `https://example.com/${"path/".repeat(20)}`,
       "<@124296008548089858>",
       "[the page](https://example.com/page)",
+      "[the page](https://example.com/page_(wolf))",
+      "<https://example.org/page>",
     ]) {
       const lead = `${"x".repeat(1990)}`;
       expect(replyChunks(`${lead}${whole} end`, 2000)).toEqual([
@@ -77,6 +79,24 @@ describe("replyChunks", () => {
     const chunks = replyChunks(`${"x".repeat(1999)}🐺 tail`, 2000);
     expect(chunks[0]).toBe("x".repeat(1999));
     expect(chunks[1].startsWith("🐺")).toBe(true);
+  });
+
+  it.each(["👍🏽", "🇨🇦", "👩‍💻", "e\u0301"])(
+    "never splits %s, wherever in it the limit falls",
+    (character) => {
+      for (let inside = 1; inside < character.length; inside++) {
+        const lead = "x".repeat(2000 - inside);
+        expect(replyChunks(`${lead}${character} tail`, 2000)).toEqual([
+          lead,
+          `${character} tail`,
+        ]);
+      }
+    },
+  );
+
+  it("still cuts a character longer than a message", () => {
+    const chunks = replyChunks(`e${"\u0301".repeat(2500)}`, 2000);
+    expect(chunks.map((chunk) => chunk.length)).toEqual([2000, 501]);
   });
 
   it("cuts at the limit when no spoiler is open there", () => {

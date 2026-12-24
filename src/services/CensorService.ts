@@ -78,6 +78,9 @@ const WHITELISTED_WORDS = [
   "niggled",
   "niggling",
   "niggles",
+  "sniggerer",
+  "sniggerers",
+  "sniggeringly",
 
   // "fag" / "faggot" false positives
   "leafage",
@@ -89,6 +92,22 @@ const WHITELISTED_WORDS = [
   "fagoting",
   "faggoting",
   "fagin",
+  "fagins",
+  "fagan",
+  "fagans",
+  "fagen",
+  "fagotto",
+  "fagotti",
+  "fagottini",
+  "contrafagotto",
+  "fagus",
+  "nothofagus",
+  "solidago",
+  "antofagasta",
+  "riffage",
+  "staffage",
+  "wharfager",
+  "wharfagers",
 
   // "coon" false positives (the cat breed is an ALLOWED_PHRASE)
   "raccoon",
@@ -105,6 +124,11 @@ const WHITELISTED_WORDS = [
   "coonhounds",
   "coonskin",
   "coonskins",
+  "coondog",
+  "coondogs",
+  "puccoon",
+  "puccoons",
+  "laocoon",
 
   // "spic" / "spick" false positives
   "despicable",
@@ -145,11 +169,42 @@ const WHITELISTED_WORDS = [
   "hospice",
   "hospices",
   "aspic",
+  "aspics",
   "allspice",
   "allspices",
+  "spicebush",
+  "spicebushes",
+  "spiceberry",
+  "spica",
+  "spiccato",
+  "spicoli",
+  "splice",
+  "spliced",
+  "splicer",
+  "splicers",
+  "splices",
+  "splicing",
+  "splicings",
+  "unspliced",
+  "inauspiciously",
+  "inauspiciousness",
+  "conspicuousness",
+  "inconspicuousness",
+  "suspiciousness",
+  "unsuspiciously",
+  "unsuspiciousness",
+  "oversuspicious",
+  "perspicaciously",
+  "perspicaciousness",
+  "perspicuously",
+  "despicableness",
+  "haruspices",
 
   // "chink" false positives
   "pachinko",
+  "pachinkos",
+  "chinkapin",
+  "chinkapins",
 
   // "jap" false positives
   "japan",
@@ -160,6 +215,12 @@ const WHITELISTED_WORDS = [
   "japed",
   "japing",
   "japonica",
+  "japonicas",
+  "japery",
+  "japanned",
+  "japanning",
+  "japheth",
+  "prajapati",
 
   // "paki" false positives
   "pakistan",
@@ -168,6 +229,7 @@ const WHITELISTED_WORDS = [
 
   // "kraut" false positives
   "sauerkraut",
+  "sauerkrauts",
   "krautrock",
 
   // "wop" false positives
@@ -185,12 +247,14 @@ const WHITELISTED_WORDS = [
   "swopped",
   "swopping",
   "twopence",
+  "twopences",
   "twopenny",
 
   // "dago" false positives
   "dagoba",
   "dagobah",
   "dagon",
+  "dagobert",
   "dagoth",
   "pedagog",
   "pedagogs",
@@ -201,6 +265,10 @@ const WHITELISTED_WORDS = [
   "pedagogies",
   "pedagogue",
   "pedagogues",
+  "pedagogics",
+  "pedagogist",
+  "pedagogists",
+  "pedagoguery",
 
   // "dyke" false positives
   "vandyke",
@@ -211,9 +279,25 @@ const WHITELISTED_WORDS = [
   "diked",
   "diking",
 
+  // "darkie" / "polack" / "honkey" / "sambo" false positives
+  "darklier",
+  "darkliest",
+  "pollack",
+  "pollacks",
+  "shonky",
+  "sambora",
+  "sambourne",
+  "zamboni",
+  "zambonis",
+
   // "gook" false positives
   "gobbledegook",
   "gobbledygook",
+  "gobbledygooks",
+
+  // "kike" false positives
+  "kilkenny",
+  "kilkeel",
 
   // "kys" false positives
   "skyscraper",
@@ -222,6 +306,9 @@ const WHITELISTED_WORDS = [
   "skyscapes",
   "skyscraping",
   "skys",
+  "skysail",
+  "skysails",
+  "whiskys",
 
   // "retard" / "tard" false positives (if ever re-enabled)
   "firecracker",
@@ -278,6 +365,8 @@ const UNTOUCHED_TEXT = new RegExp(
     "\\bhonky[\\s-]?tonks?\\b",
     "\\bspick[\\s-]+and[\\s-]+span\\b",
     "\\b\\d+pics?\\b",
+    // "milklike": an l reads as an i.
+    "\\b[a-z]{2,}klike\\b",
   ].join("|"),
   "gi",
 );

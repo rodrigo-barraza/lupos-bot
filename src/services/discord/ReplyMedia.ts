@@ -12,6 +12,7 @@ import type { AttachmentPayload } from "discord.js";
 import config from "#root/config.ts";
 import { isPublicUrl, readCapped } from "#root/utilities/GuardedFetch.ts";
 import { inferExtension } from "#root/utilities/MediaExtensions.ts";
+import { characterBoundary } from "#root/utilities/strings.ts";
 
 const FETCH_TIMEOUT_MS = 30_000;
 const RETRY_DELAY_MS = 1_000;
@@ -126,8 +127,8 @@ async function inWords({ kind, reference }: MadeMedia): Promise<string> {
  * rebuild of the conversation can say what it shows.
  */
 const describedBy = (prompt: string) => ({
-  name: prompt.substring(0, 240),
-  description: prompt.substring(0, 1000),
+  name: prompt.slice(0, characterBoundary(prompt, 240)),
+  description: prompt.slice(0, characterBoundary(prompt, 1000)),
 });
 
 /** Gather everything the reply attaches, fetching the files side by side. */

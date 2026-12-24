@@ -9,7 +9,11 @@
 // punchline stays hidden and every line of code stays code.
 // ============================================================
 
-import { LINK_OR_TOKEN } from "#root/utilities/strings.ts";
+import {
+  characterBoundary,
+  LINK_OR_TOKEN,
+  MARKED_LINK,
+} from "#root/utilities/strings.ts";
 
 interface Span {
   start: number;
@@ -27,7 +31,7 @@ const CODE = /```(?<head>[\w+#.-]*\n)?[\s\S]*?(?:```|$)|`[^`\n]*`/g;
 const SPOILER = /\|\|[\s\S]*?(?:\|\||$)/g;
 /** What no cut may split, beside the marks of a code block. */
 const WHOLE = new RegExp(
-  `\\[[^\\]\\n]*\\]\\([^)\\s]+\\)|${LINK_OR_TOKEN}|\\|\\||\`[^\`\\n]+\``,
+  `${MARKED_LINK}|${LINK_OR_TOKEN}|\\|\\||\`[^\`\\n]+\``,
   "g",
 );
 
@@ -91,6 +95,9 @@ function pauseBefore(
   }
   const split = whole.find(splitBy(at));
   if (split && split.start > start) return split.start;
+  const boundary = characterBoundary(text, at);
+  if (boundary > start) return boundary;
+  // One character that outruns a whole message: only its halves stay whole.
   const last = text.charCodeAt(at - 1);
   return last >= 0xd800 && last <= 0xdbff ? at - 1 : at;
 }

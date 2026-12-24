@@ -14,6 +14,7 @@
 // member and never what was searched for (Prism's toolLabel quotes it).
 
 import { humanizeToolName } from "@rodrigo-barraza/utilities-library";
+import { characterBoundary } from "#root/utilities/strings.ts";
 import type { PrismSseEvent } from "#root/types/prism.ts";
 
 const THROTTLE_MS = 4000;
@@ -312,7 +313,7 @@ export class AgentStatusTracker {
     const now = Date.now();
     const truncated =
       status.length > STATUS_MAX_CHARS
-        ? `${status.slice(0, STATUS_MAX_CHARS - 1)}…`
+        ? `${status.slice(0, characterBoundary(status, STATUS_MAX_CHARS - 1))}…`
         : status;
     if (!force) {
       if (now - this.lastPushedAt < THROTTLE_MS) return;

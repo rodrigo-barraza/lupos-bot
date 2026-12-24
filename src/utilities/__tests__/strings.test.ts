@@ -1,7 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { fixBareMentions } from "#root/utilities/strings.ts";
+import {
+  characterBoundary,
+  fixBareMentions,
+} from "#root/utilities/strings.ts";
 
 const ID = "124296008548089858";
+
+describe("characterBoundary", () => {
+  it("is the place itself unless a character stands across it", () => {
+    expect(characterBoundary("wolf", 2)).toBe(2);
+    expect(characterBoundary("ab👍🏽", 4)).toBe(2);
+    expect(characterBoundary("wolf", 9)).toBe(9);
+  });
+});
 
 describe("fixBareMentions", () => {
   it.each([
@@ -9,6 +20,7 @@ describe("fixBareMentions", () => {
     [`hey ${ID}> you`, `hey <@${ID}> you`],
     [`(@${ID}, @${ID})`, `(<@${ID}>, <@${ID}>)`],
     [`nice <kek:${ID}>`, `nice <:kek:${ID}>`],
+    [`[a](https://a.example/b)@${ID}`, `[a](https://a.example/b)<@${ID}>`],
   ])("repairs %s", (broken, repaired) => {
     expect(fixBareMentions(broken)).toBe(repaired);
   });
