@@ -53,7 +53,7 @@ function resolveProvider(type: string): string {
 // Streaming agent turns can run far past the 120s default while tools
 // execute — the abort signal covers the whole SSE read, so give it the
 // same ceiling prism-service allows an agentic loop.
-const AGENT_STREAM_TIMEOUT_MS = 600_000;
+export const AGENT_STREAM_TIMEOUT_MS = 600_000;
 
 // POST /agent/stop is a registry lookup on Prism's side — a slow answer
 // means Prism is struggling, and the stop is best effort anyway.

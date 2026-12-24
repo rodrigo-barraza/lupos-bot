@@ -8,6 +8,7 @@ vi.mock("discord.js", () => {
     login = vi.fn();
     options: Record<string, unknown> = {};
     readyAt: Date | null = null;
+    ws = { destroyed: false };
     handlers: Record<string, (...args: unknown[]) => void> = {};
     rest = {
       setToken: vi.fn(),
@@ -101,6 +102,7 @@ const {
   hasGatewayIntent,
   isMessageContentWithheld,
   assertGuildMembersIntent,
+  MAX_RETRY_DELAY,
 } = wrapperModule;
 const { Client, IntentsBitField } = await import("discord.js");
 
@@ -108,6 +110,7 @@ type MockClient = InstanceType<typeof Client> & {
   handlers: Record<string, (...args: unknown[]) => void>;
   rest: { setToken: ReturnType<typeof vi.fn>; get: ReturnType<typeof vi.fn> };
   login: ReturnType<typeof vi.fn>;
+  ws: { destroyed: boolean };
 };
 
 // Mock intent values (see the GatewayIntentBits mock above).
@@ -196,6 +199,90 @@ describe("DiscordWrapper", () => {
     client.handlers.shardDisconnect({ code: 4014 }, 0);
     expect(kill).toHaveBeenCalledWith(process.pid, "SIGTERM");
     kill.mockRestore();
+  });
+});
+
+describe("logging in", () => {
+  const HOUR = 60 * 60_000;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    DiscordWrapper.clients.length = 0;
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  /** A client whose logins are answered by `login`, and go on until then. */
+  function logIn(login: () => Promise<string>) {
+    const client = DiscordWrapper.createClient("outage", "tok", {
+      login: false,
+    }) as MockClient;
+    client.login.mockImplementation(login);
+    DiscordWrapper.login("outage", "tok");
+    return client;
+  }
+
+  test("waits for login() when the caller has more to prepare", async () => {
+    const client = DiscordWrapper.createClient("later", "tok", {
+      login: false,
+    }) as MockClient;
+    await vi.advanceTimersByTimeAsync(HOUR);
+    expect(client.rest.get).not.toHaveBeenCalled();
+    expect(client.login).not.toHaveBeenCalled();
+
+    DiscordWrapper.login("later", "tok");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.login).toHaveBeenCalledWith("tok");
+  });
+
+  test("goes on through an outage of any length, then stands ready", async () => {
+    let online = false;
+    const client = logIn(async () => {
+      if (online) return "tok";
+      // What discord.js does to the client of a failed login.
+      client.ws.destroyed = true;
+      throw new Error("getaddrinfo EAI_AGAIN discord.com");
+    });
+    await vi.advanceTimersByTimeAsync(HOUR);
+    const attempts = client.login.mock.calls.length;
+    expect(attempts).toBeGreaterThan(20);
+
+    online = true;
+    await vi.advanceTimersByTimeAsync(MAX_RETRY_DELAY);
+    expect(client.login).toHaveBeenCalledTimes(attempts + 1);
+    // Left on, isReady() would answer false for the life of the process.
+    expect(client.ws.destroyed).toBe(false);
+    await vi.advanceTimersByTimeAsync(HOUR);
+    expect(client.login).toHaveBeenCalledTimes(attempts + 1);
+  });
+
+  test.each([
+    ["the token", Object.assign(new Error("bad"), { code: "TokenInvalid" })],
+    ["the token over REST", Object.assign(new Error("401"), { status: 401 })],
+    ["the intents", new Error("Used disallowed intents")],
+  ])("stops when Discord refuses %s", async (_what, refusal) => {
+    const client = logIn(() => Promise.reject(refusal));
+    await vi.advanceTimersByTimeAsync(HOUR);
+    expect(client.login).toHaveBeenCalledTimes(1);
+    expect(DiscordWrapper.getGatewayDownSinceMs("outage")).not.toBeNull();
+  });
+
+  test("waits for the reset when the day's logins are used up", async () => {
+    const reset = new Date(Date.now() + 3 * HOUR).toISOString();
+    const client = logIn(() =>
+      Promise.reject(
+        new Error(`Not enough sessions remaining to spawn 1 shards; only 0 remaining; resets at ${reset}`),
+      ),
+    );
+    await vi.advanceTimersByTimeAsync(3 * HOUR);
+    expect(client.login).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(client.login.mock.calls.length).toBeGreaterThan(1);
   });
 });
 

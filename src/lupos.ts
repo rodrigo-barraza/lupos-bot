@@ -12,10 +12,13 @@ import MinioWrapper from "./wrappers/MinioWrapper.ts";
 import MediaArchivalService from "./services/MediaArchivalService.ts";
 import DiscordWrapper from "./wrappers/DiscordWrapper.ts";
 import HeartbeatService from "./services/HeartbeatService.ts";
+import MongoService from "./services/MongoService.ts";
+import { shutDown } from "./services/GracefulShutdown.ts";
 import AvatarSyncService from "./services/AvatarSyncService.ts";
 import CommandSyncService from "./services/CommandSyncService.ts";
 
 import type { Request, Response } from "express";
+import { Events } from "discord.js";
 import express from "express";
 const app = express();
 import services from "./services/services.ts";
@@ -59,6 +62,62 @@ const onlyTheseRoles =
     .find((arg: string) => arg.startsWith("onlyTheseRoles="))
     ?.split("=")[1] !== "false";
 
+/** Modes that run one task and are watched by whoever started them. */
+const ONE_OFF_MODES = new Set([
+  "clone:messages",
+  "rescrape:channels",
+  "delete:duplicates",
+  "delete:newAccounts",
+  "purge:youngAccounts",
+  "sweep:forbiddenCombo",
+  "reports",
+]);
+
+/**
+ * A live bot that could not start must not stay up half-alive: exit, and
+ * Docker starts it again. A one-off mode keeps its status routes up.
+ */
+function onStartFailed(error: unknown) {
+  console.error(
+    `❌ [lupos] Initialization failed for mode "${mode ?? "default"}":`,
+    error,
+  );
+  if (!mode || !ONE_OFF_MODES.has(mode)) {
+    void shutDown("Failed start", 1, httpServer);
+  }
+}
+
+/** What can only run once the mode has connected to Mongo. */
+function onStarted() {
+  const mongo = MongoService.getClient("local");
+  if (!mongo) return;
+  HeartbeatService.watchDatabase(mongo);
+  if (MinioWrapper.isAvailable()) void MediaArchivalService.ensureIndexes();
+}
+
+/**
+ * Slash-command registration (hash-guarded, per guild): a deploy is
+ * complete without a separate deploy-commands run. It gives up after a few
+ * minutes without a ready client, so it starts when there is one, however
+ * long the login takes.
+ */
+function syncCommandsWhenReady() {
+  if (mode) return;
+  const client = DiscordWrapper.getClient("lupos");
+  client.once(Events.ClientReady, () => CommandSyncService.startCommandSync());
+}
+
+function health(_request: Request, response: Response) {
+  const { httpStatus, body } = HeartbeatService.buildHealthReport();
+  response.status(httpStatus).json({
+    name: "Lupos",
+    uptime: process.uptime(),
+    mode: mode || "default",
+    minioAvailable: MinioWrapper.isAvailable(),
+    ...body,
+  });
+}
+
 async function main() {
   try {
     console.log(...LogFormatter.luposInitializing());
@@ -76,9 +135,6 @@ async function main() {
         config.MINIO_SECRET_KEY,
         config.MINIO_BUCKET_NAME,
       );
-      if (MinioWrapper.isAvailable()) {
-        await MediaArchivalService.ensureIndexes();
-      }
     } else {
       console.log("📦 MinIO not configured — media archival disabled");
     }
@@ -107,14 +163,10 @@ async function main() {
         await DiscordService.initializeBotLuposReports();
       } else {
         await DiscordService.initializeBotLupos();
+        syncCommandsWhenReady();
       }
     };
-    runMode().catch((error: unknown) => {
-      console.error(
-        `❌ [lupos] Initialization failed for mode "${mode ?? "default"}":`,
-        error,
-      );
-    });
+    runMode().then(onStarted, onStartFailed);
 
     // API SERVER
     app.use(express.json());
@@ -125,28 +177,7 @@ async function main() {
     // API auth — mutating endpoints require x-api-key when
     // API_SHARED_SECRET is set; no-op (with a warning) when it is not.
     app.use(createApiAuthMiddleware(config.API_SHARED_SECRET));
-    app.get("/health", (_req: Request, res: Response) => {
-      // Queue gauges surface the wedge the plain 200 can't: one hung reply
-      // freezes the global serial drain while HTTP keeps answering.
-      const queue = HeartbeatService.getLivenessSnapshot();
-      const liveness = HeartbeatService.evaluateLiveness(queue, Date.now());
-      res.json({
-        name: "Lupos",
-        status: liveness.alive ? "ok" : "wedged",
-        reason: liveness.reason,
-        uptime: process.uptime(),
-        mode: mode || "default",
-        minioAvailable: MinioWrapper.isAvailable(),
-        queueDepth: queue.queueDepth,
-        isProcessingQueue: queue.isProcessingQueue,
-        lastQueueActivityAt: new Date(
-          queue.lastQueueActivityAtMs,
-        ).toISOString(),
-        gatewayDownSince: queue.gatewayDownSinceMs
-          ? new Date(queue.gatewayDownSinceMs).toISOString()
-          : null,
-      });
-    });
+    app.get("/health", health);
     app.use("/", services());
     httpServer = app.listen(Number(config.SERVER_PORT), "0.0.0.0", () => {
       console.log(`Server listening on 0.0.0.0:${config.SERVER_PORT}`);
@@ -157,12 +188,9 @@ async function main() {
     // should touch the account avatar, not maintenance modes.
     if (!mode) {
       AvatarSyncService.startAvatarSync();
-      // Slash-command registration (hash-guarded, per guild) — a deploy
-      // is complete without a separate deploy-commands run.
-      CommandSyncService.startCommandSync();
     }
   } catch (error: unknown) {
-    console.log(LogFormatter.errorInitialization(error));
+    onStartFailed(error);
   }
 }
 
@@ -170,36 +198,8 @@ main();
 
 // ─── Graceful Shutdown ──────────────────────────────────────────
 // Prevents data loss during Docker SIGTERM / redeployments.
-// Ensures MongoDB writes complete and Discord sessions close cleanly.
-const shutdown = async (signal: string, exitCode = 0) => {
-  console.log(`\n🛑 ${signal} received — shutting down gracefully…`);
-  try {
-    // Stop accepting new HTTP requests
-    if (httpServer) {
-      httpServer.close();
-      console.log("  ✓ HTTP server closed");
-    }
-    // Destroy all Discord client connections
-    for (const { client, name } of DiscordWrapper.clients) {
-      try {
-        await client.destroy();
-        console.log(`  ✓ Discord client "${name}" destroyed`);
-      } catch {
-        /* already closed */
-      }
-    }
-    // Close all MongoDB connections (whatever names they were registered under)
-    const MongoService = (await import("./services/MongoService.ts")).default;
-    await MongoService.closeAll();
-    console.log("  ✓ MongoDB connections closed");
-  } catch (error: unknown) {
-    console.error("  ⚠️ Error during shutdown:", (error as Error).message);
-  }
-  process.exit(exitCode);
-};
-
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutDown("SIGTERM received", 0, httpServer));
+process.on("SIGINT", () => void shutDown("SIGINT received", 0, httpServer));
 
 // ─── Global Safety Nets ─────────────────────────────────────────
 // Event handlers contain their own errors (see runEventHandler), but any
@@ -209,5 +209,5 @@ process.on("unhandledRejection", (reason) => {
 });
 process.on("uncaughtException", (error) => {
   console.error("❌ [lupos] Uncaught exception — shutting down:", error);
-  void shutdown("uncaughtException", 1);
+  void shutDown("Uncaught exception", 1, httpServer);
 });
