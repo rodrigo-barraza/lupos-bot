@@ -13,7 +13,6 @@ import express from "express";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { ChannelType, Collection, ReactionType } from "discord.js";
-import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 import { createFakeDb } from "#root/services/__tests__/support/fakeMongo.ts";
 import {
   BOT_ID,
@@ -60,6 +59,7 @@ vi.mock("../../commands/utility/gold/luposAgentGold.ts", () => ({
 
 const { default: guildRoutes } = await import("#root/routes/GuildRoutes.ts");
 const { resetActionCooldowns } = await import("#root/services/DiscordActionService.ts");
+const { default: DiscordUtilityService } = await import("#root/services/DiscordUtilityService.ts");
 
 let server: Server;
 let baseUrl: string;
@@ -142,25 +142,11 @@ describe("GET /guild/visible-channels", () => {
 });
 
 describe("POST /guild/react", () => {
-  /** A thumbs up by these users; Discord names a hundred at a time. */
-  function thumbsUp(normal: string[], burst: string[] = []) {
-    const fetchUsers = async ({ type, limit = 100, after = "" }: { type?: ReactionType; limit?: number; after?: string } = {}) => {
-      const ids = (type === ReactionType.Super ? burst : normal).filter((id) => id > after).slice(0, limit);
-      return new Collection(ids.map((id) => [id, { id }]));
-    };
-    return {
-      emoji: { name: "👍", id: null },
-      count: normal.length + burst.length,
-      countDetails: { normal: normal.length, burst: burst.length },
-      users: { cache: new Collection(), fetch: fetchUsers },
-    };
-  }
-
-  function reactScene(...reactions: ReturnType<typeof thumbsUp>[]) {
+  function reactScene() {
     const scene = makeScene();
     const message = {
       id: MESSAGE_ID,
-      reactions: { cache: new Collection(reactions.map((reaction, index) => [String(index), reaction])) },
+      reactions: { cache: { find: () => undefined } },
       react: vi.fn(async () => undefined),
     };
     scene.channel.messages.fetch.mockResolvedValue(message as never);
@@ -200,31 +186,22 @@ describe("POST /guild/react", () => {
     expect(message.react).toHaveBeenCalledWith("👍");
   });
 
-  describe("with a cooldown behind it", () => {
-    let now = Date.now();
-    beforeEach(() => {
-      now += 60_000;
-      vi.spyOn(Date, "now").mockReturnValue(now);
+  it("leaves the archive's copy to the write that outlasts a stall", async () => {
+    // Past the endpoint's two seconds between reactions.
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10_000);
+    const sync = vi
+      .spyOn(DiscordUtilityService, "syncReactionsToMongo")
+      .mockResolvedValue(undefined);
+    const { message } = reactScene();
+    await call("POST", "/guild/react", {
+      guildId: GUILD_ID,
+      channelId: CHANNEL_ID,
+      messageId: MESSAGE_ID,
+      emoji: "👍",
+      scopeGuildId: GUILD_ID,
+      requesterUserId: REQUESTER_ID,
     });
-    const react = () => call("POST", "/guild/react", { channelId: CHANNEL_ID, messageId: MESSAGE_ID, emoji: "👍" });
-    const others = Array.from({ length: 130 }, (_, index) => String(100000000000000000n + BigInt(index)));
-
-    it("hands the archive the message it reacted to", async () => {
-      const sync = vi.spyOn(DiscordUtilityService, "syncReactionsToMongo").mockResolvedValue(undefined);
-      const { message } = reactScene(thumbsUp(others));
-      expect((await react()).status).toBe(200);
-      expect(sync.mock.calls[0][0]).toBe(message);
-      expect(sync.mock.invocationCallOrder[0]).toBeGreaterThan(message.react.mock.invocationCallOrder[0]);
-    });
-
-    it.each([
-      ["after a hundred others", thumbsUp([...others, BOT_ID])],
-      ["with a super reaction", thumbsUp(others, [BOT_ID])],
-    ])("does not react again when it did %s (409)", async (_name, reaction) => {
-      const { message } = reactScene(reaction);
-      expect(await react()).toEqual({ status: 409, body: { alreadyReacted: true } });
-      expect(message.react).not.toHaveBeenCalled();
-    });
+    expect(sync).toHaveBeenCalledExactlyOnceWith(message, undefined);
   });
 });
 
@@ -392,6 +369,44 @@ describe("agent action routes", () => {
     );
     expect(result.status).toBe(400);
     expect(result.body.error).toMatch(/ISO 8601/);
+  });
+});
+
+describe("POST /guild/react on a message that has the reaction", () => {
+  /** A thumbs up by these users; Discord names a hundred at a time. */
+  function thumbsUp(normal: string[], burst: string[] = []) {
+    const fetchUsers = async ({ type, limit = 100, after = "" }: { type?: ReactionType; limit?: number; after?: string } = {}) => {
+      const ids = (type === ReactionType.Super ? burst : normal).filter((id) => id > after).slice(0, limit);
+      return new Collection(ids.map((id) => [id, { id }]));
+    };
+    return {
+      emoji: { name: "👍", id: null },
+      count: normal.length + burst.length,
+      countDetails: { normal: normal.length, burst: burst.length },
+      users: { cache: new Collection(), fetch: fetchUsers },
+    };
+  }
+
+  let now = Date.now();
+  beforeEach(() => {
+    // Past the endpoint's two seconds between reactions.
+    now += 60_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+  });
+  const others = Array.from({ length: 130 }, (_, index) => String(100000000000000000n + BigInt(index)));
+
+  it.each([
+    ["after a hundred others", thumbsUp([...others, BOT_ID])],
+    ["with a super reaction", thumbsUp(others, [BOT_ID])],
+  ])("does not react again when it did %s (409)", async (_name, reaction) => {
+    const react = vi.fn();
+    const message = { id: MESSAGE_ID, reactions: { cache: new Collection([["0", reaction]]) }, react };
+    const scene = makeScene();
+    scene.channel.messages.fetch.mockResolvedValue(message as never);
+    useScene(scene);
+    const again = { channelId: CHANNEL_ID, messageId: MESSAGE_ID, emoji: "👍" };
+    expect(await call("POST", "/guild/react", again)).toEqual({ status: 409, body: { alreadyReacted: true } });
+    expect(react).not.toHaveBeenCalled();
   });
 });
 

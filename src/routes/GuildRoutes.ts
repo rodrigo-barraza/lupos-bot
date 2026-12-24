@@ -24,7 +24,7 @@ import type {
   MessageReaction,
   Guild,
 } from "discord.js";
-import type { Db, MongoClient } from "mongodb";
+import type { MongoClient } from "mongodb";
 
 import DiscordWrapper, {
   hasGatewayIntent,
@@ -60,6 +60,7 @@ import { positiveWholeNumber, readLookback } from "#root/routes/queryNumbers.ts"
 import {
   DAYS,
   averagedHours,
+  countArchivedMessages,
   countByAuthor,
   countByChannel,
   countMentioners,
@@ -1300,16 +1301,6 @@ router.get(
   }),
 );
 
-/** Messages in the archive that are not deleted, from counts Mongo keeps. */
-async function countArchivedMessages(db: Db): Promise<number> {
-  const messages = db.collection("Messages");
-  const [archived, deleted] = await Promise.all([
-    messages.estimatedDocumentCount(),
-    messages.countDocuments({ isDeleted: true }),
-  ]).catch(() => [0, 0]);
-  return Math.max(0, archived - deleted);
-}
-
 // ─── GET /bot/stats ─────────────────────────────────────────────
 // Returns live bot somatic status, database counts, and active server stats
 router.get(
@@ -1369,7 +1360,9 @@ router.get(
           }
 
           database = {
-            totalMessages: await countArchivedMessages(db),
+            totalMessages: await countArchivedMessages(
+              db.collection("Messages"),
+            ),
             totalUniqueUsers: memberCount,
           };
         } catch (dbErr: unknown) {

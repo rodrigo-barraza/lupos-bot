@@ -37,6 +37,17 @@ export function countMessages(count: number): string {
   return `${count} ${count === 1 ? "message" : "messages"}`;
 }
 
+/** Messages in the archive that are not deleted, from counts Mongo keeps. */
+export async function countArchivedMessages(
+  messages: Collection<Document>,
+): Promise<number> {
+  const [archived, deleted] = await Promise.all([
+    messages.estimatedDocumentCount(),
+    messages.countDocuments({ isDeleted: true }),
+  ]).catch(() => [0, 0]);
+  return Math.max(0, archived - deleted);
+}
+
 /** The value on the newest message of a group, whatever index was read. */
 function newest(output: string) {
   return { $top: { sortBy: { createdTimestamp: -1 }, output } };
