@@ -6,9 +6,13 @@ import type {
 } from "discord.js";
 import { giveBackCooldown } from "#root/services/discord/CommandCooldowns.ts";
 import { getMongoDb, tryTimeoutMember } from "./commandUtils.ts";
-import { adjustGold, fetchWallet } from "./gold/goldRepository.ts";
-import type { UserInfo } from "./gold/goldRepository.ts";
-import { payFromHouse } from "./gold/goldEscrow.ts";
+import {
+  creditGold,
+  debitGold,
+  fetchWallet,
+  userInfoFromMember,
+} from "./gold/goldRepository.ts";
+import { tryOnce } from "./gold/goldTransaction.ts";
 import {
   SHOCK_CRIT_BONUS_GOLD,
   SHOCK_CRIT_CONSOLATION_GOLD,
@@ -42,15 +46,10 @@ function buildBystanderPool(
     if (message.author.bot && message.author.id !== allowBotId) continue;
     pool.set(message.author.id, {
       userId: message.author.id,
-      username: message.author.username,
-      displayName: message.member?.displayName ?? message.author.username,
+      ...userInfoFromMember(message.member, message.author),
     });
   }
   return Array.from(pool.values());
-}
-
-function memberInfo(member: GuildMember): UserInfo {
-  return { username: member.user.username, displayName: member.displayName };
 }
 
 /**
@@ -65,7 +64,10 @@ async function dropGold(
   cause: "miss" | "self",
 ): Promise<string | null> {
   const guildId = interaction.guildId!;
-  const userInfo = memberInfo(interaction.member as GuildMember);
+  const userInfo = userInfoFromMember(
+    interaction.member as GuildMember,
+    interaction.user,
+  );
   const dropper = { userId: interaction.user.id, ...userInfo };
   const pool = buildBystanderPool(
     recentMessages,
@@ -77,13 +79,15 @@ async function dropGold(
     computeScatterPileCount(amount, pool.length),
   );
   if (targets.length === 0) {
-    const burn = await adjustGold(
-      guildId,
-      dropper.userId,
-      -amount,
-      "shock_drop",
-      { userInfo, meta: { cause } },
-    );
+    const burn = await tryOnce(interaction.id, async (session) => ({
+      balance: await debitGold(session, guildId, {
+        userId: dropper.userId,
+        amount,
+        reason: "shock_drop",
+        userInfo,
+        meta: { cause },
+      }),
+    }));
     return burn.ok ? "nobody was around, and it sinks into the floor." : null;
   }
   const assignments = buildScatterAssignments(amount, targets);
@@ -98,33 +102,81 @@ async function dropGold(
   return drop.ok ? formatScatterLine(assignments) : null;
 }
 
+/** What the attacker could drop; null when it cannot be looked up. */
+async function readPouch(interaction: ChatInputCommandInteraction) {
+  try {
+    const wallet = await fetchWallet(interaction.guildId!, interaction.user.id);
+    return wallet?.balance ?? 0;
+  } catch (error: unknown) {
+    console.error("[shock] Failed to read a wallet:", error);
+    return null;
+  }
+}
+
+interface Shock {
+  move: string;
+  power: number | string;
+  timeoutSeconds: number;
+  isCrit: boolean;
+}
+
 /**
- * Critical hits pay out: a house bounty for the sharpshooter and an
- * insurance payout for the fried victim. Not awaited — the shock itself
- * must never wait on the economy.
+ * Counts a shock and pays what a critical hit on someone else earns: a
+ * house bounty for the sharpshooter and an insurance payout for the fried
+ * victim. Resolves with whether it was written down; the shock itself has
+ * happened either way.
  */
-function payCriticalHit(
+async function recordShock(
   interaction: ChatInputCommandInteraction,
   victim: GuildMember,
-): string {
+  { move, power, timeoutSeconds, isCrit }: Shock,
+): Promise<boolean> {
   const guildId = interaction.guildId!;
-  void payFromHouse(
-    guildId,
-    interaction.user.id,
-    SHOCK_CRIT_BONUS_GOLD,
-    "shock_crit_bonus",
-    `${interaction.id}:crit`,
-    { userInfo: memberInfo(interaction.member as GuildMember) },
+  const now = Date.now();
+  const shocker = userInfoFromMember(
+    interaction.member as GuildMember,
+    interaction.user,
   );
-  void payFromHouse(
-    guildId,
-    victim.user.id,
-    SHOCK_CRIT_CONSOLATION_GOLD,
-    "shock_consolation",
-    `${interaction.id}:consolation`,
-    { userInfo: memberInfo(victim) },
-  );
-  return `🪙 Critical bounty: **+${SHOCK_CRIT_BONUS_GOLD}g** for ${interaction.user} · **+${SHOCK_CRIT_CONSOLATION_GOLD}g** insurance payout for ${victim.user}!`;
+  const target = userInfoFromMember(victim, victim.user);
+  const paysOut = isCrit && victim.user.id !== interaction.user.id;
+  const { ok } = await tryOnce(`shock:${interaction.id}`, async (session) => {
+    await getMongoDb()
+      .collection("ShockGameStatistics")
+      .updateOne(
+        { userId: victim.user.id, guildId },
+        {
+          $inc: { shockCount: 1 },
+          $set: {
+            ...target,
+            lastShockedAt: now,
+            lastShockedBy: interaction.user.id,
+            lastShockedByUsername: shocker.username,
+            lastShockedByDisplayName: shocker.displayName,
+            lastMove: move,
+            lastMovePower: power,
+            lastTimeoutDuration: timeoutSeconds,
+            lastWasCritical: isCrit,
+          },
+          $setOnInsert: { createdAt: now },
+        },
+        { session, upsert: true },
+      );
+    if (!paysOut) return {};
+    await creditGold(session, guildId, {
+      userId: interaction.user.id,
+      amount: SHOCK_CRIT_BONUS_GOLD,
+      reason: "shock_crit_bonus",
+      userInfo: shocker,
+    });
+    await creditGold(session, guildId, {
+      userId: victim.user.id,
+      amount: SHOCK_CRIT_CONSOLATION_GOLD,
+      reason: "shock_consolation",
+      userInfo: target,
+    });
+    return {};
+  });
+  return ok;
 }
 
 // Per-user cooldown, enforced centrally by the dispatcher via cooldownSeconds
@@ -225,7 +277,11 @@ export default {
     const userId = interaction.user.id;
     const now = Date.now();
 
-    await interaction.deferReply();
+    const missed = (error: unknown): never => {
+      giveBackCooldown(interaction);
+      throw error;
+    };
+    await interaction.deferReply().catch(missed);
 
     if (!interaction.channel) {
       giveBackCooldown(interaction);
@@ -235,7 +291,9 @@ export default {
     }
 
     // Fetch last 25 messages from the channel
-    const messages = await interaction.channel.messages.fetch({ limit: 25 });
+    const messages = await interaction.channel.messages
+      .fetch({ limit: 25 })
+      .catch(missed);
 
     // Get unique users from messages (exclude bots)
     const uniqueUsers = new Map<string, GuildMember>();
@@ -309,10 +367,9 @@ export default {
       // low-accuracy moves are a genuine gamble now.
       const wouldBeSeconds =
         calculateTimeoutDuration(moveData.power, false) / 1000;
-      const wallet = await fetchWallet(interaction.guildId!, userId);
       const fumbleDrop = computeShockMissDropGold(
         wouldBeSeconds,
-        wallet?.balance ?? 0,
+        (await readPouch(interaction)) ?? 0,
       );
 
       const fumbled =
@@ -356,39 +413,12 @@ export default {
       });
     }
 
-    // Save shock to MongoDB and get updated count
-    const db = getMongoDb();
-    const shocksCollection = db.collection("ShockGameStatistics");
-
-    await shocksCollection.findOneAndUpdate(
-      {
-        userId: randomMember.user.id,
-        guildId: interaction.guildId,
-      },
-      {
-        $inc: { shockCount: 1 },
-        $set: {
-          username: randomMember.user.username,
-          displayName: randomMember.displayName,
-          lastShockedAt: now,
-          lastShockedBy: userId,
-          lastShockedByUsername: interaction.user.username,
-          lastShockedByDisplayName: (interaction.member as GuildMember)
-            .displayName,
-          lastMove: randomMoveName,
-          lastMovePower: moveData.power,
-          lastTimeoutDuration: timeoutSeconds,
-          lastWasCritical: isCrit,
-        },
-        $setOnInsert: {
-          createdAt: now,
-        },
-      },
-      {
-        upsert: true,
-        returnDocument: "after",
-      },
-    );
+    const recorded = await recordShock(interaction, randomMember, {
+      move: randomMoveName,
+      power: moveData.power,
+      timeoutSeconds,
+      isCrit,
+    });
 
     // Format message differently for self-shock (like confusion self-damage)
     let battleMessage: string;
@@ -403,11 +433,8 @@ export default {
 
       // Backfire punishment, in one punchline line on the existing message:
       // no buttons, no interruption.
-      const wallet = await fetchWallet(interaction.guildId!, userId);
-      const dropAmount = computeShockDropGold(
-        timeoutSeconds,
-        wallet?.balance ?? 0,
-      );
+      const pouch = await readPouch(interaction);
+      const dropAmount = computeShockDropGold(timeoutSeconds, pouch ?? 0);
 
       if (dropAmount > 0) {
         const dropped = await dropGold(
@@ -419,7 +446,7 @@ export default {
         if (dropped) {
           battleMessage += `💰 **${interaction.user}** dropped **${formatGold(dropAmount)}** in the chaos... ${dropped}`;
         }
-      } else {
+      } else if (pouch !== null) {
         battleMessage += `💰 **${interaction.user}** fumbled for gold to drop... but their pouch is empty!`;
       }
     } else {
@@ -430,7 +457,9 @@ export default {
         `The wild **${randomMember.user}** is paralyzed**!**\n` +
         `It can't move for the next ${timeoutSeconds} second${timeoutSeconds !== 1 ? "s" : ""}**!**\n\n`;
 
-      if (isCrit) battleMessage += payCriticalHit(interaction, randomMember);
+      if (isCrit && recorded) {
+        battleMessage += `🪙 Critical bounty: **+${SHOCK_CRIT_BONUS_GOLD}g** for ${interaction.user} · **+${SHOCK_CRIT_CONSOLATION_GOLD}g** insurance payout for ${randomMember.user}!`;
+      }
     }
 
     await interaction.editReply({

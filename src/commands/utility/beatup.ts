@@ -6,7 +6,7 @@ import type {
 } from "discord.js";
 import { getMongoDb, isTimedOut, tryTimeoutMember } from "./commandUtils.ts";
 import type { BeatupVote } from "#root/types/index.ts";
-import { fetchWallet } from "./gold/goldRepository.ts";
+import { fetchWallet, userInfoFromMember } from "./gold/goldRepository.ts";
 import { BEATUP_VICTIM_DROP_GOLD, formatGold } from "./gold/goldMath.ts";
 import {
   buildScatterAssignments,
@@ -101,8 +101,7 @@ async function lootVictim(
     guildId,
     {
       userId: target.user.id,
-      username: target.user.username,
-      displayName: target.displayName,
+      ...userInfoFromMember(target, target.user),
     },
     assignments,
     { drop: "beatup_drop", pickup: "beatup_loot" },

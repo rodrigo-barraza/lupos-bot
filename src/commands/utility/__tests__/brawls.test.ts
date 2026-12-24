@@ -58,20 +58,31 @@ describe("/beatup", () => {
     expect((await hit(bob)).content).toContain("**1** more hit is required");
   });
 
-  it("moves all the loot to the voters, even when a credit fails", async () => {
-    collection("GoldWallets").documents.push({
-      userId: "14",
-      guildId: guild.id,
-      balance: 100,
+  describe("the loot", () => {
+    async function beatUpDave() {
+      collection("GoldWallets").documents.push({
+        userId: "14",
+        guildId: guild.id,
+        balance: 100,
+      });
+      await hit(alice);
+      await hit(bob);
+      return hit(carol);
+    }
+
+    it("goes to the voters", async () => {
+      expect((await beatUpDave()).content).toContain("as they go down");
+      expect(balance("14")).toBe(100 - BEATUP_VICTIM_DROP_GOLD);
+      expect(goldSupply()).toBe(400);
     });
-    await hit(alice);
-    await hit(bob);
-    failOneCredit();
-    const { content } = await hit(carol);
-    expect(content).toContain("as they go down");
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(balance("14")).toBe(100 - BEATUP_VICTIM_DROP_GOLD);
-    expect(goldSupply()).toBe(400);
+
+    it("stays where it is, unmentioned, when a credit fails", async () => {
+      failOneCredit();
+      expect((await beatUpDave()).content).not.toContain("as they go down");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(balance("14")).toBe(100);
+      expect(goldSupply()).toBe(400);
+    });
   });
 
   it("refuses a member a moderator has timed out, before the vote counts", async () => {
@@ -97,21 +108,20 @@ describe("/shock", () => {
   const FALLIBLE_MOVE = 0.04;
 
   const run = () => runCommand(shock.execute, alice, { name: "shock" });
+  const shocks = () => collection("ShockGameStatistics").documents;
 
-  it("scatters all that a miss drops, even when a credit fails", async () => {
+  it("scatters all that a miss drops", async () => {
     guild.channel.talkers = [bob, carol];
-    failOneCredit();
     rigRandom(NOBODY_ELSE, FALLIBLE_MOVE, MISS);
     const { content } = await run();
     expect(content).toContain("In the fumble");
-    await vi.advanceTimersByTimeAsync(5_000);
     expect(balance("11")).toBeLessThan(100);
     expect(goldSupply()).toBe(300);
   });
 
-  it("drops nothing when Mongo does not take it", async () => {
+  it("drops nothing when a credit fails", async () => {
     guild.channel.talkers = [bob, carol];
-    collection("GoldWallets").fail("findOneAndUpdate");
+    failOneCredit();
     rigRandom(NOBODY_ELSE, FALLIBLE_MOVE, MISS);
     const { content } = await run();
     expect(content).not.toContain("dropped");
@@ -121,15 +131,46 @@ describe("/shock", () => {
     ]);
   });
 
-  it("pays a critical hit once, also when Mongo fails first", async () => {
+  it("pays a critical hit and counts it", async () => {
     guild.channel.talkers = [bob];
-    collection("GoldWallets").fail("findOneAndUpdate");
     rigRandom(NOBODY_ELSE, FIRST_MOVE, HIT, CRITICAL);
-    const { content } = await run();
-    expect(content).toContain("Critical bounty");
-    await vi.advanceTimersByTimeAsync(5_000);
+    expect((await run()).content).toContain("Critical bounty");
     expect(ledger("shock_crit_bonus")).toHaveLength(1);
     expect(ledger("shock_consolation")).toHaveLength(1);
+    expect(shocks()).toMatchObject([{ userId: "12", shockCount: 1 }]);
+  });
+
+  it("promises no bounty that was not paid", async () => {
+    guild.channel.talkers = [bob];
+    failOneCredit();
+    rigRandom(NOBODY_ELSE, FIRST_MOVE, HIT, CRITICAL);
+    const { content } = await run();
+    expect(content).toContain("A critical hit!");
+    expect(content).not.toContain("bounty");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(goldSupply()).toBe(300);
+    expect(shocks()).toEqual([]);
+  });
+
+  it("tells of a shock whose statistics were lost", async () => {
+    const use = { commandName: "shock", user: alice.user };
+    startCooldown(use, 300);
+    guild.channel.talkers = [bob];
+    collection("ShockGameStatistics").fail("updateOne");
+    collection("ShockGameStatistics").fail("findOneAndUpdate");
+    rigRandom(NOBODY_ELSE, FIRST_MOVE, HIT, NOT_CRITICAL);
+    expect((await run()).content).toContain("is paralyzed");
+    expect(bob.timeouts).toHaveLength(1);
+    expect(startCooldown(use, 300)).not.toBeNull();
+  });
+
+  it("does not call a pouch empty that it could not look into", async () => {
+    guild.channel.talkers = [alice];
+    collection("GoldWallets").fail("findOne");
+    rigRandom(NOBODY_ELSE, FIRST_MOVE, HIT, NOT_CRITICAL);
+    const { content } = await run();
+    expect(content).toContain("hurt itself in its confusion");
+    expect(content).not.toContain("💰");
   });
 
   it("burns what a lone shocker drops on themselves", async () => {
@@ -152,6 +193,16 @@ describe("/shock", () => {
 
     guild.channel.talkers = [];
     expect((await run()).content).toContain("No eligible users");
+    expect(startCooldown(use, 300)).toBeNull();
+  });
+
+  it("costs no cooldown when the recent messages cannot be read", async () => {
+    const use = { commandName: "shock", user: alice.user };
+    startCooldown(use, 300);
+    vi.spyOn(guild.channel.messages, "fetch").mockRejectedValue(
+      new Error("Discord is down"),
+    );
+    await expect(run()).rejects.toThrow("Discord is down");
     expect(startCooldown(use, 300)).toBeNull();
   });
 
