@@ -8,7 +8,12 @@
 // ============================================================
 
 import { vi } from "vitest";
-import { ChannelType, PermissionFlagsBits, PermissionsBitField } from "discord.js";
+import {
+  ChannelType,
+  Collection,
+  PermissionFlagsBits,
+  PermissionsBitField,
+} from "discord.js";
 import type { Client, Guild, GuildMember } from "discord.js";
 
 export const GUILD_ID = "100000000000000001";
@@ -117,7 +122,9 @@ export function makeChannel(options: FakeChannelOptions = {}) {
       url: `https://discord.com/channels/${guildId}/${id}/600000000000000001`,
     })),
     messages: {
-      fetch: vi.fn(async (messageId: string) => {
+      fetch: vi.fn(async (messageId: unknown) => {
+        // A listing, `{ after, limit }`: nothing was posted.
+        if (typeof messageId !== "string") return new Collection<string, never>();
         const message = messages.get(messageId);
         if (!message) throw Object.assign(new Error("Unknown Message"), { code: 10008, status: 404 });
         return message;

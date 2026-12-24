@@ -61,6 +61,10 @@ export const REMINDER_MAX_DELIVERY_ATTEMPTS = 5;
 /** Deliveries per tick, so a backlog after downtime drains in steps. */
 export const REMINDER_DELIVERIES_PER_TICK = 25;
 
+// ─── Reading back ─────────────────────────────────────────────────────
+/** The most messages, or reactors, Discord lists in one request. */
+export const DISCORD_PAGE_SIZE = 100;
+
 // ─── Nickname ─────────────────────────────────────────────────────────
 export const NICKNAME_MAX_LENGTH = 32;
 /** At most one nickname change per guild in this window. */

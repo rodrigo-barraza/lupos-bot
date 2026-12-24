@@ -447,6 +447,10 @@ describe("formatReminderMessage", () => {
 });
 
 describe("deliverDueReminders", () => {
+  // Held still, so that only the time a test passes in counts.
+  beforeEach(() => vi.useFakeTimers({ toFake: ["Date"], now: NOW }));
+  afterEach(() => vi.useRealTimers());
+
   async function scheduleDue(scene: ReturnType<typeof makeScene>, text = "stretch") {
     const result = await schedule(scene, { delayMinutes: 1, text }, NOW);
     return (result.body as { reminder: { id: string } }).reminder.id;
@@ -463,6 +467,8 @@ describe("deliverDueReminders", () => {
     expect(scene.channel.send).toHaveBeenCalledWith({
       content: `⏰ <@${REQUESTER_ID}> hey <@300000000000000002> @everyone look`,
       allowedMentions: { users: [REQUESTER_ID] },
+      nonce: `reminder-${id}`,
+      enforceNonce: true,
     });
     const stored = reminders().documents.find((doc) => doc.id === id)!;
     expect(stored).toMatchObject({ status: "sent", claimedAt: null, attempts: 1 });
@@ -476,12 +482,15 @@ describe("deliverDueReminders", () => {
     const scene = makeScene();
     addMember(scene, FRIEND_ID);
     await schedule(scene, { pingUserId: FRIEND_ID, delayMinutes: 1, text: "release the files" });
+    const [{ id }] = reminders().documents;
 
     const summary = await deliverDueReminders(asClient(scene.client), NOW + 2 * MINUTE);
     expect(summary).toEqual({ sent: 1, failed: 0, retrying: 0 });
     expect(scene.channel.send).toHaveBeenCalledWith({
       content: `⏰ <@${FRIEND_ID}> release the files\n-# Reminder from <@${REQUESTER_ID}>`,
       allowedMentions: { users: [FRIEND_ID] },
+      nonce: `reminder-${id}`,
+      enforceNonce: true,
     });
   });
 

@@ -3,7 +3,7 @@
 // ============================================================
 // Supports exactly what the agent-action code uses: equality (null
 // matches missing), $lt/$lte/$gt/$gte/$in/$nin/$ne/$not/$or/$and,
-// $set/$inc/$unset updates, upserts, sort/limit, async-iterable find cursors, and UNIQUE
+// $set/$inc/$min/$unset updates, upserts, sort/limit, async-iterable find cursors, and UNIQUE
 // indexes registered through createIndex (so the capped-upsert 11000
 // path is exercised for real). aggregate() only records its pipeline.
 // ============================================================
@@ -105,6 +105,8 @@ function applyUpdate(document: Document, update: Document): void {
       else if (operator === "$unset") delete parent[key];
       else if (operator === "$inc") {
         parent[key] = ((parent[key] as number) ?? 0) + (value as number);
+      } else if (operator === "$min") {
+        if (!(key in parent) || compare(value, parent[key]) < 0) parent[key] = value;
       } else throw new Error(`fakeMongo: unsupported update ${operator}`);
     }
   }

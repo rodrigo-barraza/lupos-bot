@@ -15,11 +15,16 @@
 // same reminder twice. Reminders are in Mongo, so a restart loses
 // nothing: whatever fell due while Lupos was down goes out on the first
 // tick, marked late. A claim whose delivery never finished (the process
-// died mid-send) expires after REMINDER_CLAIM_TTL_MS and is retried.
+// died mid-send) expires after REMINDER_CLAIM_TTL_MS and is retried; a
+// retry first looks whether the earlier attempt did reach the channel.
 // ============================================================
 
 import { randomBytes, randomUUID } from "node:crypto";
-import { PermissionFlagsBits, RESTJSONErrorCodes } from "discord.js";
+import {
+  PermissionFlagsBits,
+  RESTJSONErrorCodes,
+  SnowflakeUtil,
+} from "discord.js";
 import type { Client, Guild, GuildMember, GuildTextBasedChannel } from "discord.js";
 import type { Collection } from "mongodb";
 import MongoService from "#root/services/MongoService.ts";
@@ -39,6 +44,7 @@ import {
 } from "#root/services/discord/AgentActionGuards.ts";
 import type { ActionBody } from "#root/services/discord/AgentActionGuards.ts";
 import {
+  DISCORD_PAGE_SIZE,
   REMINDERS_COLLECTION,
   REMINDER_CLAIM_TTL_MS,
   REMINDER_DELAY_MINUTES_MAX,
@@ -75,6 +81,8 @@ export interface ReminderDocument {
   /** Set while a delivery tick owns the reminder. */
   claimedAt: Date | null;
   claimToken: string | null;
+  /** Absent until a tick takes it: nothing was posted before this. */
+  firstClaimedAt?: Date;
   /** Deliveries begun, counted when claimed: one that died mid-send counts. */
   attempts: number;
   lastError: string | null;
@@ -100,6 +108,8 @@ export interface DeliverySummary {
 
 const MINUTE_MS = 60_000;
 const MAX_AHEAD_MS = REMINDER_DELAY_MINUTES_MAX * MINUTE_MS;
+/** How far this machine's clock may run ahead of Discord's. */
+const CLOCK_SKEW_MS = 10_000;
 /** ISO 8601 date-time WITH an offset — the bot runs in America/Los_Angeles,
  * so an offset-less time would silently mean Pacific. */
 const ISO_WITH_OFFSET =
@@ -521,10 +531,27 @@ async function claimNextDue(
     },
     {
       $set: { claimedAt: new Date(nowMs), claimToken: randomUUID() },
+      $min: { firstClaimedAt: new Date(nowMs) },
       $inc: { attempts: 1 },
     },
     { sort: { dueAt: 1 }, returnDocument: "after" },
   );
+}
+
+/**
+ * Whether the reminder is still this delivery's to post. Asking restarts
+ * its claim, which then outlasts the send: discord.js gives one up after
+ * four tries of a minute each (DiscordWrapper's `rest` options).
+ */
+async function keepClaim(
+  reminder: ReminderDocument,
+  nowMs: number,
+): Promise<boolean> {
+  const kept = await collection().findOneAndUpdate(
+    { id: reminder.id, claimToken: reminder.claimToken, status: "pending" },
+    { $set: { claimedAt: new Date(nowMs) } },
+  );
+  return kept !== null;
 }
 
 /**
@@ -653,19 +680,84 @@ async function resolveDeliveryChannel(
   return channel;
 }
 
+/** Discord answers a second send of the same nonce with the first post. */
+function nonceOf(reminder: ReminderDocument): string {
+  return `reminder-${reminder.id}`;
+}
+
+/**
+ * When an earlier attempt posted this reminder, or null. Its answer can be
+ * lost, or the process die, after Discord took the message, and Discord
+ * remembers a nonce for a few minutes only.
+ */
+async function findEarlierPost(
+  client: Client,
+  channel: GuildTextBasedChannel,
+  reminder: ReminderDocument,
+): Promise<Date | null> {
+  const firstAttemptMs = (reminder.firstClaimedAt ?? reminder.dueAt).getTime();
+  // With and without the late note, which depends on when it was sent.
+  const contents = [reminder.dueAt.getTime(), Infinity].map((sentMs) =>
+    formatReminderMessage(reminder, sentMs),
+  );
+  let after = SnowflakeUtil.generate({
+    timestamp: firstAttemptMs - CLOCK_SKEW_MS,
+  }).toString();
+  for (;;) {
+    const page = await channel.messages.fetch({
+      after,
+      limit: DISCORD_PAGE_SIZE,
+    });
+    const post = page.find(
+      (message) =>
+        message.author.id === client.user?.id &&
+        // Known only for a post this process saw arrive.
+        (message.nonce
+          ? message.nonce === nonceOf(reminder)
+          : contents.includes(message.content)),
+    );
+    if (post) return post.createdAt;
+    // Newest first, so the next page starts after this one's first.
+    const newestId = page.firstKey();
+    if (!newestId || page.size < DISCORD_PAGE_SIZE) return null;
+    after = newestId;
+  }
+}
+
+/** When the reminder was posted, or null when it is no longer ours to post. */
+async function postOnce(
+  client: Client,
+  channel: GuildTextBasedChannel,
+  reminder: ReminderDocument,
+  clock: () => number,
+): Promise<Date | null> {
+  if (reminder.attempts > 1) {
+    const postedAt = await findEarlierPost(client, channel, reminder);
+    if (postedAt) return postedAt;
+  }
+  if (!(await keepClaim(reminder, clock()))) return null;
+  await channel.send({
+    content: formatReminderMessage(reminder, clock()),
+    allowedMentions: { users: [pingedUserId(reminder)] },
+    nonce: nonceOf(reminder),
+    enforceNonce: true,
+  });
+  return new Date(clock());
+}
+
+/** Null when the reminder stopped being this delivery's before the send. */
 async function deliverReminder(
   client: Client,
   reminder: ReminderDocument,
-  nowMs: number,
-): Promise<keyof DeliverySummary> {
-  let undeliverable: string | null = null;
+  clock: () => number,
+): Promise<keyof DeliverySummary | null> {
+  let target: GuildTextBasedChannel | string;
+  let sentAt: Date | null = null;
   try {
-    const target = await resolveDeliveryChannel(client, reminder);
-    if (typeof target === "string") undeliverable = target;
-    else await target.send({
-      content: formatReminderMessage(reminder, nowMs),
-      allowedMentions: { users: [pingedUserId(reminder)] },
-    });
+    target = await resolveDeliveryChannel(client, reminder);
+    if (typeof target !== "string") {
+      sentAt = await postOnce(client, target, reminder, clock);
+    }
   } catch (error: unknown) {
     const reason = (error as Error)?.message ?? String(error);
     const { attempts } = reminder;
@@ -673,7 +765,7 @@ async function deliverReminder(
       PERMANENT_SEND_CODES.has(errorCode(error)) ||
       attempts >= REMINDER_MAX_DELIVERY_ATTEMPTS
     ) {
-      return markFailed(reminder, reason, nowMs);
+      return markFailed(reminder, reason, clock());
     }
     // Transient — release the claim; the next tick tries again.
     await collection().updateOne(
@@ -685,11 +777,12 @@ async function deliverReminder(
     );
     return "retrying";
   }
-  if (undeliverable) return markFailed(reminder, undeliverable, nowMs);
+  if (typeof target === "string") return markFailed(reminder, target, clock());
+  if (!sentAt) return null;
 
   postedUnrecorded.set(reminder.id, {
     claimToken: reminder.claimToken,
-    sentAt: new Date(nowMs),
+    sentAt,
   });
   await recordSent(reminder.id);
   return "sent";
@@ -705,16 +798,21 @@ export async function deliverDueReminders(
   nowMs = Date.now(),
 ): Promise<DeliverySummary> {
   const summary: DeliverySummary = { sent: 0, failed: 0, retrying: 0 };
+  // A tick can take minutes when Discord is slow, and a claim stamped with
+  // the tick's start would be old before its send began.
+  const startedAt = Date.now();
+  const clock = () => nowMs + (Date.now() - startedAt);
   // Before anything is claimed: if the database is still refusing, nothing
   // more is posted that could not be recorded either.
   for (const id of postedUnrecorded.keys()) await recordSent(id);
-  summary.failed += await failExhausted(nowMs);
+  summary.failed += await failExhausted(clock());
   // A transient failure releases its claim; don't re-take it this tick.
   const retrying: string[] = [];
   for (let index = 0; index < REMINDER_DELIVERIES_PER_TICK; index++) {
-    const reminder = await claimNextDue(nowMs, retrying);
+    const reminder = await claimNextDue(clock(), retrying);
     if (!reminder) break;
-    const outcome = await deliverReminder(client, reminder, nowMs);
+    const outcome = await deliverReminder(client, reminder, clock);
+    if (!outcome) continue;
     summary[outcome]++;
     if (outcome === "retrying") retrying.push(reminder.id);
   }
