@@ -372,6 +372,35 @@ describe("sendMessageInChunks", () => {
     });
 
     it.each([
+      ["with words", "here you go"],
+      ["without words", null],
+    ])("says nothing is missing when the upload had arrived after all, %s", async (_case, text) => {
+      const { message, sent } = makeFakeMessage();
+      const byNonce = new Map<unknown, object>();
+      const reply = vi.mocked(message.reply);
+      reply.mockImplementation(async (payload) => {
+        const { nonce, files } = payload as { nonce?: string; files: object[] };
+        const known = byNonce.get(nonce);
+        if (known) return known as never;
+        byNonce.set(nonce, {
+          id: "arrived",
+          attachments: new Map(files.entries()),
+        });
+        throw new Error("other side closed");
+      });
+      const posted = await DiscordUtilityService.sendMessageInChunks(
+        "reply",
+        message,
+        text,
+        Buffer.from("png"),
+        "a cool drawing",
+      );
+      expect(posted.sentMessages.map(({ id }) => id)).toEqual(["arrived"]);
+      expect(reply).toHaveBeenCalledTimes(2);
+      expect(sent).toEqual([]);
+    });
+
+    it.each([
       ["the message is unknown", refusal(10008)],
       ["the channel is unknown", refusal(10003)],
       ["he lost access", refusal(50001)],

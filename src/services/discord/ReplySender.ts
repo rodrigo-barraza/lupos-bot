@@ -93,19 +93,21 @@ export async function sendReply(
       throw new DeletedWhilePostingError(message.id);
     }
     const payload = { ...options, ...(delivery && mentionOptions(delivery)) };
-    sent.push(
-      asReply
-        ? await message.reply(payload)
-        : await (message.channel as TextChannel).send(payload),
-    );
+    const posted = asReply
+      ? await message.reply(payload)
+      : await (message.channel as TextChannel).send(payload);
+    sent.push(posted);
+    return posted;
   };
+  const inMessages = (lines: string[]): string[] =>
+    lines.length ? replyChunks(lines.join("\n"), MESSAGE_MAX_CHARS) : [];
   /** One post, without its files when Discord will not take them. */
   const postAtLeastTheWords = async (
     options: Post,
     insteadOfFiles: () => Promise<string[]>,
   ): Promise<string[]> => {
     // An upload that broke off may have arrived: Discord then answers the
-    // second post with the first instead of showing the words twice.
+    // second post with the first, files and all, instead of posting it.
     const once = {
       nonce: SnowflakeUtil.generate().toString(),
       enforceNonce: true,
@@ -118,8 +120,13 @@ export async function sendReply(
       console.warn(
         `📎 [ReplySender] The files for ${message.id} were refused: ${String(error)}`,
       );
-      if (options.content) await post({ ...options, files: [], ...once });
-      return insteadOfFiles();
+      const { content } = options;
+      const [words, ...more] = content
+        ? [content]
+        : inMessages(await insteadOfFiles());
+      const posted = await post({ content: words, files: [], ...once });
+      if (posted.attachments?.size) return [];
+      return content ? insteadOfFiles() : more;
     }
   };
 
@@ -127,11 +134,9 @@ export async function sendReply(
     ...media,
     uploadLimitBytes,
   });
-  const inMessages = (lines: string[]): (string | undefined)[] =>
-    lines.length ? replyChunks(lines.join("\n"), MESSAGE_MAX_CHARS) : [];
 
   // Media with no text: what could not be attached is the body.
-  const body = inMessages(text ? [text] : notes);
+  const body: (string | undefined)[] = inMessages(text ? [text] : notes);
   if (!body.length) body.push(undefined);
   const refused: string[] = [];
   for (const [index, content] of body.entries()) {
