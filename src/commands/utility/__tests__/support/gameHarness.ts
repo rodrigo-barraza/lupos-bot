@@ -31,6 +31,7 @@ let guildId = "";
 
 /** How many of the next calls Discord refuses, per kind of call. */
 export const discordFailures = {
+  edit: 0,
   update: 0,
   followUp: 0,
   send: 0,
@@ -149,7 +150,13 @@ export class FakeMessage {
   }
 
   async edit(changes: Payload) {
-    if (this.deleted) throw new Error("Unknown Message");
+    if (this.deleted) {
+      throw Object.assign(new Error("Unknown Message"), {
+        code: 10008,
+        status: 404,
+      });
+    }
+    discordCall("edit");
     refuseTooLong(changes);
     return Object.assign(this, changes);
   }
@@ -546,6 +553,7 @@ export function startOver() {
   posted.length = 0;
   discordDelays.clear();
   Object.assign(discordFailures, {
+    edit: 0,
     update: 0,
     followUp: 0,
     send: 0,

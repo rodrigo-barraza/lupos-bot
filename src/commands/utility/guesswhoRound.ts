@@ -11,6 +11,7 @@ import {
   ButtonBuilder,
   ButtonStyle,
   EmbedBuilder,
+  RESTJSONErrorCodes,
 } from "discord.js";
 import type {
   ButtonInteraction,
@@ -340,39 +341,55 @@ async function askForUnanswered(round: Round) {
   );
 }
 
-/** Shows the answer. Resolves with the message it is on. Never rejects. */
+/** Whether Discord said no, rather than being out of reach. */
+function isRefusal(error: unknown) {
+  const { status = 0 } = error as { status?: number };
+  return status >= 400 && status < 500;
+}
+
+/**
+ * Shows the answer on the round's message, or on a new one when Discord
+ * takes no more edits of that. Resolves with the message it is on, and
+ * rejects while Discord is out of reach.
+ */
 async function postEnding(round: Round, message: Message): Promise<Message> {
   const ended = renderEnded(round);
   try {
     return await message.edit(ended);
   } catch (error: unknown) {
+    if (!isRefusal(error)) throw error;
+    const { code } = error as { code?: number };
+    if (code === RESTJSONErrorCodes.UnknownMessage) return message;
     console.error(
       "Failed to edit guesswho final embed (token likely expired):",
-      (error as { code?: number }).code,
+      code,
     );
-    const { channel } = round.interaction;
-    if (!channel || !("send" in channel)) return message;
-    return channel.send(ended).catch(() => message);
   }
+  const { channel } = round.interaction;
+  if (!channel || !("send" in channel)) return message;
+  return channel.send(ended).catch((error: unknown) => {
+    if (!isRefusal(error)) throw error;
+    return message;
+  });
 }
 
 /**
  * Reveals the answer once every guess was saved or not. One that nobody can
- * tell of yet is said to be pending, and asked for until it is known.
+ * tell of yet is said to be pending, and asked for until it is known and
+ * the message says so.
  */
 async function reveal(round: Round, message: Message) {
   await Promise.all(round.claims.values());
-  await askForUnanswered(round);
-  const ending = await postEnding(round, message);
-  const { unanswered } = round;
-  if (unanswered.size === 0) return;
+  let ending = message;
+  let shownPending: number | undefined;
   await settleGold(`guesses of ${round.interaction.id}`, async () => {
-    const pending = unanswered.size;
     await askForUnanswered(round);
-    if (unanswered.size < pending) {
-      await ending.edit(renderEnded(round)).catch(() => {});
+    const pending = round.unanswered.size;
+    if (pending !== shownPending) {
+      ending = await postEnding(round, ending);
+      shownPending = pending;
     }
-    if (unanswered.size > 0) throw new Error("some are still unknown");
+    if (pending > 0) throw new Error("some are still unknown");
   });
 }
 
