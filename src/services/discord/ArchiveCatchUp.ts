@@ -7,38 +7,46 @@
 // newer than the mark is read back to it and saved again. Saves are
 // upserts, so what is already there is only refreshed.
 //
+// The mark never passes unfinished work. It waits behind a save that is
+// still running, and stands still until a read back got everything there
+// is to get, however often that has to be tried.
+//
 // It reads from the mark, never from the newest archived message: one
 // write that succeeds after a stall would hide the hole behind it.
 // ============================================================
 
 import { Events, SnowflakeUtil } from "discord.js";
-import type { Client, Guild } from "discord.js";
+import type { Client, GuildTextBasedChannel } from "discord.js";
 import type { MongoClient } from "mongodb";
 import { sleep } from "@rodrigo-barraza/utilities-library";
 import { MONGO_DB_NAME } from "#root/constants.ts";
 import {
   keptWriteCount,
+  oldestRunningWriteMs,
   takeLostWriteCount,
 } from "#root/services/discord/ArchiveWrites.ts";
 import { errorMessage } from "#root/services/discord/errors.ts";
-import MessageArchive from "#root/services/discord/MessageArchive.ts";
+import MessageArchive, {
+  archivableChannels,
+} from "#root/services/discord/MessageArchive.ts";
+import { ensureUniqueMessageIds } from "#root/services/discord/MessageIdIndex.ts";
 import DiscordWrapper from "#root/wrappers/DiscordWrapper.ts";
 
 const HOUR_MS = 60 * 60_000;
 const MARK_INTERVAL_MS = 60_000;
 
-/** Read this far behind the mark: slow saves, and a connection already dead before anyone noticed. */
+/** Read this far behind the mark: a connection may be dead for a while before anyone notices. */
 export const OVERLAP_MS = 5 * 60_000;
 /** How far back to read while no mark was ever stored... */
 export const FIRST_LOOKBACK_MS = 24 * HOUR_MS;
 /** ...and the most a catch-up reads; a longer absence needs a rescrape. */
 export const MAX_LOOKBACK_MS = 7 * 24 * HOUR_MS;
-/** The busiest channels first, should a server have more active ones. */
-const MAX_CHANNELS_PER_GUILD = 100;
 
-/** Together they outlast the half hour a bad network spell takes. */
-export const MAX_ROUNDS = 6;
+/** The first rounds outlast the half hour a bad network spell takes... */
+export const QUICK_ROUNDS = 6;
 export const ROUND_DELAY_MS = 5 * 60_000;
+/** ...and later ones go on at this pace until one succeeds. */
+export const LATE_ROUND_DELAY_MS = 30 * 60_000;
 
 interface ArchiveMark {
   _id: string;
@@ -50,77 +58,97 @@ const MARK_ID = "archiveMark";
 const markCollection = (mongo: MongoClient) =>
   mongo.db(MONGO_DB_NAME).collection<ArchiveMark>("BotState");
 
+const iso = (ms: number) => new Date(ms).toISOString();
+
 let catchingUp = false;
 let catchUpAgain = false;
 
 async function catchUpStartMs(mongo: MongoClient): Promise<number> {
   const mark = await markCollection(mongo).findOne({ _id: MARK_ID });
-  const now = Date.now();
-  if (!mark) return now - FIRST_LOOKBACK_MS;
-  return Math.max(mark.at.getTime() - OVERLAP_MS, now - MAX_LOOKBACK_MS);
-}
-
-/** Channels and threads with a message since then, the newest first. */
-function activeChannelIds(guild: Guild, sinceMs: number): string[] {
-  const active: { id: string; lastMs: number }[] = [];
-  for (const channel of guild.channels.cache.values()) {
-    if (!channel.isTextBased() || !channel.lastMessageId) continue;
-    const lastMs = SnowflakeUtil.timestampFrom(channel.lastMessageId);
-    if (lastMs >= sinceMs && channel.viewable) {
-      active.push({ id: channel.id, lastMs });
-    }
+  const nowMs = Date.now();
+  if (!mark) {
+    const firstMs = nowMs - FIRST_LOOKBACK_MS;
+    console.warn(
+      `⚠️ [ArchiveCatchUp] First run: nothing said before ${iso(firstMs)} is checked. A rescrape covers it.`,
+    );
+    return firstMs;
   }
-  return active
-    .sort((a, b) => b.lastMs - a.lastMs)
-    .slice(0, MAX_CHANNELS_PER_GUILD)
-    .map(({ id }) => id);
+  const markMs = mark.at.getTime() - OVERLAP_MS;
+  const limitMs = nowMs - MAX_LOOKBACK_MS;
+  if (markMs < limitMs) {
+    console.error(
+      `❌ [ArchiveCatchUp] Not read back: what was said from ${iso(markMs)} to ${iso(limitMs)}. Rescrape from the first date to cover it.`,
+    );
+  }
+  return Math.max(markMs, limitMs);
 }
 
-/** Read every active channel back to the mark. Returns the errors met. */
-async function runRound(client: Client, mongo: MongoClient): Promise<number> {
-  const sinceMs = await catchUpStartMs(mongo);
+function saidSomethingSince(
+  channel: GuildTextBasedChannel,
+  sinceMs: number,
+): boolean {
+  return (
+    channel.lastMessageId !== null &&
+    SnowflakeUtil.timestampFrom(channel.lastMessageId) >= sinceMs
+  );
+}
+
+/**
+ * Read every channel and thread with something new back to `sinceMs`.
+ * Returns how much failed that another round could still get.
+ */
+async function runRound(
+  client: Client,
+  mongo: MongoClient,
+  sinceMs: number,
+): Promise<number> {
   let saved = 0;
-  let errors = 0;
+  let failures = 0;
   for (const guild of client.guilds.cache.values()) {
-    const channelIds = activeChannelIds(guild, sinceMs);
-    if (channelIds.length === 0) continue;
+    // Discord lists no channels of a server that is down on its side.
+    if (guild.available === false) {
+      failures++;
+      continue;
+    }
+    const since = new Date(sinceMs);
+    const listed = await archivableChannels(guild, since, () => failures++);
+    const channels = listed.filter((channel) =>
+      saidSomethingSince(channel, sinceMs),
+    );
+    if (channels.size === 0) continue;
     const result = await MessageArchive.fetchAndSaveAllServerMessages(
       client,
       mongo,
       guild.id,
       {
-        channelIds,
-        dateLimit: new Date(sinceMs).toISOString(),
+        channels,
+        dateLimit: since.toISOString(),
         autoResume: false,
-        cachedChannelsOnly: true,
         concurrencyLimit: 3,
       },
     );
     saved += result?.totalMessagesSaved ?? 0;
-    errors += result?.totalErrors ?? 0;
+    failures += result?.retryableErrors ?? 1;
   }
   console.log(
-    `🗄️ [ArchiveCatchUp] ${saved} missed message(s) archived since ${new Date(sinceMs).toISOString()}, ${errors} error(s)`,
+    `🗄️ [ArchiveCatchUp] ${saved} missed message(s) archived since ${iso(sinceMs)}, ${failures} failure(s) to try again`,
   );
-  return errors;
+  return failures;
 }
 
-async function runRounds(client: Client, mongo: MongoClient): Promise<void> {
+/** Rounds from one and the same moment on, until one gets everything. */
+async function readBack(client: Client, mongo: MongoClient): Promise<void> {
+  let sinceMs: number | null = null;
   for (let round = 1; ; round++) {
     try {
-      if ((await runRound(client, mongo)) === 0) return;
+      sinceMs ??= await catchUpStartMs(mongo);
+      if ((await runRound(client, mongo, sinceMs)) === 0) return;
     } catch (error: unknown) {
       console.warn(
         `⚠️ [ArchiveCatchUp] Round ${round} failed: ${errorMessage(error)}`,
       );
     }
-    if (round >= MAX_ROUNDS) {
-      console.error(
-        "❌ [ArchiveCatchUp] Some messages stay missing: run a rescrape from the date above",
-      );
-      return;
-    }
-    await sleep(ROUND_DELAY_MS);
+    await sleep(round < QUICK_ROUNDS ? ROUND_DELAY_MS : LATE_ROUND_DELAY_MS);
   }
 }
 
@@ -135,14 +163,14 @@ export async function catchUp(
   try {
     while (catchUpAgain) {
       catchUpAgain = false;
-      await runRounds(client, mongo);
+      await readBack(client, mongo);
     }
   } finally {
     catchingUp = false;
   }
 }
 
-/** Move the mark to now, unless something said may not be archived yet. */
+/** Move the mark up to the oldest thing said that may not be archived yet. */
 export async function moveMark(
   client: Client,
   mongo: MongoClient,
@@ -153,10 +181,11 @@ export async function moveMark(
     await catchUp(client, mongo);
     return;
   }
+  const at = new Date(Math.min(Date.now(), oldestRunningWriteMs() ?? Infinity));
   try {
     await markCollection(mongo).updateOne(
       { _id: MARK_ID },
-      { $set: { at: new Date() } },
+      { $set: { at } },
       { upsert: true },
     );
   } catch (error: unknown) {
@@ -171,6 +200,14 @@ const ArchiveCatchUp = {
    * that started over, and Discord replays nothing for those.
    */
   async start(client: Client, mongo: MongoClient): Promise<void> {
+    // From here on history scans and live events write side by side.
+    try {
+      await ensureUniqueMessageIds(mongo);
+    } catch (error: unknown) {
+      console.error(
+        `⚠️ [ArchiveCatchUp] Message id index not ensured: ${errorMessage(error)}`,
+      );
+    }
     client.on(Events.ShardReady, () => void catchUp(client, mongo));
     setInterval(() => void moveMark(client, mongo), MARK_INTERVAL_MS).unref?.();
     await catchUp(client, mongo);

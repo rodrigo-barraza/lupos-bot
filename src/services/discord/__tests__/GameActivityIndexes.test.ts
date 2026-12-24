@@ -129,6 +129,20 @@ describe("ensureGameActivityIndexes", () => {
     ]);
   });
 
+  it("still builds the count index when the unique name index fails", async () => {
+    const { collection, indexes } = fakeCollection([{ _id: 1, name: "Chess" }]);
+    const createIndex = collection.createIndex.bind(collection);
+    collection.createIndex = (async (spec: Document, options: object) => {
+      if (spec.name) throw new Error("name index refused");
+      return createIndex(spec as never, options);
+    }) as never;
+
+    await expect(ensureGameActivityIndexes(collection)).rejects.toThrow(
+      "name index refused",
+    );
+    expect(indexes.map((index) => index.name)).toContain("count_-1");
+  });
+
   it("merges again when an upsert races a duplicate in before the build", async () => {
     const { collection, docs } = fakeCollection(
       [{ _id: 1, name: "Chess", count: 3 }],

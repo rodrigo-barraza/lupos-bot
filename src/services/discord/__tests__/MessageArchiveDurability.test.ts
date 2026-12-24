@@ -2,12 +2,16 @@
 // lost a page is not over, and live saves, edits and deletions of one
 // message cannot overtake each other.
 
-import { ChannelType, Collection } from "discord.js";
+import { ChannelType, Collection, PermissionFlagsBits } from "discord.js";
+import { MongoBulkWriteError, MongoNetworkError } from "mongodb";
 import { fakeArchive } from "#root/services/__tests__/support/fakeArchive.ts";
 
 const media = vi.hoisted(() => ({
   copy: vi.fn(async (): Promise<Record<string, unknown>> => ({})),
 }));
+
+/** The one message that cannot be made into a document. */
+const unreadable = vi.hoisted(() => ({ id: "" }));
 
 vi.mock("#root/wrappers/DiscordWrapper.ts", () => ({
   isMessageContentWithheld: () => false,
@@ -20,10 +24,18 @@ vi.mock("#root/services/MediaArchivalService.ts", () => ({
   },
 }));
 vi.mock("#root/services/discord/transformers.ts", () => ({
-  transformMessageRoot: ({ id, content }: { id: string; content: string }) => ({
+  transformMessageRoot: ({
     id,
     content,
-  }),
+    embeds = [],
+  }: {
+    id: string;
+    content: string;
+    embeds?: unknown[];
+  }) => {
+    if (id === unreadable.id) throw new Error("no author");
+    return { id, content, embeds };
+  },
   transformReaction: (reaction: unknown) => reaction,
 }));
 
@@ -42,6 +54,15 @@ beforeEach(() => {
 
 afterEach(() => vi.restoreAllMocks());
 
+/** The next media copy waits until the returned function is called. */
+function holdNextCopy(): () => void {
+  let finish = () => {};
+  media.copy.mockReturnValueOnce(
+    new Promise((resolve) => (finish = () => resolve({}))),
+  );
+  return () => finish();
+}
+
 describe("a backfill", () => {
   const message = (id: number) => ({
     id: String(id),
@@ -51,23 +72,28 @@ describe("a backfill", () => {
     createdTimestamp: id * 1000,
   });
 
-  /** Two pages, newest first; `failOn` breaks the fetch of one of them. */
-  function backfill(failOn?: number) {
+  /** Two pages, newest first. */
+  function backfill({ closed = false } = {}) {
     const pages = [[message(4), message(3)], [message(2)]];
     let fetched = 0;
+    const fetch = vi.fn(async (_options: unknown) => {
+      // Without the permission Discord answers with an empty history.
+      const page = closed ? [] : pages[fetched++];
+      return new Collection(page.map((entry) => [entry.id, entry]));
+    });
     const channel = {
       id: "general",
       name: "general",
       type: ChannelType.GuildVoice,
+      client: { user: { id: "bot" } },
       isTextBased: () => true,
+      isVoiceBased: () => true,
       isThread: () => false,
-      messages: {
-        fetch: async () => {
-          const page = fetched++;
-          if (page === failOn) throw new Error("Service Unavailable");
-          return new Collection(pages[page].map((entry) => [entry.id, entry]));
-        },
-      },
+      permissionsFor: () => ({
+        has: (needed: bigint[]) =>
+          !closed || !needed.includes(PermissionFlagsBits.ReadMessageHistory),
+      }),
+      messages: { fetch },
     };
     const guild = {
       name: "guild",
@@ -86,46 +112,203 @@ describe("a backfill", () => {
         { batchSize: PAGE, dateLimit: null as never },
       );
     const checkpoint = () => archive.docs("MessageScrapeCheckpoints")[0];
-    return { archive, run, checkpoint };
+    const savedIds = () => archive.docs("Messages").map(({ id }) => id);
+    return { archive, run, checkpoint, savedIds, fetch };
   }
 
+  /** What the driver throws when some writes of a batch were refused. */
+  const refusal = (...writeErrors: { code: number; index: number }[]) =>
+    new MongoBulkWriteError(
+      {
+        message: "write errors",
+        code: writeErrors[0].code,
+        writeErrors,
+      } as never,
+      { upsertedCount: 1 } as never,
+    );
+
   it("marks a channel read whole as completed", async () => {
-    const { archive, run, checkpoint } = backfill();
+    const { run, checkpoint, savedIds } = backfill();
     await run();
-    expect(archive.docs("Messages")).toHaveLength(3);
+    expect(savedIds()).toEqual(["4", "3", "2"]);
     expect(checkpoint()).toMatchObject({ completed: true, lastMessageId: "2" });
   });
 
   it("does not call a channel completed when a page could not be read", async () => {
-    const { run, checkpoint } = backfill(1);
+    const { run, checkpoint, fetch } = backfill();
+    fetch
+      .mockImplementationOnce(fetch.getMockImplementation() as never)
+      .mockRejectedValueOnce(new Error("Service Unavailable"));
     const result = await run();
-    expect(result?.totalErrors).toBe(1);
-    expect(checkpoint()?.completed).toBeUndefined();
+    expect(result).toMatchObject({ totalErrors: 1, retryableErrors: 1 });
+    expect(checkpoint()?.completed).not.toBe(true);
   });
 
   it("moves no checkpoint past a page the database did not take", async () => {
-    const { archive, run, checkpoint } = backfill();
+    const { archive, run, checkpoint, savedIds } = backfill();
+    // The driver wraps a lost connection in a bulk error with no refusals.
+    archive.collection("Messages").bulkWrite.mockRejectedValueOnce(
+      new MongoBulkWriteError(new MongoNetworkError("connection closed"), {
+        upsertedCount: 0,
+      } as never),
+    );
+    const result = await run();
+    // The page after the lost one is saved; the next run still reads both.
+    expect(savedIds()).toEqual(["2"]);
+    expect(checkpoint()).toBeUndefined();
+    expect(result).toMatchObject({ totalErrors: 2, retryableErrors: 2 });
+  });
+
+  it("goes on past a message it cannot archive, without calling the channel completed", async () => {
+    const { run, checkpoint, savedIds } = backfill();
+    unreadable.id = "3";
+    const result = await run();
+    unreadable.id = "";
+    expect(savedIds()).toEqual(["4", "2"]);
+    expect(checkpoint()).toBeUndefined();
+    // Another try would fail in the same way: the catch-up need not wait.
+    expect(result).toMatchObject({ totalErrors: 1, retryableErrors: 0 });
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringContaining("Message 3 cannot be archived"),
+    );
+  });
+
+  it("tells a refusal that is final from one another try can mend", async () => {
+    const { archive, run } = backfill();
     archive
       .collection("Messages")
-      .bulkWrite.mockRejectedValueOnce(new Error("connection closed"));
+      .bulkWrite.mockRejectedValueOnce(refusal({ code: 11000, index: 0 }))
+      .mockRejectedValueOnce(refusal({ code: 17419, index: 0 }));
+    const result = await run();
+    expect(result).toMatchObject({ totalErrors: 2, retryableErrors: 1 });
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringContaining("Message 2 refused by Mongo with code 17419"),
+    );
+  });
+
+  it("does not take a channel closed to the bot for an empty one", async () => {
+    const { run, checkpoint, fetch } = backfill({ closed: true });
+    const result = await run();
     await run();
-    // The page after the lost one is saved; the next run still reads both.
-    expect(archive.docs("Messages")).toHaveLength(1);
+    expect(fetch).not.toHaveBeenCalled();
     expect(checkpoint()).toBeUndefined();
+    expect(result).toMatchObject({ channelsClosed: 1, retryableErrors: 0 });
+    const named = vi
+      .mocked(console.warn)
+      .mock.calls.filter(([line]) => String(line).includes("is closed to"));
+    expect(named).toHaveLength(1);
+  });
+
+  it("reads again what a checkpoint of the earlier scraper called completed", async () => {
+    const { archive, run, checkpoint, savedIds, fetch } = backfill();
+    archive.docs("MessageScrapeCheckpoints").push({
+      guildId: "guild",
+      channelId: "general",
+      completed: true,
+      lastMessageId: "3",
+    });
+    fetch
+      .mockImplementationOnce(fetch.getMockImplementation() as never)
+      .mockImplementationOnce(async () => {
+        await vi.waitFor(() => expect(checkpoint().version).toBeDefined());
+        throw new Error("Service Unavailable");
+      });
+    await run();
+    expect(fetch.mock.calls[0][0]).not.toHaveProperty("before");
+    expect(savedIds()).toEqual(["4", "3"]);
+    // The old word is taken back, not renewed.
+    expect(checkpoint().completed).toBe(false);
+  });
+
+  it("gives way to an edit and a reaction written while it copied media", async () => {
+    const { archive, run } = backfill();
+    const finishCopy = holdNextCopy();
+    const running = run();
+    await vi.waitFor(() => expect(media.copy).toHaveBeenCalledTimes(1));
+    await MessageArchive.updateMessageInMongo(
+      { id: "4", content: "edited" } as never,
+      archive.mongo,
+    );
+    await MessageArchive.syncReactionsToMongo(
+      {
+        id: "3",
+        reactions: { cache: new Collection([["x", "new"]]) },
+      } as never,
+      archive.mongo,
+    );
+    finishCopy();
+    await running;
+    expect(archive.docs("Messages")).toMatchObject([
+      { id: "4", content: "edited" },
+      { id: "3", content: "message 3", reactions: ["new"] },
+      { id: "2" },
+    ]);
+  });
+
+  it("marks what was deleted meanwhile also when a page is partly refused", async () => {
+    const { archive, run } = backfill();
+    const { bulkWrite } = archive.collection("Messages");
+    const write = bulkWrite.getMockImplementation() as typeof bulkWrite;
+    bulkWrite.mockImplementationOnce(async (operations) => {
+      await write(operations.slice(0, 1));
+      throw refusal({ code: 17419, index: 1 });
+    });
+    const finishCopy = holdNextCopy();
+    const running = run();
+    await vi.waitFor(() => expect(media.copy).toHaveBeenCalledTimes(1));
+    await markMessagesDeleted(archive.mongo, ["4"]);
+    finishCopy();
+    await running;
+    expect(archive.docs("Messages")[0]).toMatchObject({
+      id: "4",
+      isDeleted: true,
+    });
+  });
+});
+
+describe("a media backfill", () => {
+  it("lets an edit stand that arrives while it copies", async () => {
+    const archive = fakeArchive();
+    archive.docs("Messages").push({
+      _id: "a",
+      id: "old-1",
+      channelId: "general",
+      embeds: ["before"],
+    });
+    // The stored message is found by its embeds, which the fake cannot do.
+    const { find, countDocuments } = archive.collection("Messages");
+    const stored = { toArray: async () => [...archive.docs("Messages")] };
+    find.mockReturnValue({ batchSize: () => stored } as never);
+    countDocuments.mockResolvedValue(1);
+    const fetched = { id: "old-1", content: "", embeds: ["before"] };
+    const channel = { messages: { fetch: async () => fetched } };
+    const client = { channels: { cache: new Map([["general", channel]]) } };
+
+    let finishCopy = (_copies: object) => {};
+    media.copy.mockReturnValueOnce(
+      new Promise((resolve) => (finishCopy = resolve as never)),
+    );
+    const running = MessageArchive.backfillMediaArchive(
+      client as never,
+      archive.mongo,
+      {},
+    );
+    await vi.waitFor(() => expect(media.copy).toHaveBeenCalledTimes(1));
+    const edited = MessageArchive.updateMessageInMongo(
+      { id: "old-1", content: "", embeds: ["after"] } as never,
+      archive.mongo,
+    );
+    // Unordered, the edit would be written before the copies.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    finishCopy({ url: { publicUrl: "copy" } });
+    expect(await running).toMatchObject({ archived: 1, errors: 0 });
+    await edited;
+    expect(archive.docs("Messages")[0].embeds).toEqual(["after"]);
   });
 });
 
 describe("a live message", () => {
   const live = (content: string) => ({ id: "live-1", content }) as never;
-
-  /** The next media copy waits until the returned function is called. */
-  function holdNextCopy(): () => void {
-    let finish = () => {};
-    media.copy.mockReturnValueOnce(
-      new Promise((resolve) => (finish = () => resolve({}))),
-    );
-    return () => finish();
-  }
 
   it("keeps an edit that arrives while its save still copies media", async () => {
     const archive = fakeArchive();

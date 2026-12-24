@@ -5,10 +5,12 @@ import { MongoServerError } from "mongodb";
 import { fakeArchive } from "#root/services/__tests__/support/fakeArchive.ts";
 import {
   archiveStalledSinceMs,
+  DELETION_MEMORY_MS,
   inMessageOrder,
   keptWriteCount,
   markMessagesDeleted,
   MAX_KEPT_WRITES,
+  oldestRunningWriteMs,
   remarkDeleted,
   retryKeptWrites,
   settleArchiveWrites,
@@ -46,19 +48,36 @@ describe("inMessageOrder", () => {
   it("runs the tasks of one message one after another, failures included", async () => {
     const done: string[] = [];
     let finishSave = () => {};
-    const slowSave = inMessageOrder("1", async () => {
+    const slowSave = inMessageOrder(["1"], async () => {
       await new Promise<void>((resolve) => (finishSave = resolve));
       done.push("save");
       throw new Error("refused");
     });
-    const edit = inMessageOrder("1", async () => done.push("edit"));
-    await inMessageOrder("2", async () => done.push("other message"));
+    const page = inMessageOrder(["2", "1"], async () => done.push("page"));
+    const edit = inMessageOrder(["1"], async () => done.push("edit"));
+    await inMessageOrder(["3"], async () => done.push("other message"));
     expect(done).toEqual(["other message"]);
 
     finishSave();
     await expect(slowSave).rejects.toThrow("refused");
-    await edit;
-    expect(done).toEqual(["other message", "save", "edit"]);
+    await Promise.all([page, edit]);
+    expect(done).toEqual(["other message", "save", "page", "edit"]);
+  });
+
+  it("tells since when the longest running write runs", async () => {
+    expect(oldestRunningWriteMs()).toBeNull();
+    const startedMs = Date.now();
+    let finish = () => {};
+    const slow = inMessageOrder(
+      ["1"],
+      () => new Promise<void>((resolve) => (finish = resolve)),
+    );
+    vi.setSystemTime(startedMs + 60_000);
+    await inMessageOrder(["2"], async () => {});
+    expect(oldestRunningWriteMs()).toBe(startedMs);
+    finish();
+    await slow;
+    expect(oldestRunningWriteMs()).toBeNull();
   });
 });
 
@@ -113,7 +132,7 @@ describe("writeOrKeep", () => {
     archive.state.down = true;
     await save(archive, "1");
     archive.state.down = false;
-    void inMessageOrder("2", async () => {
+    void inMessageOrder(["2"], async () => {
       await Promise.resolve();
       await save(archive, "2");
     });
@@ -146,13 +165,68 @@ describe("markMessagesDeleted", () => {
     expect(alive).not.toHaveProperty("isDeleted");
   });
 
-  it("keeps a deletion through a stall", async () => {
+  it("keeps a deletion through a stall, however many writes follow it", async () => {
     const archive = fakeArchive();
-    archive.docs("Messages").push({ id: "1" });
+    archive.docs("Messages").push({ id: "purged" });
     archive.state.down = true;
-    expect(await markMessagesDeleted(archive.mongo, ["1"])).toBe(0);
+    expect(await markMessagesDeleted(archive.mongo, ["purged"])).toBe(0);
+    for (let id = 0; id <= MAX_KEPT_WRITES; id++) {
+      await save(archive, String(id));
+    }
+    expect(keptWriteCount()).toBe(MAX_KEPT_WRITES + 1);
     archive.state.down = false;
     await vi.advanceTimersByTimeAsync(RETRY_DELAY_MS);
     expect(archive.docs("Messages")[0]).toHaveProperty("isDeleted", true);
+    expect(keptWriteCount()).toBe(0);
+    expect(takeLostWriteCount()).toBe(1);
+  });
+
+  it("remembers a deletion for as long as an earlier save still waits", async () => {
+    const archive = fakeArchive();
+    archive.state.down = true;
+    await markMessagesDeleted(archive.mongo, ["late-2"]);
+    await writeOrKeep("Message late-2", async () => {
+      await archive
+        .collection("Messages")
+        .updateOne({ id: "late-2" }, { $set: {} }, { upsert: true });
+      await remarkDeleted(archive.mongo, ["late-2"]);
+    });
+    vi.setSystemTime(Date.now() + 2 * DELETION_MEMORY_MS);
+    await markMessagesDeleted(archive.mongo, ["another"]);
+    archive.state.down = false;
+    await vi.advanceTimersByTimeAsync(RETRY_DELAY_MS);
+    expect(archive.docs("Messages")).toMatchObject([
+      { id: "late-2", isDeleted: true },
+    ]);
+  });
+
+  it("forgets a deletion a day later when nothing waits", async () => {
+    const archive = fakeArchive();
+    await markMessagesDeleted(archive.mongo, ["old"]);
+    vi.setSystemTime(Date.now() + DELETION_MEMORY_MS + 1);
+    await markMessagesDeleted(archive.mongo, ["new"]);
+    archive.docs("Messages").push({ id: "old" }, { id: "new" });
+    await remarkDeleted(archive.mongo, ["old", "new"]);
+    expect(archive.docs("Messages").map((doc) => doc.isDeleted)).toEqual([
+      undefined,
+      true,
+    ]);
+  });
+
+  it("is waited for by a shutdown while it is being written", async () => {
+    const archive = fakeArchive();
+    let finish = () => {};
+    archive.collection("Messages").updateMany.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({ modifiedCount: 1 });
+      }),
+    );
+    void markMessagesDeleted(archive.mongo, ["1"]);
+    let settled = false;
+    const settling = settleArchiveWrites().then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(settled).toBe(false);
+    finish();
+    await settling;
   });
 });
