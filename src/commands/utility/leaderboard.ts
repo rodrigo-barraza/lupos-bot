@@ -9,13 +9,13 @@ import {
   resolvePeriod,
   buildLeaderboardEmbed,
 } from "./commandUtils.ts";
-import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
-
-interface LeaderboardUser {
-  _id: string;
-  username: string;
-  count: number;
-}
+import { COUNTED_MESSAGES } from "#root/constants/QueryFilters.ts";
+import { scopeStatsToEveryone } from "#root/services/discord/ChannelVisibility.ts";
+import {
+  countByAuthor,
+  summariseAuthors,
+} from "#root/services/discord/MessageStats.ts";
+import type { AuthorCount } from "#root/services/discord/MessageStats.ts";
 
 export default {
   data: addTimePeriodOptions(
@@ -25,7 +25,7 @@ export default {
   ).addChannelOption((option: SlashCommandChannelOption) =>
     option
       .setName("channel")
-      .setDescription("Channel to check (default: current channel)")
+      .setDescription("Channel to check (default: all public channels)")
       .setRequired(false),
   ),
 
@@ -42,57 +42,36 @@ export default {
       label: "Last 7 days (default)",
     });
 
-    const match: Record<string, unknown> = {
-      ...EXCLUDE_SOFT_DELETED,
-      createdTimestamp: { $gte: unixStartDate },
-      guildId: interaction.guildId,
-    };
-
-    if (channel) {
-      match.channelId = channel.id;
+    const scope = scopeStatsToEveryone(interaction.guild, channel?.id);
+    if (!scope.allowed) {
+      await interaction.editReply({ content: scope.error });
+      return;
     }
 
-    // Run total count (including bots) and user grouping in parallel.
-    // The user pipeline does a single pass: filter bots → group → sort.
-    const [totalMessages, allUsers] = await Promise.all([
-      messagesCollection.countDocuments(match),
-      messagesCollection
-        .aggregate([
-          { $match: { ...match, "author.bot": { $ne: true } } },
-          {
-            $group: {
-              _id: "$author.id",
-              username: { $first: "$author.username" },
-              count: { $sum: 1 },
-            },
-          },
-          { $sort: { count: -1 } },
-        ])
-        .toArray() as unknown as Promise<LeaderboardUser[]>,
-    ]);
-
-    const totalUsers = allUsers.length;
-    const totalUserMessages = allUsers.reduce(
-      (s: number, u: LeaderboardUser) => s + u.count,
-      0,
+    const { people, totalMessages, averagePerPerson } = summariseAuthors(
+      await countByAuthor(messagesCollection, {
+        ...COUNTED_MESSAGES,
+        createdTimestamp: { $gte: unixStartDate },
+        guildId: interaction.guildId,
+        ...scope.filter,
+      }),
     );
-    const avgMessages = totalUsers > 0 ? totalUserMessages / totalUsers : 0;
 
-    const description = `**Time Period:** ${label}\n**Channel:** ${channel ? channel.toString() : "All Channels"}\n**Total Messages:** ${totalMessages}`;
+    const description = `**Time Period:** ${label}\n**Channel:** ${channel ? channel.toString() : "All public channels"}\n**Total Messages:** ${totalMessages}`;
 
     const embed = buildLeaderboardEmbed({
       title: "📊 Message Leaderboard",
       color: 0x00ae86,
       description,
-      entries: allUsers,
+      entries: people,
       topN: 10,
       topHeader: "Top Contributors",
-      formatLine: (user: LeaderboardUser, index: number, medal: string) =>
-        `${medal} **${index + 1}.** ${user.username} - **${user.count}** messages`,
+      formatLine: (user: AuthorCount, index: number, medal: string) =>
+        `${medal} **${index + 1}.** ${user.username} - **${user.count}** ${user.count === 1 ? "message" : "messages"}`,
       footer: `From ${startDate.toLocaleDateString()} to ${now.toLocaleDateString()}`,
     });
 
-    if (allUsers.length === 0) {
+    if (people.length === 0) {
       embed.addFields({
         name: "No Messages",
         value: "No messages found in the specified time period.",
@@ -100,7 +79,7 @@ export default {
     } else {
       embed.addFields({
         name: "📈 Statistics",
-        value: `**Active Users:** ${totalUsers}\n**Average Messages/User:** ${avgMessages.toFixed(1)}`,
+        value: `**Active Users:** ${people.length}\n**Average Messages/User:** ${averagePerPerson.toFixed(1)}`,
       });
     }
 

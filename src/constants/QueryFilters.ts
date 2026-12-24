@@ -13,3 +13,21 @@
  *   collection.find({ guildId, ...EXCLUDE_SOFT_DELETED })
  */
 export const EXCLUDE_SOFT_DELETED = Object.freeze({ isDeleted: { $ne: true } });
+
+/**
+ * What counts as a message in a statistic: not deleted, and not a notice
+ * Discord wrote in a member's name ("X joined", "X pinned a message").
+ */
+export const COUNTED_MESSAGES = Object.freeze({
+  ...EXCLUDE_SOFT_DELETED,
+  system: { $ne: true },
+});
+
+/**
+ * Written by a person, not a bot. Spelled exactly like the filter of the
+ * partial `*_nonbot_partial` indexes: MongoDB does not use those for
+ * `{ $ne: true }`, though it selects the same documents.
+ */
+export const WRITTEN_BY_PEOPLE = Object.freeze({
+  "author.bot": { $in: [false, null] },
+});

@@ -43,11 +43,9 @@ vi.mock("../../services/MongoService.ts", () => ({
 }));
 vi.mock("../../services/DmCampaignService.ts", () => ({ default: {} }));
 vi.mock("../../services/PrismService.ts", () => ({ default: {} }));
-vi.mock("../../commands/utility/commandUtils.ts", () => ({
+vi.mock("../../commands/utility/commandUtils.ts", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   getMongoDb: () => fakeDb,
-  getServerAgeYears: () => 1,
-  computeStartDate: () => ({ startDate: new Date(0), unixStartDate: 0 }),
-  formatTimePeriod: () => "the last 7 days",
 }));
 const luposGiveGold = vi.fn();
 const luposMugGold = vi.fn();
@@ -379,8 +377,8 @@ describe("whole-guild stats routes with a requesterUserId", () => {
     statsScene();
     const author = { id: STRANGER_ID, username: "someone" };
     messages().documents.push(
-      { guildId: GUILD_ID, channelId: CHANNEL_ID, author, content: "pizza pizza tonight", createdTimestamp: 5 },
-      { guildId: GUILD_ID, channelId: STAFF_ID, author, content: "banhammer banhammer", createdTimestamp: 5 },
+      { guildId: GUILD_ID, channelId: CHANNEL_ID, author, content: "pizza pizza tonight", createdTimestamp: Date.now() },
+      { guildId: GUILD_ID, channelId: STAFF_ID, author, content: "banhammer banhammer", createdTimestamp: Date.now() },
     );
     const path = `/guild/word-frequencies?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7`;
     const words = (result: { body: Record<string, unknown> }) =>

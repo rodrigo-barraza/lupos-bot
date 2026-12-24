@@ -6,6 +6,7 @@
 
 import MongoService from "#root/services/MongoService.ts";
 import { MONGO_DB_NAME } from "#root/constants.ts";
+import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 import { EmbedBuilder, Guild } from "discord.js";
 import type {
   ChatInputCommandInteraction,
@@ -33,17 +34,9 @@ export function getMongoDb(): Db {
 // ─── Time Helpers ─────────────────────────────────────────────────────
 
 /**
- * Calculates the server's age in whole years from its creation timestamp.
- */
-export function getServerAgeYears(guild: Guild): number {
-  const serverAgeInDays = Math.floor(
-    (Date.now() - guild.createdTimestamp) / MILLISECONDS_PER_DAY,
-  );
-  return Math.floor(serverAgeInDays / 365);
-}
-
-/**
  * Computes a start date offset from now by the given years/months/days.
+ * A month shorter than today's date ends the step on its last day: one
+ * month before 31 March is the last of February.
  * Returns { startDate: Date, unixStartDate: number }.
  */
 export function computeStartDate(
@@ -51,11 +44,14 @@ export function computeStartDate(
   months: number,
   days: number,
 ): { startDate: Date; unixStartDate: number } {
-  const startDate = new Date();
-  startDate.setFullYear(startDate.getFullYear() - years);
-  startDate.setMonth(startDate.getMonth() - months);
-  startDate.setDate(startDate.getDate() - days);
-  return { startDate, unixStartDate: Math.floor(startDate.getTime()) };
+  const unixStartDate = TemporalHelpers.toEpochMs(
+    TemporalHelpers.minus(TemporalHelpers.fromMillis(Date.now()), {
+      years,
+      months,
+      days,
+    }),
+  );
+  return { startDate: new Date(unixStartDate), unixStartDate };
 }
 
 /**
@@ -113,57 +109,73 @@ export function addTimePeriodOptions(
     );
 }
 
-export interface ResolvedPeriod {
+/** How far back to look; all zero means "no period was chosen". */
+export interface Lookback {
   years: number;
   months: number;
   days: number;
+}
+
+/** The period used when none is chosen, in place of the server's lifetime. */
+export type DefaultPeriod = Partial<Lookback> & { label?: string };
+
+export interface ResolvedPeriod extends Lookback {
   startDate: Date;
   unixStartDate: number;
   label: string;
+  /** Nobody chose a period: it runs from the server's creation. */
+  isLifetime: boolean;
+}
+
+/**
+ * The window a statistic covers, for the slash commands and the HTTP
+ * routes alike. With nothing chosen and no `defaultPeriod` that is the
+ * server's lifetime (1 year outside a guild). It never starts before the
+ * server existed.
+ */
+export function resolveLookback(
+  chosen: Lookback,
+  guild: Pick<Guild, "createdTimestamp"> | null | undefined,
+  defaultPeriod?: DefaultPeriod,
+): ResolvedPeriod {
+  const nothingChosen = !chosen.years && !chosen.months && !chosen.days;
+  const isLifetime = nothingChosen && !defaultPeriod;
+  const fallback = defaultPeriod ?? { years: guild ? 0 : 1 };
+  const { years = 0, months = 0, days = 0 } = nothingChosen ? fallback : chosen;
+
+  const createdTimestamp = guild?.createdTimestamp ?? 0;
+  const unixStartDate =
+    isLifetime && guild
+      ? createdTimestamp
+      : Math.max(
+          createdTimestamp,
+          computeStartDate(years, months, days).unixStartDate,
+        );
+  const label = isLifetime
+    ? "Server lifetime (default)"
+    : (nothingChosen && defaultPeriod?.label) ||
+      formatTimePeriod(years, months, days);
+
+  const startDate = new Date(unixStartDate);
+  return { years, months, days, startDate, unixStartDate, label, isLifetime };
 }
 
 /**
  * Reads the years/months/days options (see addTimePeriodOptions) and resolves
- * the look-back window plus a human-readable label.
- *
- * When all three options are zero the window defaults to the server's
- * lifetime (`getServerAgeYears + 1`, so servers younger than a year don't
- * collapse to a zero-length window) with the label "Server lifetime (default)".
- * Outside a guild the fallback is 1 year. A command can override that default
- * via `defaultPeriod` (e.g. leaderboard's "Last 7 days (default)").
+ * the look-back window plus a human-readable label. A command can override
+ * the server's lifetime as the default via `defaultPeriod` (e.g.
+ * leaderboard's "Last 7 days (default)").
  */
 export function resolvePeriod(
   interaction: ChatInputCommandInteraction,
-  defaultPeriod?: {
-    years?: number;
-    months?: number;
-    days?: number;
-    label?: string;
-  },
+  defaultPeriod?: DefaultPeriod,
 ): ResolvedPeriod {
-  let years = interaction.options.getInteger("years") ?? 0;
-  let months = interaction.options.getInteger("months") ?? 0;
-  let days = interaction.options.getInteger("days") ?? 0;
-  let label: string;
-
-  if (years === 0 && months === 0 && days === 0) {
-    if (defaultPeriod) {
-      years = defaultPeriod.years ?? 0;
-      months = defaultPeriod.months ?? 0;
-      days = defaultPeriod.days ?? 0;
-      label = defaultPeriod.label ?? formatTimePeriod(years, months, days);
-    } else {
-      // Default to the server's lifetime; +1 so servers younger than 1 year
-      // don't collapse to a zero-length window.
-      years = interaction.guild ? getServerAgeYears(interaction.guild) + 1 : 1;
-      label = "Server lifetime (default)";
-    }
-  } else {
-    label = formatTimePeriod(years, months, days);
-  }
-
-  const { startDate, unixStartDate } = computeStartDate(years, months, days);
-  return { years, months, days, startDate, unixStartDate, label };
+  const chosen: Lookback = {
+    years: interaction.options.getInteger("years") ?? 0,
+    months: interaction.options.getInteger("months") ?? 0,
+    days: interaction.options.getInteger("days") ?? 0,
+  };
+  return resolveLookback(chosen, interaction.guild, defaultPeriod);
 }
 
 // ─── Display Helpers ──────────────────────────────────────────────────
@@ -428,37 +440,43 @@ export function getPlaywrightOptions(): Record<string, unknown> {
   };
 }
 
+/** How long a page may take to load, and then to draw. */
+const RENDER_TIMEOUT_MS = 8_000;
+
 /**
  * Renders an HTML document to a PNG buffer via headless Chromium.
- * Launches a browser per call (no shared instance yet), waits for the
- * network to go idle plus a small settle delay, screenshots the viewport,
- * and always closes the browser.
+ * Launches a browser per call (no shared instance yet), and always closes
+ * it. The pages load d3 from a CDN and draw with it, so this throws —
+ * within seconds, instead of returning a blank picture — when a script
+ * cannot be loaded or nothing matching `drawnSelector` appears.
  */
 export async function renderHtmlToPng(
   html: string,
   {
     width,
     height,
+    drawnSelector,
     omitBackground = false,
-    settleDelayMs = 500,
   }: {
     width: number;
     height: number;
+    drawnSelector: string;
     omitBackground?: boolean;
-    settleDelayMs?: number;
   },
 ): Promise<Buffer> {
   const browser = await chromium.launch(getPlaywrightOptions());
 
   try {
     const page = await browser.newPage({ viewport: { width, height } });
+    page.setDefaultTimeout(RENDER_TIMEOUT_MS);
+    const unloaded: string[] = [];
+    page.on("requestfailed", (request) => unloaded.push(request.url()));
 
-    await page.setContent(html, { waitUntil: "networkidle" });
-
-    // Wait for client-side rendering (d3 layouts etc.) to settle
-    await new Promise((resolve: (value: void) => void) =>
-      setTimeout(resolve, settleDelayMs),
-    );
+    await page.setContent(html, { waitUntil: "load" });
+    if (unloaded.length > 0) {
+      throw new Error(`Could not load ${unloaded.join(", ")}`);
+    }
+    await page.waitForSelector(drawnSelector, { state: "attached" });
 
     return await page.screenshot({
       type: "png",
@@ -467,6 +485,21 @@ export async function renderHtmlToPng(
     });
   } finally {
     await browser.close();
+  }
+}
+
+/**
+ * renderHtmlToPng for a command that still has something to say without
+ * its picture: null, logged, when it could not be drawn.
+ */
+export async function tryRenderHtmlToPng(
+  ...args: Parameters<typeof renderHtmlToPng>
+): Promise<Buffer | null> {
+  try {
+    return await renderHtmlToPng(...args);
+  } catch (error: unknown) {
+    console.error("[renderHtmlToPng] No picture:", (error as Error).message);
+    return null;
   }
 }
 

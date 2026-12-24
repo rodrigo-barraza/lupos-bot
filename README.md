@@ -83,10 +83,10 @@ lupos-bot/
 | `/shock` | Shock another user |
 | `/roll` | Simple dice roll |
 | `/guesswho` | Guess who game with leaderboard |
-| `/wordcloud` | Generate word cloud from channel history |
-| `/heatmap` | Generate activity heatmap visualization |
-| `/leaderboard` | Message leaderboard for the server |
-| `/mentions` | See who mentions you the most |
+| `/wordcloud` | Word cloud of what a member writes in the public channels |
+| `/heatmap` | When a member writes in the public channels, by half hour and by month |
+| `/leaderboard` | Who writes most in the public channels |
+| `/mentions` | Who mentions a member the most in the public channels |
 
 ## Prerequisites
 

@@ -8,21 +8,21 @@ import {
   getMongoDb,
   addTimePeriodOptions,
   resolvePeriod,
-  renderHtmlToPng,
+  tryRenderHtmlToPng,
 } from "./commandUtils.ts";
-import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
+import { COUNTED_MESSAGES } from "#root/constants/QueryFilters.ts";
+import { fetchMember } from "#root/services/discord/AgentActionGuards.ts";
+import { scopeStatsToEveryone } from "#root/services/discord/ChannelVisibility.ts";
+import {
+  DAYS,
+  averagedHours,
+  countMessages,
+  formatTimeBlock,
+  readActivity,
+  summariseActivity,
+} from "#root/services/discord/MessageStats.ts";
 
-interface HourlyMessageEntry {
-  day: number;
-  block: number;
-  count: number;
-}
-
-interface MonthlyMessageEntry {
-  year: number;
-  month: number;
-  count: number;
-}
+type ActivitySummary = ReturnType<typeof summariseActivity>;
 
 interface MonthlyYearData {
   year: number;
@@ -43,7 +43,7 @@ export default {
       .addChannelOption((option) =>
         option
           .setName("channel")
-          .setDescription("Channel to check (default: all channels)")
+          .setDescription("Channel to check (default: all public channels)")
           .setRequired(false),
       ),
   ),
@@ -59,239 +59,55 @@ export default {
     const channel = interaction.options.getChannel("channel");
 
     const now = new Date();
-    const { startDate, unixStartDate, label } = resolvePeriod(interaction);
+    const period = resolvePeriod(interaction);
 
-    // Calculate actual days in the period
-    const actualDays = Math.ceil(
-      (now.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24),
-    );
-
-    const match: Record<string, unknown> = {
-      ...EXCLUDE_SOFT_DELETED,
-      createdTimestamp: { $gte: unixStartDate },
-      guildId: interaction.guildId,
-      "author.id": user.id,
-      "author.bot": { $ne: true },
-    };
-
-    if (channel) {
-      match.channelId = channel.id;
+    const scope = scopeStatsToEveryone(interaction.guild, channel?.id);
+    if (!scope.allowed) {
+      await interaction.editReply({ content: scope.error });
+      return;
     }
 
-    // Aggregate messages by day of week and 30-minute intervals (in PST)
-    const [hourlyResult] = await messagesCollection
-      .aggregate([
-        {
-          $match: match,
-        },
-        {
-          $project: {
-            date: { $toDate: "$createdTimestamp" },
-            author: 1,
-          },
-        },
-        {
-          $group: {
-            _id: {
-              // $dayOfWeek is 1 (Sunday) … 7 (Saturday); remap to
-              // 0 (Monday) … 6 (Sunday) to match the DAYS label array.
-              dayOfWeek: {
-                $mod: [
-                  {
-                    $add: [
-                      {
-                        $dayOfWeek: {
-                          date: "$date",
-                          timezone: "America/Los_Angeles",
-                        },
-                      },
-                      5,
-                    ],
-                  },
-                  7,
-                ],
-              },
-              hour: {
-                $hour: { date: "$date", timezone: "America/Los_Angeles" },
-              },
-              minute: {
-                $minute: { date: "$date", timezone: "America/Los_Angeles" },
-              },
-            },
-            count: { $sum: 1 },
-          },
-        },
-        {
-          $project: {
-            dayOfWeek: "$_id.dayOfWeek",
-            block: {
-              $add: [
-                { $multiply: ["$_id.hour", 2] },
-                { $cond: [{ $gte: ["$_id.minute", 30] }, 1, 0] },
-              ],
-            },
-            count: 1,
-          },
-        },
-        {
-          $group: {
-            _id: {
-              dayOfWeek: "$dayOfWeek",
-              block: "$block",
-            },
-            count: { $sum: "$count" },
-          },
-        },
-        {
-          $group: {
-            _id: null,
-            messages: {
-              $push: {
-                day: "$_id.dayOfWeek",
-                block: "$_id.block",
-                count: "$count",
-              },
-            },
-            totalMessages: { $sum: "$count" },
-          },
-        },
-      ])
-      .toArray();
-
-    // Aggregate messages by year and month
-    const [monthlyResult] = await messagesCollection
-      .aggregate([
-        {
-          $match: match,
-        },
-        {
-          $project: {
-            date: { $toDate: "$createdTimestamp" },
-          },
-        },
-        {
-          $group: {
-            _id: {
-              year: {
-                $year: { date: "$date", timezone: "America/Los_Angeles" },
-              },
-              month: {
-                $month: { date: "$date", timezone: "America/Los_Angeles" },
-              },
-            },
-            count: { $sum: 1 },
-          },
-        },
-        {
-          $group: {
-            _id: null,
-            messages: {
-              $push: {
-                year: "$_id.year",
-                month: "$_id.month",
-                count: "$count",
-              },
-            },
-          },
-        },
-      ])
-      .toArray();
-
-    if (!hourlyResult || hourlyResult.totalMessages === 0) {
+    const cells = await readActivity(messagesCollection, {
+      ...COUNTED_MESSAGES,
+      createdTimestamp: { $gte: period.unixStartDate },
+      guildId: interaction.guildId,
+      "author.id": user.id,
+      ...scope.filter,
+    });
+    if (cells.length === 0) {
       await interaction.editReply({
         content: `No messages found for ${user.username} in the specified period.`,
       });
       return;
     }
 
-    const hourlyMessages = hourlyResult.messages as HourlyMessageEntry[];
-    const totalMessages = hourlyResult.totalMessages as number;
-    const monthlyMessages = (monthlyResult?.messages ||
-      []) as MonthlyMessageEntry[];
-
-    // Create 7x48 grid (days x 30-minute blocks)
-    const heatmapData = Array(7)
-      .fill(null)
-      .map(() => Array<number>(48).fill(0));
-
-    // Fill in the hourly data
-    hourlyMessages.forEach((message) => {
-      heatmapData[message.day][message.block] = message.count;
-    });
-
-    // Find max count for color scaling
-    let maxCount = 0;
-    let peakDay = 0;
-    let peakBlock = 0;
-
-    heatmapData.forEach((dayData, day) => {
-      dayData.forEach((count, block) => {
-        if (count > maxCount) {
-          maxCount = count;
-          peakDay = day;
-          peakBlock = block;
-        }
-      });
-    });
-
-    // Process monthly data
-    const yearSet = new Set<number>();
-    monthlyMessages.forEach((message) => yearSet.add(message.year));
-    const uniqueYears = Array.from(yearSet).sort();
-
-    // Create year x month grid (dynamic years x 12 months)
-    const monthlyHeatmapData: MonthlyYearData[] = [];
-    uniqueYears.forEach((year) => {
-      const yearData = Array<number>(12).fill(0);
-      monthlyMessages.forEach((message) => {
-        if (message.year === year) {
-          yearData[message.month - 1] = message.count;
-        }
-      });
-      monthlyHeatmapData.push({ year, data: yearData });
-    });
-
-    // Find max for monthly heatmap
-    let maxMonthlyCount = 0;
-    monthlyHeatmapData.forEach((yearData) => {
-      yearData.data.forEach((count) => {
-        if (count > maxMonthlyCount) {
-          maxMonthlyCount = count;
-        }
-      });
-    });
-
-    // Generate heatmap image
-    const imageBuffer = await generateHeatmapImage(
-      heatmapData,
-      maxCount,
-      monthlyHeatmapData,
-      maxMonthlyCount,
+    const activity = summariseActivity(cells);
+    const { totalMessages, peak, mostActiveDay } = activity;
+    const member = await fetchMember(interaction.guild!, user.id);
+    const hours = averagedHours(
+      period,
+      member?.joinedTimestamp,
+      activity.firstTimestamp,
+      now.getTime(),
     );
 
-    // Create attachment
-    const attachment = new AttachmentBuilder(imageBuffer, {
-      name: `heatmap-${user.username}.png`,
-    });
-
-    // Calculate statistics
-    const avgPerHour =
-      actualDays > 0 ? (totalMessages / (actualDays * 24)).toFixed(2) : "0.00";
-    const mostActiveDay = getMostActiveDay(heatmapData);
-    const mostActiveBlocks = getMostActiveBlocks(heatmapData);
+    const image = await generateHeatmapImage(activity);
+    const imageName = `heatmap-${user.username}.png`;
 
     // Create embed
     const embed = new EmbedBuilder()
       .setColor("#5865F2")
       .setTitle(`📊 Activity Heatmap - ${user.username}`)
       .setDescription(
-        `*All times shown in Pacific Time (PST/PDT)*\n*Includes hourly activity pattern and monthly activity over time*`,
+        image
+          ? `*All times shown in Pacific Time (PST/PDT)*\n*Includes hourly activity pattern and monthly activity over time*`
+          : `*All times shown in Pacific Time (PST/PDT)*\n*The picture could not be drawn this time. Try again in a minute.*`,
       )
       .addFields(
-        { name: "📅 Period", value: label, inline: true },
+        { name: "📅 Period", value: period.label, inline: true },
         {
           name: "📝 Channel",
-          value: channel ? channel.toString() : "All Channels",
+          value: channel ? channel.toString() : "All public channels",
           inline: true,
         },
         {
@@ -301,50 +117,72 @@ export default {
         },
         {
           name: "🔥 Peak Activity",
-          value: `${getDayName(peakDay)} at ${formatTimeBlock(peakBlock)} (${maxCount} messages)`,
+          value: `${DAYS[peak.day]} at ${formatTimeBlock(peak.block)} (${countMessages(peak.count)})`,
           inline: false,
         },
-        { name: "📊 Average Messages/Hour", value: avgPerHour, inline: true },
-        { name: "🌟 Most Active Day", value: mostActiveDay, inline: true },
+        {
+          name: "📊 Average Messages/Hour",
+          value: (totalMessages / hours).toFixed(2),
+          inline: true,
+        },
+        {
+          name: "🌟 Most Active Day",
+          value: `${DAYS[mostActiveDay.index]} (${countMessages(mostActiveDay.count)})`,
+          inline: true,
+        },
         {
           name: "⏰ Most Active Times",
-          value: mostActiveBlocks,
+          value: activity.mostActiveBlocks
+            .map(({ block }) => formatTimeBlock(block))
+            .join(", "),
           inline: true,
         },
       )
-      .setImage(`attachment://heatmap-${user.username}.png`)
+      .setImage(image && `attachment://${imageName}`)
       .setFooter({
-        text: `From ${startDate.toLocaleDateString()} to ${now.toLocaleDateString()}`,
+        text: `From ${period.startDate.toLocaleDateString()} to ${now.toLocaleDateString()}`,
       })
       .setTimestamp();
 
     await interaction.editReply({
       embeds: [embed],
-      files: [attachment],
+      files: image ? [new AttachmentBuilder(image, { name: imageName })] : [],
     });
   },
 };
 
+/** One row of twelve months per year in which the member wrote. */
+function monthsByYear({ monthlyMessages }: ActivitySummary): MonthlyYearData[] {
+  const years = new Map<number, number[]>();
+  for (const { year, month, count } of monthlyMessages) {
+    const months = years.get(year) ?? Array<number>(12).fill(0);
+    months[month - 1] = count;
+    years.set(year, months);
+  }
+  return [...years]
+    .map(([year, data]) => ({ year, data }))
+    .sort((first, second) => first.year - second.year);
+}
+
 // Generate heatmap image using the shared Playwright pipeline
 async function generateHeatmapImage(
-  hourlyData: number[][],
-  maxHourlyCount: number,
-  monthlyData: MonthlyYearData[],
-  maxMonthlyCount: number,
-): Promise<Buffer> {
+  activity: ActivitySummary,
+): Promise<Buffer | null> {
+  const monthlyData = monthsByYear(activity);
   const estimatedHeight = 800 + monthlyData.length * 40;
 
   // Create HTML content with both heatmaps
   const html = generateHeatmapHTML(
-    hourlyData,
-    maxHourlyCount,
+    activity.heatmapData,
+    activity.peak.count,
     monthlyData,
-    maxMonthlyCount,
+    Math.max(...monthlyData.flatMap(({ data }) => data)),
   );
 
-  return renderHtmlToPng(html, {
+  return tryRenderHtmlToPng(html, {
     width: 1600,
     height: Math.max(1100, estimatedHeight),
+    drawnSelector: ".year-label",
     omitBackground: true,
   });
 }
@@ -527,9 +365,9 @@ function generateHeatmapHTML(
             .enter()
             .append('text')
             .attr('class', 'hour-label')
-            .attr('x', d => d.block * hourlyCellWidth + hourlyCellWidth * 2)
+            .attr('x', d => d.block * hourlyCellWidth)
             .attr('y', -10)
-            .attr('text-anchor', 'middle')
+            .attr('text-anchor', 'start')
             .text(d => d.time);
         
         // Hourly legend
@@ -697,54 +535,4 @@ function generateHeatmapHTML(
 </body>
 </html>
     `;
-}
-
-// Helper functions
-const DAYS = [
-  "Monday",
-  "Tuesday",
-  "Wednesday",
-  "Thursday",
-  "Friday",
-  "Saturday",
-  "Sunday",
-];
-
-function getDayName(dayIndex: number): string {
-  return DAYS[dayIndex];
-}
-
-function formatTimeBlock(block: number): string {
-  const hour = Math.floor(block / 2);
-  const minute = (block % 2) * 30;
-  const period = hour >= 12 ? "PM" : "AM";
-  const displayHour = hour === 0 ? 12 : hour > 12 ? hour - 12 : hour;
-  return `${displayHour}:${minute === 0 ? "00" : minute} ${period}`;
-}
-
-function getMostActiveDay(data: number[][]): string {
-  const dayCounts = data.map((dayData) =>
-    dayData.reduce((sum, count) => sum + count, 0),
-  );
-  const maxIndex = dayCounts.indexOf(Math.max(...dayCounts));
-  return `${DAYS[maxIndex]} (${dayCounts[maxIndex]} messages)`;
-}
-
-function getMostActiveBlocks(data: number[][]): string {
-  const blockCounts = Array<number>(48).fill(0);
-
-  data.forEach((dayData) => {
-    dayData.forEach((count, block) => {
-      blockCounts[block] += count;
-    });
-  });
-
-  // Get top 3 time blocks
-  const blockIndices = blockCounts
-    .map((count, block) => ({ block, count }))
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 3)
-    .map((b) => formatTimeBlock(b.block));
-
-  return blockIndices.join(", ");
 }
