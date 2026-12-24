@@ -1,43 +1,51 @@
 // ============================================================
-// DeletedThreads — a deleted thread takes its messages with it
+// DeletedThreads — the threads that are gone, by id
 // ============================================================
-// Discord reports the thread, not each message in it, and the archive
-// knows an archived thread and a deleted one apart only by this mark. A
-// thread deleted while the bot was off keeps counting as archived.
+// The archive alone cannot tell an archived thread from a deleted one:
+// both have left the cache and name a parent everyone can read. A mark on
+// the messages is not enough either, for one still being saved when its
+// thread goes is written after it. Statistics and highlights leave out
+// every thread on this list.
 // ============================================================
 
-import { Events, GatewayDispatchEvents } from "discord.js";
-import type { Client, GatewayDispatchPayload } from "discord.js";
-import type { MongoClient } from "mongodb";
-import { MONGO_DB_NAME } from "#root/constants.ts";
 import { EXCLUDE_SOFT_DELETED } from "#root/constants/QueryFilters.ts";
-import { runEventHandler } from "#root/services/DiscordUtilityService.ts";
+import MongoService from "#root/services/MongoService.ts";
 
-async function markMessagesDeleted(
-  mongo: MongoClient,
-  thread: { guildId: string; channelId: string },
-) {
-  await mongo
-    .db(MONGO_DB_NAME)
+interface DeletedThread {
+  _id: string;
+  guildId: string;
+  deletedAt: Date;
+}
+
+function collection() {
+  const db = MongoService.getDb("local");
+  return db.collection<DeletedThread>("DeletedThreads");
+}
+
+/** Lists the thread first, so that no late write escapes both. */
+export async function recordDeletedThread(
+  guildId: string,
+  threadId: string,
+): Promise<void> {
+  const deletedAt = new Date();
+  await collection().updateOne(
+    { _id: threadId },
+    { $set: { guildId, deletedAt } },
+    { upsert: true },
+  );
+  await MongoService.getDb("local")
     .collection("Messages")
     .updateMany(
-      { ...thread, ...EXCLUDE_SOFT_DELETED },
-      { $set: { isDeleted: true, deletedAt: new Date() } },
+      { guildId, channelId: threadId, ...EXCLUDE_SOFT_DELETED },
+      { $set: { isDeleted: true, deletedAt } },
     );
 }
 
-/**
- * Hears of them from the gateway itself: discord.js passes on only the
- * threads in its cache, which an archived one has left.
- */
-function listen(client: Client, mongo: MongoClient) {
-  client.on(Events.Raw, ({ t: type, d: data }: GatewayDispatchPayload) => {
-    if (type !== GatewayDispatchEvents.ThreadDelete) return;
-    const thread = { guildId: data.guild_id, channelId: data.id };
-    void runEventHandler("threadDelete", () =>
-      markMessagesDeleted(mongo, thread),
-    );
-  });
+export async function readDeletedThreadIds(guildId: string): Promise<string[]> {
+  const threads = await collection().find({ guildId }).toArray();
+  return threads.map(({ _id }) => _id);
 }
 
-export default { listen };
+export async function isDeletedThread(threadId: string): Promise<boolean> {
+  return (await collection().findOne({ _id: threadId })) !== null;
+}

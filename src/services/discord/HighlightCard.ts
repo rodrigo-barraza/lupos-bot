@@ -230,7 +230,7 @@ export async function readQuote(
   }
 
   const channel = client.channels.cache.get(reference.channelId);
-  if (!mayBeRepeated(channel)) return null;
+  if (!channel || !(await mayBeRepeated(channel))) return null;
   try {
     const parent = await (channel as TextChannel).messages.fetch(
       reference.messageId,

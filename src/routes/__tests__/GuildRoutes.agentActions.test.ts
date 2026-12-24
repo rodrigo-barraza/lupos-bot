@@ -466,6 +466,18 @@ describe("whole-guild stats routes with a requesterUserId", () => {
     expect(body).toMatchObject({ totalMessages: 1, words: [{ text: "pizza", value: 1 }] });
   });
 
+  it.each(["", `&requesterUserId=${REQUESTER_ID}`])("counts nothing saved in a thread after it was deleted (%s)", async (asked) => {
+    statsScene();
+    const thread = { id: "81", parentId: CHANNEL_ID, type: ChannelType.PublicThread };
+    const written = { guildId: GUILD_ID, author: { id: STRANGER_ID }, createdTimestamp: Date.now(), content: "pizza" };
+    messages().documents.push({ ...written, channelId: "81", channel: thread });
+    const path = `/guild/word-frequencies?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7${asked}`;
+    expect((await call("GET", path)).body.totalMessages).toBe(1);
+
+    fakeDb.collection("DeletedThreads").documents.push({ _id: "81", guildId: GUILD_ID });
+    expect((await call("GET", path)).body.totalMessages).toBe(0);
+  });
+
   it.each([
     ["leaderboard", `/guild/leaderboard?guildId=${GUILD_ID}&days=7`],
     ["heatmap", `/guild/heatmap?guildId=${GUILD_ID}&userId=${STRANGER_ID}&days=7`],

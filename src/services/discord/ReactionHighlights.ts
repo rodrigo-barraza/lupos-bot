@@ -75,11 +75,11 @@ function isGone(error: unknown): boolean {
  * whose messages may not be repeated. Bots' messages may: members enjoy
  * highlighting what Lupos answers.
  */
-function isHighlightable(message: Message | PartialMessage): boolean {
+async function isHighlightable(message: Message | PartialMessage): Promise<boolean> {
   return (
     message.channelId !== config.CHANNEL_ID_HIGHLIGHTS &&
     !message.system &&
-    mayBeRepeated(message.channel)
+    (await mayBeRepeated(message.channel))
   );
 }
 
@@ -133,7 +133,7 @@ async function editCard(client: Client, { highlightMessageId }: HighlightPost, e
  */
 async function updateHighlight(client: Client, message: Message | PartialMessage, mayPost: boolean) {
   if (message.partial) await message.fetch();
-  if (!isHighlightable(message)) return;
+  if (!(await isHighlightable(message))) return;
 
   // More reactions than this were needed in any case: most messages are
   // settled without asking Discord who reacted.
@@ -214,7 +214,7 @@ async function redrawCard(client: Client, post: HighlightPost) {
       if (isGone(error)) return undefined;
       throw error;
     });
-  if (!message || !isHighlightable(message)) return removeCard(client, post);
+  if (!message || !(await isHighlightable(message))) return removeCard(client, post);
   await updateHighlight(client, message, false);
 }
 
@@ -288,7 +288,7 @@ async function handleReactionCreate(client: Client, mongo: MongoClient, reaction
     reactor: user as User,
   });
 
-  if (!isHighlightable(message)) return;
+  if (!(await isHighlightable(message))) return;
   console.log(...LogFormatter.reactionAdded("handleReactionCreate", user as User, reaction as MessageReaction));
   await inLine(() => updateHighlight(client, message, true));
 }

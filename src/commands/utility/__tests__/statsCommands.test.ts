@@ -18,6 +18,7 @@ import {
   makeGuild,
   makeMember,
 } from "#root/services/__tests__/support/fakeDiscord.ts";
+import { matches } from "#root/services/__tests__/support/fakeMongo.ts";
 
 type Row = Record<string, unknown>;
 
@@ -46,6 +47,9 @@ vi.mock("../commandUtils.ts", async (importOriginal) => ({
   }),
   tryRenderHtmlToPng: draw,
 }));
+vi.mock("#root/services/discord/DeletedThreads.ts", () => ({
+  readDeletedThreadIds: async () => ["220000000000000009"],
+}));
 
 const commands = {
   leaderboard: (await import("../leaderboard.ts")).default,
@@ -58,6 +62,7 @@ const { sizeWords } = await import("../wordcloud.ts");
 const PUBLIC_ID = "210000000000000001";
 const STAFF_ID = "210000000000000002";
 const ADULT_ID = "210000000000000003";
+const DELETED_THREAD_ID = "220000000000000009";
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
 
@@ -151,6 +156,16 @@ describe("what a public answer covers", () => {
       isDeleted: { $ne: true },
       system: { $ne: true },
     });
+  });
+
+  it.each(names)("/%s leaves out what a deleted thread held", async (name) => {
+    await run(name);
+    const [{ $or: places }] = archive.queries;
+    const inThread = { type: 11, parentId: PUBLIC_ID };
+    const covers = (channelId: string) =>
+      matches({ channelId, channel: inThread }, { $or: places });
+    expect(covers("220000000000000008")).toBe(true);
+    expect(covers(DELETED_THREAD_ID)).toBe(false);
   });
 
   it.each(["leaderboard", "mentions", "heatmap"] as const)(

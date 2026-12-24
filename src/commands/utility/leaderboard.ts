@@ -43,7 +43,7 @@ export default {
       label: "Last 7 days (default)",
     });
 
-    const scope = scopeStatsToEveryone(interaction, channel?.id);
+    const scope = await scopeStatsToEveryone(interaction, channel?.id);
     if (!scope.allowed) {
       await interaction.editReply({ content: scope.error });
       return;

@@ -6,9 +6,9 @@
 // parent, except private threads the member is not known to be in.
 // ============================================================
 
-import { describe, it, expect, vi } from "vitest";
+import { beforeEach, describe, it, expect, vi } from "vitest";
 import { ChannelType } from "discord.js";
-import type { Channel } from "discord.js";
+import type { Channel, GuildBasedChannel } from "discord.js";
 import {
   AGE_RESTRICTED_CHANNEL_ERROR,
   HIDDEN_CHANNEL_ERROR,
@@ -18,6 +18,7 @@ import {
   scopeStatsToEveryone,
   scopeStatsToRequester,
 } from "#root/services/discord/ChannelVisibility.ts";
+import { recordDeletedThread } from "#root/services/discord/DeletedThreads.ts";
 import {
   GUILD_ID,
   ManageThreads,
@@ -32,11 +33,23 @@ import {
   makeGuild,
   makeMember,
 } from "#root/services/__tests__/support/fakeDiscord.ts";
+import {
+  createFakeDb,
+  matches,
+} from "#root/services/__tests__/support/fakeMongo.ts";
 
 const CONFIGURED_ADULT_ID = "210000000000000008";
 vi.mock("#root/config.ts", () => ({
   default: { CHANNEL_ID_BOOTY_BAE: "210000000000000008" },
 }));
+
+const db = vi.hoisted(() => ({ current: null as unknown }));
+vi.mock("#root/services/MongoService.ts", () => ({
+  default: { getDb: () => db.current },
+}));
+beforeEach(() => {
+  db.current = createFakeDb();
+});
 
 const READ = [ViewChannel, ReadMessageHistory];
 
@@ -192,13 +205,19 @@ describe("computeVisibleChannels", () => {
   });
 });
 
+/** All but what was written in these threads. */
+const notIn = (threadIds: string[]) => ({
+  $not: [{ $in: ["$channelId", threadIds] }],
+});
+
 /** Public threads under these channels, known by what each message says. */
-function archivedUnder(channelIds: string[]) {
+function archivedUnder(channelIds: string[], deletedIds: string[] = []) {
   const open = [ChannelType.PublicThread, ChannelType.AnnouncementThread];
   return {
     $and: [
       { $in: ["$channel.parentId", channelIds] },
       { $in: ["$channel.type", open] },
+      notIn(deletedIds),
     ],
   };
 }
@@ -211,16 +230,16 @@ describe("scopeStatsToRequester", () => {
     return guild;
   }
 
-  it("without a requester keeps today's behaviour", async () => {
+  it("without a requester covers every channel, or the one named", async () => {
     const guild = guildWithRequester();
     expect(
       await scopeStatsToRequester(asGuild(guild), undefined, undefined),
-    ).toEqual({ allowed: true, filter: {}, visible: null });
+    ).toEqual({ allowed: true, filter: { $expr: notIn([]) }, visible: null });
     expect(
       await scopeStatsToRequester(asGuild(guild), "", "210000000000000002"),
     ).toEqual({
       allowed: true,
-      filter: { channelId: "210000000000000002" },
+      filter: { channelId: "210000000000000002", $expr: notIn([]) },
       visible: null,
     });
   });
@@ -317,9 +336,9 @@ function usedIn(guild: ReturnType<typeof makeGuild> | null, id?: string) {
 }
 
 describe("scopeStatsToEveryone", () => {
-  it("covers what @everyone can read, and archived threads under it", () => {
+  it("covers what @everyone can read, and archived threads under it", async () => {
     const { guild } = buildGuild();
-    const scope = scopeStatsToEveryone(usedIn(guild));
+    const scope = await scopeStatsToEveryone(usedIn(guild));
     const visible = computeVisibleChannels(asGuild(guild), null);
     expect(scope).toEqual({
       allowed: true,
@@ -336,17 +355,21 @@ describe("scopeStatsToEveryone", () => {
     expect(JSON.stringify(scope)).not.toContain("210000000000000003"); // members
   });
 
-  it("takes a public channel, refuses one that is not, and a DM", () => {
+  it("takes a public channel, refuses one that is not, and a DM", async () => {
     const { guild } = buildGuild();
-    expect(scopeStatsToEveryone(usedIn(guild), "210000000000000001")).toEqual({
+    expect(
+      await scopeStatsToEveryone(usedIn(guild), "210000000000000001"),
+    ).toEqual({
       allowed: true,
       filter: { channelId: "210000000000000001" },
     });
-    expect(scopeStatsToEveryone(usedIn(guild), "210000000000000002")).toEqual({
+    expect(
+      await scopeStatsToEveryone(usedIn(guild), "210000000000000002"),
+    ).toEqual({
       allowed: false,
       error: NOT_PUBLIC_CHANNEL_ERROR,
     });
-    expect(scopeStatsToEveryone(usedIn(null))).toMatchObject({
+    expect(await scopeStatsToEveryone(usedIn(null))).toMatchObject({
       allowed: false,
     });
   });
@@ -379,8 +402,10 @@ describe("scopeStatsToEveryone", () => {
       });
     }
 
-    it("are left out of a public answer, with the threads under them", () => {
-      const scope = scopeStatsToEveryone(usedIn(guildWithAdults(), ADULT_ID));
+    it("are left out of a public answer, with the threads under them", async () => {
+      const scope = await scopeStatsToEveryone(
+        usedIn(guildWithAdults(), ADULT_ID),
+      );
       expect(scope).toEqual({
         allowed: true,
         filter: {
@@ -392,25 +417,35 @@ describe("scopeStatsToEveryone", () => {
       });
     });
 
-    it.each(ADULT_IDS)("%s counts when it is named in one of them", (id) => {
-      const guild = guildWithAdults();
-      expect(scopeStatsToEveryone(usedIn(guild, ADULT_THREAD_ID), id)).toEqual({
-        allowed: true,
-        filter: { channelId: id },
-      });
-      expect(scopeStatsToEveryone(usedIn(guild, GENERAL_ID), id)).toEqual({
-        allowed: false,
-        error: AGE_RESTRICTED_CHANNEL_ERROR,
-      });
-    });
+    it.each(ADULT_IDS)(
+      "%s counts when it is named in one of them",
+      async (id) => {
+        const guild = guildWithAdults();
+        expect(
+          await scopeStatsToEveryone(usedIn(guild, ADULT_THREAD_ID), id),
+        ).toEqual({
+          allowed: true,
+          filter: { channelId: id },
+        });
+        expect(
+          await scopeStatsToEveryone(usedIn(guild, GENERAL_ID), id),
+        ).toEqual({
+          allowed: false,
+          error: AGE_RESTRICTED_CHANNEL_ERROR,
+        });
+      },
+    );
 
-    it.each(ADULT_IDS)("nothing written in %s is repeated elsewhere", (id) => {
-      const channels = guildWithAdults().channels.cache;
-      const channel = (channelId: string) =>
-        channels.get(channelId) as unknown as Channel;
-      expect(mayBeRepeated(channel(id))).toBe(false);
-      expect(mayBeRepeated(channel(GENERAL_ID))).toBe(true);
-    });
+    it.each(ADULT_IDS)(
+      "nothing written in %s is repeated elsewhere",
+      async (id) => {
+        const channels = guildWithAdults().channels.cache;
+        const channel = (channelId: string) =>
+          channels.get(channelId) as unknown as Channel;
+        expect(await mayBeRepeated(channel(id))).toBe(false);
+        expect(await mayBeRepeated(channel(GENERAL_ID))).toBe(true);
+      },
+    );
   });
 });
 
@@ -425,29 +460,77 @@ describe("mayBeRepeated", () => {
     ["a public thread", "220000000000000001", true],
     ["a staff thread", "220000000000000002", false],
     ["a private thread", "220000000000000003", false],
-  ])("%s: %s is %s", (_name, id, repeated) => {
-    expect(mayBeRepeated(channelOf(id))).toBe(repeated);
+  ])("%s: %s is %s", async (_name, id, repeated) => {
+    expect(await mayBeRepeated(channelOf(id))).toBe(repeated);
   });
 
-  it("a thread without its parent, a DM and an unknown channel may not", () => {
+  it("a thread without its parent, a DM and an unknown channel may not", async () => {
     const orphan = Object.assign(channelOf("220000000000000001"), {
       parent: null,
     });
     const direct = { isDMBased: () => true } as unknown as Channel;
-    expect([orphan, direct, undefined].map(mayBeRepeated)).toEqual([
+    const unreadable = [orphan, direct, undefined];
+    expect(await Promise.all(unreadable.map(mayBeRepeated))).toEqual([
       false,
       false,
       false,
     ]);
   });
 
-  it("a channel closed to one member stays public: @everyone reads it", () => {
+  it("a channel closed to one member stays public: @everyone reads it", async () => {
     const { guild } = buildGuild();
     const general = guild.channels.cache.get("210000000000000001")!;
     general.grants[STRANGER_ID] = [];
-    expect(mayBeRepeated(general as unknown as Channel)).toBe(true);
+    expect(await mayBeRepeated(general as unknown as Channel)).toBe(true);
     expect(computeVisibleChannels(asGuild(guild), null).channelIds).toContain(
       general.id,
     );
+  });
+});
+
+describe("a deleted thread", () => {
+  const PUBLIC_THREAD_ID = "220000000000000001";
+  const GENERAL_ID = "210000000000000001";
+
+  /** The server after the thread went, and one that is only archived. */
+  async function afterDeletion() {
+    const { guild } = buildGuild();
+    guild.members.cache.set(REQUESTER_ID, makeMember({ id: REQUESTER_ID }));
+    const thread = guild.channels.cache.get(PUBLIC_THREAD_ID)!;
+    guild.channels.cache.delete(PUBLIC_THREAD_ID);
+    await recordDeletedThread(GUILD_ID, PUBLIC_THREAD_ID);
+    const written = (channelId: string) => ({
+      channelId,
+      channel: { type: ChannelType.PublicThread, parentId: GENERAL_ID },
+    });
+    return {
+      guild,
+      thread: thread as unknown as GuildBasedChannel,
+      // Saved after the deletion, so nothing marks it as deleted.
+      lateMessage: written(PUBLIC_THREAD_ID),
+      archivedMessage: written("220000000000000077"),
+    };
+  }
+
+  it.each([undefined, PUBLIC_THREAD_ID])(
+    "counts nowhere, not even what was saved after it went (named: %s)",
+    async (named) => {
+      const { guild, lateMessage, archivedMessage } = await afterDeletion();
+      const scopes = await Promise.all([
+        scopeStatsToEveryone(usedIn(guild), named),
+        scopeStatsToRequester(asGuild(guild), REQUESTER_ID, named),
+        scopeStatsToRequester(asGuild(guild), undefined, named),
+      ]);
+      for (const scope of scopes) {
+        const { filter } = scope as { filter: Record<string, unknown> };
+        expect(matches(lateMessage, filter)).toBe(false);
+        expect(matches(archivedMessage, filter)).toBe(!named);
+      }
+    },
+  );
+
+  it("may not be repeated, though discord.js still holds it", async () => {
+    const { thread } = await afterDeletion();
+    expect(await mayBeRepeated(thread)).toBe(false);
   });
 });

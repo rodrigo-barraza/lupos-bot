@@ -44,7 +44,7 @@ export default {
     const now = new Date();
     const { startDate, unixStartDate, label } = resolvePeriod(interaction);
 
-    const scope = scopeStatsToEveryone(interaction, channel?.id);
+    const scope = await scopeStatsToEveryone(interaction, channel?.id);
     if (!scope.allowed) {
       await interaction.editReply({ content: scope.error });
       return;

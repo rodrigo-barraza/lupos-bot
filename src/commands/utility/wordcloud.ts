@@ -65,7 +65,7 @@ export default {
       year: "numeric",
     });
 
-    const scope = scopeStatsToEveryone(interaction);
+    const scope = await scopeStatsToEveryone(interaction);
     if (!scope.allowed) {
       await interaction.editReply({ content: scope.error });
       return;

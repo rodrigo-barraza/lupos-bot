@@ -80,6 +80,9 @@ vi.mock("#root/config.ts", () => ({
 vi.mock("#root/services/MongoService.ts", () => ({
   default: { getDb: () => db, getClient: () => ({ db: () => db }) },
 }));
+vi.mock("#root/services/discord/DeletedThreads.ts", () => ({
+  readDeletedThreadIds: async () => [],
+}));
 vi.mock("#root/services/DmCampaignService.ts", () => ({ default: {} }));
 vi.mock("#root/services/PrismService.ts", () => ({
   default: { getSomaticSnapshot: async () => null },

@@ -92,7 +92,7 @@ vi.mock("../AccountGuardService", () => ({
 vi.mock("../discord/ReactionHighlights", () => ({
   default: {},
 }));
-vi.mock("../discord/DeletedThreads", () => ({
+vi.mock("../discord/DeletedThreadWatch", () => ({
   default: {},
 }));
 
