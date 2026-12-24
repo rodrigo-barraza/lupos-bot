@@ -1,9 +1,5 @@
-import {
-  mentionOptions,
-  type ReplyDelivery,
-} from "#root/services/discord/ReplyDelivery.ts";
-import { replyChunks } from "#root/services/discord/ReplyChunks.ts";
-import { gatherMedia } from "#root/services/discord/ReplyMedia.ts";
+import type { ReplyDelivery } from "#root/services/discord/ReplyDelivery.ts";
+import { sendReply } from "#root/services/discord/ReplySender.ts";
 import { forgetDeletedMessage } from "#root/services/discord/DeletedMessageLogger.ts";
 import utilities from "#root/utilities.ts";
 const { consoleLog } = utilities;
@@ -26,7 +22,6 @@ import {
   type PartialMessage,
   Role,
   type PresenceStatusData,
-  type AttachmentPayload,
 } from "discord.js";
 import MessageArchive, {
   type FetchMessagesOptions,
@@ -60,8 +55,6 @@ async function runEventHandler(
     );
   }
 }
-
-const MESSAGE_MAX_CHARS = 2000;
 
 const DiscordUtilityService = {
   // Bulk scraping/archival + Mongo persistence — implementation moved to
@@ -810,46 +803,22 @@ const DiscordUtilityService = {
     imageUrl?: string | null,
     delivery?: ReplyDelivery,
   ) {
-    // Who gets pinged (ReplyDelivery); without one, Discord's defaults.
-    const deliveryOptions = delivery ? mentionOptions(delivery) : {};
-    // Every message this reply posts, in order — the piggyback session
-    // records their ids so context rebuilds skip re-processing them.
-    const sentMessages: Message[] = [];
-    const post = async (
-      options: { content?: string; files?: AttachmentPayload[] },
-      asReply = sendOrReply === "reply",
-    ) => {
-      const payload = { ...options, ...deliveryOptions };
-      sentMessages.push(
-        asReply
-          ? await message.reply(payload)
-          : await (message.channel as TextChannel).send(payload),
-      );
-    };
-
-    const { files, notes } = await gatherMedia({
-      image: encodedImageDataBase64,
-      imagePrompt,
-      audioRef,
-      videoUrl,
-      imageUrl,
-      uploadLimitBytes: DiscordUtilityService.getUploadLimitBytes(message),
-    });
-    const aboutMedia = notes.length ? { content: notes.join("\n") } : null;
-
-    // Media with no text: what could not be attached is the body.
-    if (!generatedTextResponse && (files.length || aboutMedia)) {
-      await post({ files, ...aboutMedia });
-      return { firstMessage: sentMessages[0], sentMessages };
-    }
-
-    const chunks = replyChunks(generatedTextResponse!, MESSAGE_MAX_CHARS);
-    for (const [index, content] of chunks.entries()) {
-      const isLastChunk = index === chunks.length - 1;
-      await post({ content, files: isLastChunk ? files : [] });
-    }
-    // Their own message, so they never push a chunk past Discord's limit.
-    if (aboutMedia) await post(aboutMedia, false);
+    const sentMessages = await sendReply(
+      message,
+      {
+        text: generatedTextResponse,
+        image: encodedImageDataBase64,
+        imagePrompt,
+        audioRef,
+        videoUrl,
+        imageUrl,
+      },
+      {
+        how: sendOrReply,
+        uploadLimitBytes: DiscordUtilityService.getUploadLimitBytes(message),
+        delivery,
+      },
+    );
     return { firstMessage: sentMessages[0], sentMessages };
   },
   // Utility functions — reports-mode analytics moved to

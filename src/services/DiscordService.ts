@@ -89,6 +89,7 @@ import {
   reportFailure,
   stopTypingIfChannelIdle,
 } from "#root/services/discord/ReplyQueue.ts";
+import { isTargetGone } from "#root/services/discord/ReplySender.ts";
 import { AgentStatusTracker } from "#root/services/discord/AgentStatusTracker.ts";
 import {
   mentionsBot,
@@ -559,15 +560,15 @@ ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.get
       message,
       generatedText,
       image as Buffer | null,
-      // The generate_image prompt (when one exists) becomes the attachment's
-      // filename/description, so future context rebuilds can describe the
-      // image instead of falling back to the meaningless "lupos.png".
+      // The generate_image prompt names the attachment, so a later rebuild
+      // of the context can say what the picture shows.
       imagePrompt ?? null,
       audioRef,
       videoUrl,
       imageUrl,
       { ambient: replyMode === "ambient" },
     );
+    if (steering) steering.delivered = true;
     recordSessionReplyPosts(sessionChannelId, sentMessages);
     keepPostedImageRules(
       localMongo,
@@ -576,19 +577,18 @@ ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.get
       image as Buffer | null,
       imageRuleParentIds ?? [],
     );
-    if (steering) steering.delivered = true;
     // Reply landed — replace the live status with the persistent recap.
     statusTracker.finishSuccess();
   } catch (error: unknown) {
+    // Still there, so whoever asked is told (ReplyQueue).
+    if (!isTargetGone(error)) throw error;
     ChannelSessionCache.invalidate(sessionChannelId);
     statusTracker.finishError();
-    console.warn(`❌ [DiscordService:replyMessage] MESSAGE NOT FOUND (OR DELETED)
-            ${error}
+    console.warn(`❌ [DiscordService:replyMessage] MESSAGE GONE: ${error}
     ${member ? `Member: ${combinedNames}` : `User: ${combinedNames}`}
     ${combinedGuildInformation ? `Guild: ${combinedGuildInformation}` : "Direct Message"}
     ${combinedChannelInformation ? `Channel: ${combinedChannelInformation}` : ""}
     ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.getDiscordMessageUrl(guild?.id || "", channel?.id || "", (message as Message).id)}` : ""}`);
-
     return;
   }
 

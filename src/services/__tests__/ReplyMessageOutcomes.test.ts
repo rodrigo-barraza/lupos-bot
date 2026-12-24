@@ -16,6 +16,11 @@ vi.mock("discord.js", () => ({
   MessageFlags: {},
   Events: {},
   ActivityType: { Custom: 4 },
+  RESTJSONErrorCodes: {
+    UnknownChannel: 10003,
+    UnknownMessage: 10008,
+    MissingAccess: 50001,
+  },
   GatewayIntentBits: {},
   Partials: {},
   Client: vi.fn(() => ({ login: vi.fn(), options: {} })),
@@ -358,6 +363,26 @@ describe("replyMessage — a turn that throws", () => {
     expect(DiscordUtilityService.sendMessageInChunks).toHaveBeenCalledOnce();
     expect(message.reply).not.toHaveBeenCalled();
     expect(DiscordState.wasAcceptedForReply(message.id)).toBe(true);
+  });
+
+  /** How often the asker is written to when Discord refuses the reply. */
+  async function linesAfterRefusal(code: number): Promise<number> {
+    vi.mocked(buildAndGenerateReply).mockResolvedValue(generated() as never);
+    vi.mocked(DiscordUtilityService.sendMessageInChunks).mockRejectedValueOnce(
+      Object.assign(new Error("refused"), { code }),
+    );
+    const message = fakeMessage();
+    await processMessage(client, mongoClients, message as never, "CREATE");
+    expect(DiscordState.typingIntervals[CHANNEL_ID]).toBeUndefined();
+    return message.reply.mock.calls.length;
+  }
+
+  it("tells whoever asked that a reply Discord refused is not coming", async () => {
+    expect(await linesAfterRefusal(50013)).toBe(1);
+  });
+
+  it("says nothing when the message it answers is gone", async () => {
+    expect(await linesAfterRefusal(10008)).toBe(0);
   });
 
   it("goes on to the next message", async () => {

@@ -10,23 +10,42 @@
 import type { AttachmentPayload } from "discord.js";
 
 import config from "#root/config.ts";
-import { isInternalAddress } from "#root/utilities/GuardedFetch.ts";
+import { isPublicUrl, readCapped } from "#root/utilities/GuardedFetch.ts";
+import { inferExtension } from "#root/utilities/MediaExtensions.ts";
 
 const FETCH_TIMEOUT_MS = 30_000;
 const RETRY_DELAY_MS = 1_000;
 
+/** Discord's limit for one message's text. */
+export const MESSAGE_MAX_CHARS = 2000;
+
 type MediaKind = "picture" | "clip" | "recording";
 
-interface AttachableMedia {
-  /** Null when the file could not be fetched or is over the upload limit. */
-  buffer: Buffer | null;
-  contentType: string;
+/**
+ * The extensions each kind is attached under, the first for a file whose
+ * type and link both say nothing: Discord plays a file by its name.
+ */
+const EXTENSIONS: Record<MediaKind, string[]> = {
+  picture: ["png", "jpg", "jpeg", "gif", "webp", "avif", "apng", "svg"],
+  clip: ["mp4", "webm", "mov", "m4v", "mkv", "gif"],
+  recording: ["wav", "mp3", "ogg", "oga", "opus", "webm", "m4a", "aac", "flac"],
+};
+
+/** Something his tools made for the reply. */
+interface MadeMedia {
+  kind: MediaKind;
+  /** Where it is kept, when it is kept anywhere. */
+  reference: string | null;
+  /** Null when it could not be fetched or is over the upload limit. */
+  file: AttachmentPayload | null;
 }
 
 /** What a reply attaches, and what it says about what it could not. */
 export interface ReplyMedia {
   files: AttachmentPayload[];
   notes: string[];
+  /** What it says instead when Discord refuses the files. */
+  notesForRefusedFiles: () => Promise<string[]>;
 }
 
 /**
@@ -37,20 +56,6 @@ function fetchableUrl(reference: string): string {
   return reference.startsWith("minio://")
     ? `${config.PRISM_API_URL}/files/${reference.replace("minio://", "")}`
     : reference;
-}
-
-/** Whether a member's browser could open the link. */
-function isPublicUrl(reference: string): boolean {
-  let url: URL;
-  try {
-    url = new URL(reference);
-  } catch {
-    return false;
-  }
-  if (url.protocol !== "https:" && url.protocol !== "http:") return false;
-  const host = url.hostname;
-  if (/^[\d.]+$|^\[/.test(host)) return !isInternalAddress(host);
-  return host.includes(".") && !/\.(?:local|lan|internal|home)$/.test(host);
 }
 
 /**
@@ -64,6 +69,7 @@ async function fetchPatiently(url: string): Promise<Response> {
   try {
     const response = await request();
     if (response.status < 500) return response;
+    await response.body?.cancel().catch(() => {});
   } catch (error: unknown) {
     if ((error as Error)?.name === "TimeoutError") throw error;
   }
@@ -71,53 +77,48 @@ async function fetchPatiently(url: string): Promise<Response> {
   return request();
 }
 
-/** Download a tool's file for attaching. Never throws. */
+/** Download a tool's file for attaching. Null when it can't be. */
 async function fetchAttachable(
   reference: string,
   uploadLimitBytes: number,
-): Promise<AttachableMedia> {
-  const nothing = { buffer: null, contentType: "" };
+): Promise<{ buffer: Buffer; contentType: string | null } | null> {
   try {
     const response = await fetchPatiently(fetchableUrl(reference));
     if (!response.ok) {
-      console.error(
-        `[ReplyMedia] Failed to fetch ${reference}: ${response.status}`,
-      );
-      return nothing;
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`HTTP ${response.status}`);
     }
-    const announced = Number(response.headers.get("content-length") ?? 0);
-    if (announced > uploadLimitBytes) return nothing;
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length > uploadLimitBytes) return nothing;
     return {
-      buffer,
-      contentType: response.headers.get("content-type") ?? "",
+      buffer: await readCapped(response, uploadLimitBytes),
+      contentType: response.headers.get("content-type"),
     };
   } catch (error: unknown) {
-    console.error(`[ReplyMedia] Error fetching ${reference}:`, error);
-    return nothing;
+    console.error(`[ReplyMedia] Could not attach ${reference}:`, error);
+    return null;
   }
 }
 
-const AUDIO_EXTENSIONS = ["mp3", "ogg", "webm", "wav", "m4a", "flac"];
-
-function audioExtension(contentType: string, reference: string): string {
-  if (/mpeg|mp3/.test(contentType)) return "mp3";
-  const named = /ogg|webm|wav/.exec(contentType)?.[0];
-  if (named) return named;
-  // File stores often answer application/octet-stream; the link knows.
-  const own = reference.split("?")[0].split(".").pop()?.toLowerCase() ?? "";
-  return AUDIO_EXTENSIONS.includes(own) ? own : "wav";
+function extensionOf(
+  kind: MediaKind,
+  contentType: string | null,
+  reference: string,
+): string {
+  const inferred = inferExtension(contentType, reference);
+  return EXTENSIONS[kind].includes(inferred) ? inferred : EXTENSIONS[kind][0];
 }
 
-function videoExtension(contentType: string): string {
-  if (contentType.includes("webm")) return "webm";
-  return contentType.includes("quicktime") ? "mov" : "mp4";
-}
-
-function imageExtension(contentType: string): string {
-  const named = /gif|jpeg|webp|svg/.exec(contentType)?.[0] ?? "png";
-  return named === "jpeg" ? "jpg" : named;
+/**
+ * What the reply says of something it does not attach: its link when
+ * anyone can open that and it fits in a message, else plain words.
+ */
+async function inWords({ kind, reference }: MadeMedia): Promise<string> {
+  const postable =
+    reference !== null &&
+    reference.length <= MESSAGE_MAX_CHARS &&
+    (await isPublicUrl(reference));
+  return postable
+    ? reference
+    : `I made the ${kind}, but I couldn't post it here.`;
 }
 
 /**
@@ -125,7 +126,7 @@ function imageExtension(contentType: string): string {
  * rebuild of the conversation can say what it shows.
  */
 const describedBy = (prompt: string) => ({
-  prefix: prompt.substring(0, 240),
+  name: prompt.substring(0, 240),
   description: prompt.substring(0, 1000),
 });
 
@@ -145,49 +146,50 @@ export async function gatherMedia({
   imageUrl?: string | null;
   uploadLimitBytes: number;
 }): Promise<ReplyMedia> {
-  const notes: string[] = [];
   const attach = async (
     kind: MediaKind,
     reference: string | null | undefined,
-    describe: (contentType: string) => { name: string; description: string },
-  ): Promise<AttachmentPayload[]> => {
+    { name, description }: { name: string; description: string },
+  ): Promise<MadeMedia[]> => {
     if (!reference) return [];
     const media = await fetchAttachable(reference, uploadLimitBytes);
-    if (media.buffer) {
-      return [{ attachment: media.buffer, ...describe(media.contentType) }];
-    }
-    notes.push(
-      isPublicUrl(reference)
-        ? reference
-        : `I made the ${kind}, but I couldn't post it here.`,
-    );
-    return [];
+    const file = media && {
+      attachment: media.buffer,
+      name: `${name}.${extensionOf(kind, media.contentType, reference)}`,
+      description,
+    };
+    return [{ kind, reference, file }];
   };
   const drawn = imagePrompt ? describedBy(imagePrompt) : null;
-  const fetched = await Promise.all([
-    attach("recording", audioRef, (contentType) => ({
-      name: `${new Date()
-        .toISOString()
-        .replace(/[-:T]/g, "")
-        .slice(0, 14)}.${audioExtension(contentType, audioRef!)}`,
-      description: "Generated audio",
-    })),
-    attach("clip", videoUrl, (contentType) => ({
-      name: `clip.${videoExtension(contentType)}`,
-      description: "Video clip",
-    })),
-    attach("picture", imageUrl, (contentType) => ({
-      name: `${drawn?.prefix ?? "image"}.${imageExtension(contentType)}`,
-      description: drawn?.description ?? "Generated image",
-    })),
-  ]);
-  const files = fetched.flat();
+  const inline: MadeMedia[] = [];
   if (image) {
-    files.unshift({
-      attachment: image,
-      name: `${drawn?.prefix ?? "lupos"}.png`,
-      description: drawn?.description ?? "",
+    const { name, description } = drawn ?? { name: "lupos", description: "" };
+    const fits = image.length <= uploadLimitBytes;
+    inline.push({
+      kind: "picture",
+      reference: null,
+      file: fits
+        ? { attachment: image, name: `${name}.png`, description }
+        : null,
     });
   }
-  return { files, notes };
+  const fetched = await Promise.all([
+    attach("recording", audioRef, {
+      name: new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14),
+      description: "Generated audio",
+    }),
+    attach("clip", videoUrl, { name: "clip", description: "Video clip" }),
+    attach(
+      "picture",
+      imageUrl,
+      drawn ?? { name: "image", description: "Generated image" },
+    ),
+  ]);
+  const made = [...inline, ...fetched.flat()];
+  return {
+    files: made.flatMap(({ file }) => file ?? []),
+    notes: await Promise.all(made.filter(({ file }) => !file).map(inWords)),
+    notesForRefusedFiles: () =>
+      Promise.all(made.filter(({ file }) => file).map(inWords)),
+  };
 }
