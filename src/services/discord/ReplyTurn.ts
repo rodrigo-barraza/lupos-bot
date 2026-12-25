@@ -63,6 +63,6 @@ export interface ReplyTurnInput extends ConversationPeople, TurnHandles {
     actionType?: string;
   };
   localMongo: MongoClient;
-  /** Prep-stage timings; the ⏱️ [prep] line is logged right before /agent. */
+  /** Prep-stage timings; the [prep] line is logged right before /agent. */
   timings?: PrepTimings;
 }
