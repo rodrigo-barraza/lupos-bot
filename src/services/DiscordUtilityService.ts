@@ -1,11 +1,10 @@
-import DeletedMessageLogger from "#root/services/discord/DeletedMessageLogger.ts";
 import type { ReplyDelivery } from "#root/services/discord/ReplyDelivery.ts";
 import { sendReply } from "#root/services/discord/ReplySender.ts";
 import utilities from "#root/utilities.ts";
 import { WEB_ADDRESS } from "#root/utilities/strings.ts";
 const { consoleLog } = utilities;
 import config from "#root/config.ts";
-import { Collection, Events, ActivityType } from "discord.js";
+import { ActivityType } from "discord.js";
 import ScraperService from "#root/services/ScraperService.ts";
 import LogFormatter from "#root/formatters/LogFormatter.ts";
 import {
@@ -15,47 +14,33 @@ import {
   Client,
   TextChannel,
   GuildEmoji,
-  Presence,
-  VoiceState,
   type Interaction,
   GuildMember,
-  type PartialGuildMember,
-  type PartialMessage,
   Role,
   type PresenceStatusData,
 } from "discord.js";
-import MessageArchive, {
-  type FetchMessagesOptions,
-} from "#root/services/discord/MessageArchive.ts";
+import MessageArchive from "#root/services/discord/MessageArchive.ts";
 import ChannelAnalytics from "#root/services/discord/ChannelAnalytics.ts";
+import { fetchMessages } from "#root/services/discord/ChannelMessages.ts";
+import {
+  onEventClientReady,
+  onEventMessageCreate,
+  onEventMessageUpdate,
+  onEventMessageDelete,
+  onEventMessageDeleteForget,
+  onEventsOf,
+  onEventGuildMemberAdd,
+  onEventGuildMemberAvailable,
+  onEventInteractionCreate,
+  onEventPresenceUpdate,
+  onEventVoiceStateUpdate,
+  onEventChannelCreate,
+  onEventAutoModerationActionExecution,
+  onEventGuildMemberRemove,
+  onEventGuildMemberUpdate,
+} from "#root/services/discord/EventListeners.ts";
 import { withLentContent } from "#root/services/discord/LentMessages.ts";
 import { errorMessage } from "#root/services/discord/errors.ts";
-
-/** Options for MongoDB-backed operations. */
-interface MongoConnections {
-  mongo: import("mongodb").MongoClient;
-  localMongo?: import("mongodb").MongoClient;
-}
-
-/**
- * Run an event handler, awaiting it and containing any error so a rejection
- * in one handler can never become an unhandled promise rejection that kills
- * the process. Used by all onEvent* registration wrappers below.
- */
-export async function runEventHandler(
-  eventName: string,
-  handler: (...args: unknown[]) => void | Promise<void>,
-  ...args: unknown[]
-) {
-  try {
-    await handler(...args);
-  } catch (error: unknown) {
-    console.error(
-      `❌ [DiscordUtilityService:${eventName}] Unhandled error in event handler:`,
-      error,
-    );
-  }
-}
 
 const DiscordUtilityService = {
   // Bulk scraping/archival + Mongo persistence — implementation moved to
@@ -294,226 +279,21 @@ const DiscordUtilityService = {
     );
   },
   // Event Handlers
-  onEventClientReady(
-    client: Client,
-    options: Record<string, unknown>,
-    customFunction: (...args: unknown[]) => void,
-  ) {
-    return client.on(Events.ClientReady, () => {
-      void runEventHandler("clientReady", customFunction, client, options);
-    });
-  },
-  onEventMessageCreate(
-    client: Client,
-    { mongo, localMongo }: MongoConnections,
-    customFunction: (...args: unknown[]) => void,
-  ) {
-    return client.on(Events.MessageCreate, (message: Message) => {
-      void runEventHandler(
-        "messageCreate",
-        customFunction,
-        client,
-        { mongo, localMongo },
-        message,
-      );
-    });
-  },
-  onEventMessageUpdate(
-    client: Client,
-    { mongo, localMongo }: MongoConnections,
-    customFunction: (...args: unknown[]) => void,
-  ) {
-    return client.on(
-      Events.MessageUpdate,
-      (
-        oldMessage: Message | PartialMessage,
-        newMessage: Message | PartialMessage,
-      ) => {
-        void runEventHandler(
-          "messageUpdate",
-          customFunction,
-          client,
-          { mongo, localMongo },
-          oldMessage,
-          newMessage,
-        );
-      },
-    );
-  },
-  /**
-   * Hear deletions for the archive: `customFunction` takes one message, a
-   * purge always goes to DeletedMessageLogger. Together, so that no mode
-   * that archives the one can miss the other.
-   */
-  onEventMessageDelete(
-    client: Client,
-    mongo: import("mongodb").MongoClient,
-    customFunction: (...args: unknown[]) => void,
-  ) {
-    DeletedMessageLogger.archivePurges(client, mongo);
-    return client.on(Events.MessageDelete, (message) => {
-      void runEventHandler(
-        "messageDelete",
-        customFunction,
-        client,
-        mongo,
-        message,
-      );
-    });
-  },
-  /**
-   * Forget deleted messages in this process (DeletedMessageLogger's
-   * forgetDeletedMessage): one message, or every message of a purge.
-   */
-  onEventMessageDeleteForget(client: Client) {
-    return DeletedMessageLogger.forgetOnDelete(client);
-  },
-  /** A module that registers its own listeners, beside the ones here. */
-  onEventsOf(
-    client: Client,
-    mongo: import("mongodb").MongoClient,
-    module: {
-      listen: (client: Client, mongo: import("mongodb").MongoClient) => void;
-    },
-  ) {
-    module.listen(client, mongo);
-  },
-  onEventGuildMemberAdd(
-    client: Client,
-    mongo: import("mongodb").MongoClient,
-    customFunction: (...args: unknown[]) => void,
-  ) {
-    return client.on(Events.GuildMemberAdd, (member: GuildMember) => {
-      void runEventHandler(
-        "guildMemberAdd",
-        customFunction,
-        client,
-        mongo,
-        member,
-      );
-    });
-  },
-  onEventGuildMemberAvailable(
-    client: Client,
-    mongo: import("mongodb").MongoClient,
-    customFunction: (...args: unknown[]) => void,
-  ) {
-    return client.on(Events.GuildMemberAvailable, (member) => {
-      void runEventHandler(
-        "guildMemberAvailable",
-        customFunction,
-        client,
-        mongo,
-        member,
-      );
-    });
-  },
-  onEventInteractionCreate(
-    client: Client,
-    mongo: import("mongodb").MongoClient,
-    customFunction: (...args: unknown[]) => void,
-  ) {
-    return client.on(Events.InteractionCreate, (interaction: Interaction) => {
-      void runEventHandler(
-        "interactionCreate",
-        customFunction,
-        client,
-        mongo,
-        interaction,
-      );
-    });
-  },
-  onEventPresenceUpdate(
-    client: Client,
-    customFunction: (...args: unknown[]) => void,
-  ) {
-    return client.on(
-      Events.PresenceUpdate,
-      (oldPresence: Presence | null, newPresence: Presence) => {
-        void runEventHandler(
-          "presenceUpdate",
-          customFunction,
-          client,
-          oldPresence,
-          newPresence,
-        );
-      },
-    );
-  },
-  onEventVoiceStateUpdate(
-    client: Client,
-    mongo: import("mongodb").MongoClient,
-    customFunction: (...args: unknown[]) => void,
-  ) {
-    return client.on(
-      Events.VoiceStateUpdate,
-      (oldState: VoiceState, newState: VoiceState) => {
-        void runEventHandler(
-          "voiceStateUpdate",
-          customFunction,
-          client,
-          mongo,
-          oldState,
-          newState,
-        );
-      },
-    );
-  },
-  onEventChannelCreate(
-    client: Client,
-    customFunction: (...args: unknown[]) => void,
-  ) {
-    return client.on(Events.ChannelCreate, (channel) => {
-      void runEventHandler("channelCreate", customFunction, client, channel);
-    });
-  },
-  onEventAutoModerationActionExecution(
-    client: Client,
-    customFunction: (...args: unknown[]) => void,
-  ) {
-    return client.on(Events.AutoModerationActionExecution, (execution) => {
-      void runEventHandler(
-        "autoModerationActionExecution",
-        customFunction,
-        client,
-        execution,
-      );
-    });
-  },
-  onEventGuildMemberRemove(
-    client: Client,
-    mongo: import("mongodb").MongoClient,
-    customFunction: (...args: unknown[]) => void,
-  ) {
-    return client.on(Events.GuildMemberRemove, (member) => {
-      void runEventHandler(
-        "guildMemberRemove",
-        customFunction,
-        client,
-        mongo,
-        member,
-      );
-    });
-  },
-  onEventGuildMemberUpdate(
-    client: Client,
-    mongo: import("mongodb").MongoClient,
-    customFunction: (...args: unknown[]) => void,
-  ) {
-    return client.on(
-      Events.GuildMemberUpdate,
-      (oldMember: GuildMember | PartialGuildMember, newMember: GuildMember) => {
-        void runEventHandler(
-          "guildMemberUpdate",
-          customFunction,
-          client,
-          mongo,
-          oldMember,
-          newMember,
-        );
-      },
-    );
-  },
+  onEventClientReady,
+  onEventMessageCreate,
+  onEventMessageUpdate,
+  onEventMessageDelete,
+  onEventMessageDeleteForget,
+  onEventsOf,
+  onEventGuildMemberAdd,
+  onEventGuildMemberAvailable,
+  onEventInteractionCreate,
+  onEventPresenceUpdate,
+  onEventVoiceStateUpdate,
+  onEventChannelCreate,
+  onEventAutoModerationActionExecution,
+  onEventGuildMemberRemove,
+  onEventGuildMemberUpdate,
   async getAllServerEmojisFromMessage(
     message: Message,
     format: "string" | "array" = "string",
@@ -542,116 +322,7 @@ const DiscordUtilityService = {
     }
   },
   // Special functions
-  async fetchMessages(
-    client: Client,
-    channelId: string,
-    options: FetchMessagesOptions = {},
-  ) {
-    const channel = client.channels.cache.find((ch) => ch.id === channelId) as
-      | TextChannel
-      | undefined;
-
-    if (!channel) return null;
-
-    const { limit = 10, before, after, around, cache = true } = options;
-
-    let allMessages = new Collection<string, Message>();
-
-    // Metrics tracking
-    const _startTime = Date.now();
-
-    // If 'around' is specified, fetch once and return (Discord API behavior)
-    if (around) {
-      const messages = await channel!.messages.fetch({
-        limit: Math.min(100, limit),
-        around,
-        cache,
-      });
-      return messages;
-    }
-
-    // Determine pagination direction and cursor
-    const isAfterMode = after && !before;
-    let cursor: string | undefined;
-
-    // Initial fetch
-    const initialFetchOptions: FetchMessagesOptions = {
-      limit: Math.min(100, limit),
-      cache,
-    };
-
-    if (before) initialFetchOptions.before = before;
-    if (after) initialFetchOptions.after = after;
-
-    let messages = await channel!.messages.fetch(
-      initialFetchOptions as import("discord.js").FetchMessagesOptions,
-    );
-    allMessages = allMessages.concat(messages);
-
-    // Continue fetching if we need more messages
-    while (allMessages.size < limit && messages.size !== 0) {
-      // Update cursor based on direction
-      if (isAfterMode) {
-        // When using 'after', get the newest message ID for next fetch
-        cursor = messages.first()?.id;
-      } else {
-        // When using 'before' or default, get the oldest message ID
-        cursor = messages.last()?.id;
-      }
-
-      if (!cursor) break;
-
-      const additionalMessagesNeeded = limit - allMessages.size;
-
-      const fetchOptions: FetchMessagesOptions = {
-        limit: Math.min(100, additionalMessagesNeeded),
-        cache,
-      };
-
-      // Set the appropriate cursor
-      if (isAfterMode) {
-        fetchOptions.after = cursor;
-      } else {
-        fetchOptions.before = cursor;
-      }
-
-      messages = await channel!.messages.fetch(
-        fetchOptions as import("discord.js").FetchMessagesOptions,
-      );
-
-      // Avoid duplicates (Discord API might return overlapping messages)
-      const uniqueMessages = messages.filter(
-        (message: Message) => !allMessages.has(message.id),
-      );
-      allMessages = allMessages.concat(uniqueMessages);
-
-      // Break if no new messages were added (to prevent infinite loops)
-      if (uniqueMessages.size === 0) break;
-    }
-
-    // Trim collection if we fetched more than needed
-    if (allMessages.size > limit) {
-      const trimmedCollection = new Collection<string, Message>();
-      let count = 0;
-
-      // Maintain message order based on fetch direction
-      const messageArray: Message[] = Array.from(allMessages.values());
-      if (isAfterMode) {
-        // For 'after' mode, keep the oldest messages first
-        messageArray.reverse();
-      }
-
-      for (const message of messageArray) {
-        if (count >= limit) break;
-        trimmedCollection.set(message.id, message);
-        count++;
-      }
-
-      return trimmedCollection;
-    }
-
-    return allMessages;
-  },
+  fetchMessages,
   async getOrFetchChannelByChannelId(client: Client, channelId: string) {
     let channel = client.channels.cache.get(channelId);
     if (!channel) {

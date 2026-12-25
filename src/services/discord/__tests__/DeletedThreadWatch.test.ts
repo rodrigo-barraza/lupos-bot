@@ -25,7 +25,7 @@ const fakes = vi.hoisted(() => ({
 vi.mock("#root/services/MongoService.ts", () => ({
   default: { getDb: () => fakes.db },
 }));
-vi.mock("#root/services/DiscordUtilityService.ts", () => ({
+vi.mock("#root/services/discord/EventHandler.ts", () => ({
   runEventHandler: (_name: string, handler: () => Promise<void>) => {
     const run = handler().catch(() => {});
     fakes.running.push(run);
