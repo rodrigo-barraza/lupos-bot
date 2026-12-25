@@ -7,5 +7,5 @@ jest_output_ascii.txt
 package-lock.json
 # A list of words, and the music player, which is over the size limits: laid
 # out anew, both would grow.
-src/constants/ClockCrewConstants.ts
+src/constants/data/ClockCrewConstants.ts
 src/services/YouTubeService.ts
