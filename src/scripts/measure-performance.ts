@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { MongoClient } from "mongodb";
+import type { Collection, Filter, Document, Hint } from "mongodb";
 import fs from "fs";
 
-async function main() {
+function hydrateEnv() {
   // Dev-only fallback: secrets JSON path is overridable via VAULT_SECRETS_PATH
   // so the script isn't tied to one machine's absolute path.
   const secretsPath =
@@ -18,19 +19,9 @@ async function main() {
   } catch (err) {
     console.error("⚠️ Failed to load local vault secrets fallback:", err);
   }
+}
 
-  const mongoUri = process.env.MONGO_URI;
-  if (!mongoUri) {
-    console.error("❌ MONGO_URI is not set!");
-    process.exit(1);
-  }
-
-  console.log("🔌 Connecting to MongoDB...");
-  const mongoClient = new MongoClient(mongoUri);
-  await mongoClient.connect();
-  const db = mongoClient.db("lupos");
-  const messagesCollection = db.collection("Messages");
-
+async function ensureIndexes(messagesCollection: Collection) {
   console.log("🔌 Ensuring compound indexes on Messages collection...");
   await messagesCollection.createIndex(
     { guildId: 1, createdTimestamp: -1 },
@@ -49,9 +40,10 @@ async function main() {
     { background: true },
   );
   console.log("🔌 Messages indexes ensured!");
+}
 
-  console.log("📊 Discovering test parameters from active messages...");
-
+/** A guild, an author and a mentioned member to query for, or null. */
+async function discoverParameters(messagesCollection: Collection) {
   // Discover an active guild and author
   const activeMessage = await messagesCollection.findOne({
     guildId: { $exists: true },
@@ -61,8 +53,7 @@ async function main() {
     console.error(
       "❌ No messages found in database to extract test parameters!",
     );
-    await mongoClient.close();
-    process.exit(1);
+    return null;
   }
 
   const guildId = activeMessage.guildId;
@@ -92,166 +83,156 @@ async function main() {
     `   * Target Mention User: ${targetUserMentionUsername} (${targetUserMentionId})`,
   );
   console.log();
+  return { guildId, authorId, targetUserMentionId };
+}
+
+const RULE = "═══════════════════════════════════════════════════════════";
+
+function printTitle(title: string) {
+  console.log(RULE);
+  console.log(title);
+  console.log(RULE);
+}
+
+/** Runs one query as `hint` makes it run, and prints what it cost. */
+async function explainQuery(
+  messagesCollection: Collection,
+  filter: Filter<Document>,
+  hint: Hint,
+  stage: "COLLSCAN" | "IXSCAN",
+) {
+  const explained = await messagesCollection
+    .find(filter)
+    .hint(hint)
+    .explain("executionStats");
+  const stats = explained.executionStats;
+  console.log(`   * Execution Time: ${stats.executionTimeMillis} ms`);
+  console.log(`   * Docs Examined: ${stats.totalDocsExamined}`);
+  console.log(`   * Keys Examined: ${stats.totalKeysExamined}`);
+  console.log(`   * Stage: ${stage}`);
+  return stats;
+}
+
+interface Scenario {
+  announcement: string;
+  filter: Filter<Document>;
+}
+
+/** The same question asked by a full scan and then through an index. */
+async function compareScanWithIndex(
+  messagesCollection: Collection,
+  scan: Scenario,
+  indexed: Scenario,
+  index: Hint,
+) {
+  console.log(scan.announcement);
+  const scanStats = await explainQuery(
+    messagesCollection,
+    scan.filter,
+    { $natural: 1 },
+    "COLLSCAN",
+  );
+  console.log(indexed.announcement);
+  const indexStats = await explainQuery(
+    messagesCollection,
+    indexed.filter,
+    index,
+    "IXSCAN",
+  );
+
+  const speedup =
+    scanStats.executionTimeMillis / Math.max(1, indexStats.executionTimeMillis);
+  console.log(`\n🎉 Speedup: ${speedup.toFixed(1)}x faster execution time!`);
+  console.log(
+    `📉 Documents Examined reduced by: ${(scanStats.totalDocsExamined - indexStats.totalDocsExamined).toLocaleString()} docs!`,
+  );
+}
+
+async function main() {
+  hydrateEnv();
+
+  const mongoUri = process.env.MONGO_URI;
+  if (!mongoUri) {
+    console.error("❌ MONGO_URI is not set!");
+    process.exit(1);
+  }
+
+  console.log("🔌 Connecting to MongoDB...");
+  const mongoClient = new MongoClient(mongoUri);
+  await mongoClient.connect();
+  const db = mongoClient.db("lupos");
+  const messagesCollection = db.collection("Messages");
+
+  await ensureIndexes(messagesCollection);
+
+  console.log("📊 Discovering test parameters from active messages...");
+  const parameters = await discoverParameters(messagesCollection);
+  if (!parameters) {
+    await mongoClient.close();
+    process.exit(1);
+  }
+  const { guildId, authorId, targetUserMentionId } = parameters;
 
   // One year lookback
   const unixStartDate = Date.now() - 365 * 24 * 60 * 60 * 1000;
+  const createdTimestamp = { $gte: unixStartDate };
+  const authorIndex = { guildId: 1, "author.id": 1, createdTimestamp: -1 };
+  const withoutIndex =
+    "⏳ Running query WITHOUT index (forcing COLLSCAN via natural hint)...";
 
-  console.log("═══════════════════════════════════════════════════════════");
-  console.log("⏱️  BENCHMARK 1: /mentions Command Query");
-  console.log("═══════════════════════════════════════════════════════════");
-
+  printTitle("⏱️  BENCHMARK 1: /mentions Command Query");
   const mentionsFilter = {
-    createdTimestamp: { $gte: unixStartDate },
+    createdTimestamp,
     guildId,
     "mentions.users": {
       $elemMatch: { id: targetUserMentionId },
     },
   };
-
-  // Scenario A: Without Index (COLLSCAN)
-  console.log(
-    "⏳ Running query WITHOUT index (forcing COLLSCAN via natural hint)...",
-  );
-  const explainCollscanMentions = await messagesCollection
-    .find(mentionsFilter)
-    .hint({ $natural: 1 })
-    .explain("executionStats");
-
-  const collscanMentionsStats = explainCollscanMentions.executionStats;
-  console.log(
-    `   * Execution Time: ${collscanMentionsStats.executionTimeMillis} ms`,
-  );
-  console.log(`   * Docs Examined: ${collscanMentionsStats.totalDocsExamined}`);
-  console.log(`   * Keys Examined: ${collscanMentionsStats.totalKeysExamined}`);
-  console.log(`   * Stage: COLLSCAN`);
-
-  // Scenario B: With Index (IXSCAN)
-  console.log("\n⚡ Running query WITH index (IXSCAN on mentions.users.id)...");
-  const explainIxscanMentions = await messagesCollection
-    .find(mentionsFilter)
-    .hint({ guildId: 1, "mentions.users.id": 1, createdTimestamp: -1 })
-    .explain("executionStats");
-
-  const ixscanMentionsStats = explainIxscanMentions.executionStats;
-  console.log(
-    `   * Execution Time: ${ixscanMentionsStats.executionTimeMillis} ms`,
-  );
-  console.log(`   * Docs Examined: ${ixscanMentionsStats.totalDocsExamined}`);
-  console.log(`   * Keys Examined: ${ixscanMentionsStats.totalKeysExamined}`);
-  console.log(`   * Stage: IXSCAN`);
-
-  const mentionsSpeedup =
-    collscanMentionsStats.executionTimeMillis /
-    Math.max(1, ixscanMentionsStats.executionTimeMillis);
-  console.log(
-    `\n🎉 Speedup: ${mentionsSpeedup.toFixed(1)}x faster execution time!`,
-  );
-  console.log(
-    `📉 Documents Examined reduced by: ${(collscanMentionsStats.totalDocsExamined - ixscanMentionsStats.totalDocsExamined).toLocaleString()} docs!`,
+  await compareScanWithIndex(
+    messagesCollection,
+    { announcement: withoutIndex, filter: mentionsFilter },
+    {
+      announcement:
+        "\n⚡ Running query WITH index (IXSCAN on mentions.users.id)...",
+      filter: mentionsFilter,
+    },
+    { guildId: 1, "mentions.users.id": 1, createdTimestamp: -1 },
   );
 
-  console.log("\n═══════════════════════════════════════════════════════════");
-  console.log("⏱️  BENCHMARK 2: Heatmap/Wordcloud User Activity Query");
-  console.log("═══════════════════════════════════════════════════════════");
-
+  console.log();
+  printTitle("⏱️  BENCHMARK 2: Heatmap/Wordcloud User Activity Query");
   const userActivityFilter = {
-    createdTimestamp: { $gte: unixStartDate },
+    createdTimestamp,
     guildId,
     "author.id": authorId,
     "author.bot": { $ne: true },
   };
-
-  // Scenario A: Without Index (COLLSCAN)
-  console.log(
-    "⏳ Running query WITHOUT index (forcing COLLSCAN via natural hint)...",
-  );
-  const explainCollscanUser = await messagesCollection
-    .find(userActivityFilter)
-    .hint({ $natural: 1 })
-    .explain("executionStats");
-
-  const collscanUserStats = explainCollscanUser.executionStats;
-  console.log(
-    `   * Execution Time: ${collscanUserStats.executionTimeMillis} ms`,
-  );
-  console.log(`   * Docs Examined: ${collscanUserStats.totalDocsExamined}`);
-  console.log(`   * Keys Examined: ${collscanUserStats.totalKeysExamined}`);
-  console.log(`   * Stage: COLLSCAN`);
-
-  // Scenario B: With Index (IXSCAN)
-  console.log("\n⚡ Running query WITH index (IXSCAN on author.id)...");
-  const explainIxscanUser = await messagesCollection
-    .find(userActivityFilter)
-    .hint({ guildId: 1, "author.id": 1, createdTimestamp: -1 })
-    .explain("executionStats");
-
-  const ixscanUserStats = explainIxscanUser.executionStats;
-  console.log(`   * Execution Time: ${ixscanUserStats.executionTimeMillis} ms`);
-  console.log(`   * Docs Examined: ${ixscanUserStats.totalDocsExamined}`);
-  console.log(`   * Keys Examined: ${ixscanUserStats.totalKeysExamined}`);
-  console.log(`   * Stage: IXSCAN`);
-
-  const userSpeedup =
-    collscanUserStats.executionTimeMillis /
-    Math.max(1, ixscanUserStats.executionTimeMillis);
-  console.log(
-    `\n🎉 Speedup: ${userSpeedup.toFixed(1)}x faster execution time!`,
-  );
-  console.log(
-    `📉 Documents Examined reduced by: ${(collscanUserStats.totalDocsExamined - ixscanUserStats.totalDocsExamined).toLocaleString()} docs!`,
+  await compareScanWithIndex(
+    messagesCollection,
+    { announcement: withoutIndex, filter: userActivityFilter },
+    {
+      announcement: "\n⚡ Running query WITH index (IXSCAN on author.id)...",
+      filter: userActivityFilter,
+    },
+    authorIndex,
   );
 
-  console.log("\n═══════════════════════════════════════════════════════════");
-  console.log("⏱️  BENCHMARK 3: Wordcloud Scoping Fix (Unscoped vs Scoped)");
-  console.log("═══════════════════════════════════════════════════════════");
-
-  const unscopedFilter = {
-    "author.id": authorId,
-    createdTimestamp: { $gte: unixStartDate },
-  };
-
-  const scopedFilter = {
-    guildId,
-    "author.id": authorId,
-    createdTimestamp: { $gte: unixStartDate },
-  };
-
-  // Unscoped
-  console.log("⏳ Running UNSCOPED query (the security & performance bug)...");
-  const explainUnscoped = await messagesCollection
-    .find(unscopedFilter)
-    .hint({ $natural: 1 })
-    .explain("executionStats");
-
-  const unscopedStats = explainUnscoped.executionStats;
-  console.log(`   * Execution Time: ${unscopedStats.executionTimeMillis} ms`);
-  console.log(`   * Docs Examined: ${unscopedStats.totalDocsExamined}`);
-  console.log(`   * Keys Examined: ${unscopedStats.totalKeysExamined}`);
-  console.log(`   * Stage: COLLSCAN`);
-
-  // Scoped with Index
-  console.log("\n⚡ Running SCOPED query with compound index...");
-  const explainScoped = await messagesCollection
-    .find(scopedFilter)
-    .hint({ guildId: 1, "author.id": 1, createdTimestamp: -1 })
-    .explain("executionStats");
-
-  const scopedStats = explainScoped.executionStats;
-  console.log(`   * Execution Time: ${scopedStats.executionTimeMillis} ms`);
-  console.log(`   * Docs Examined: ${scopedStats.totalDocsExamined}`);
-  console.log(`   * Keys Examined: ${scopedStats.totalKeysExamined}`);
-  console.log(`   * Stage: IXSCAN`);
-
-  const scopingSpeedup =
-    unscopedStats.executionTimeMillis /
-    Math.max(1, scopedStats.executionTimeMillis);
-  console.log(
-    `\n🎉 Speedup: ${scopingSpeedup.toFixed(1)}x faster execution time!`,
+  console.log();
+  printTitle("⏱️  BENCHMARK 3: Wordcloud Scoping Fix (Unscoped vs Scoped)");
+  await compareScanWithIndex(
+    messagesCollection,
+    {
+      announcement:
+        "⏳ Running UNSCOPED query (the security & performance bug)...",
+      filter: { "author.id": authorId, createdTimestamp },
+    },
+    {
+      announcement: "\n⚡ Running SCOPED query with compound index...",
+      filter: { guildId, "author.id": authorId, createdTimestamp },
+    },
+    authorIndex,
   );
-  console.log(
-    `📉 Documents Examined reduced by: ${(unscopedStats.totalDocsExamined - scopedStats.totalDocsExamined).toLocaleString()} docs!`,
-  );
-  console.log("═══════════════════════════════════════════════════════════\n");
+  console.log(`${RULE}\n`);
 
   await mongoClient.close();
 }
