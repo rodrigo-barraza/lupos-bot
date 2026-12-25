@@ -1,75 +1,40 @@
 // ============================================================
 // ConversationExtractor — recent-message → conversation builder
 // ============================================================
-// Extracted from DiscordService (R1 decomposition). Owns the
-// transformation of a Discord channel's recent messages into the
-// ChatMessage conversation array sent to the agent, plus the
-// per-message content formatters (stickers, attachments, emojis).
+// Owns the transformation of a Discord channel's recent messages into
+// the ChatMessage conversation array sent to the agent: it chooses the
+// messages, then has their lookups done (ExtractionLookups) and their
+// turns built (ConversationTurns).
 // ============================================================
 
-import { Collection } from "discord.js";
 import type {
-  Message,
-  GuildMember,
-  User,
   Collection as DiscordCollection,
+  Message,
+  User,
 } from "discord.js";
 
 import AIService from "#root/services/AIService.ts";
-import type {
-  ChatMessage,
-  TranscriptionMapObject,
-} from "#root/services/AIService.ts";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
-import { avatarUrlOf } from "#root/utilities/discord-format.ts";
-import utilities from "#root/utilities.ts";
-import LogFormatter from "#root/formatters/LogFormatter.ts";
+import { addConversationTurns } from "#root/services/discord/ConversationTurns.ts";
+import { startExtraction } from "#root/services/discord/Extraction.ts";
+import type { ExtractedContent } from "#root/services/discord/Extraction.ts";
 import {
-  buildDiscordMessageEnvelope,
-  buildMessageAnnotation,
-  toIsoTime,
-} from "#root/services/discord/MessageEnvelope.ts";
-import type {
-  AttachmentPart,
-  EmbedPart,
-  ReactionsPart,
-  ReplyToPart,
-  StickerPart,
-} from "#root/services/discord/MessageEnvelope.ts";
-import type PrepTimings from "#root/services/discord/PrepTimings.ts";
-import { withLentContent } from "#root/services/discord/LentMessages.ts";
+  settleLookups,
+  startLookups,
+} from "#root/services/discord/ExtractionLookups.ts";
 import {
-  allPicturesOf,
-  canBeShown,
   collectStickerPart,
   describePictures,
-  messagesSeen,
   extractEmojisFromAllMessage,
 } from "#root/services/discord/MessagePictures.ts";
-import type { MessagePicture } from "#root/services/discord/MessagePictures.ts";
-import {
-  chainIdsOf,
-  REPLY_CHAIN_DEPTH,
-} from "#root/services/discord/ReplyChainImages.ts";
+import type PrepTimings from "#root/services/discord/PrepTimings.ts";
 import { prefetch } from "#root/utilities/PromiseMemo.ts";
-import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
 
 export {
   extractEmojisFromAllMessage,
   splitEmojiNameAndId,
 } from "#root/services/discord/MessagePictures.ts";
 
-interface MessageProcessingData {
-  index: number;
-  recentMessage: Message;
-  member: GuildMember | null;
-  user: User;
-  isBot: boolean;
-  isLastMessage: boolean;
-  userMessageXofY: number;
-  sequentialUserMessages: number;
-  repliedMessage?: Message;
-}
 /**
  * Start the captions extractContentFromMessages will ask for when it
  * reaches this message — its image URLs (IMAGE), custom emojis (EMOJI)
@@ -121,6 +86,23 @@ export interface ExtractContentOptions {
   timings?: PrepTimings;
 }
 
+/** The messages strictly newer than the watermark, but for the skipped. */
+function messagesAfter(
+  recentMessages: DiscordCollection<string, Message>,
+  watermark: string,
+  skipMessageIds?: Set<string>,
+): Message[] {
+  const afterId = BigInt(watermark);
+  return [...recentMessages.values()].filter((recentMessage: Message) => {
+    if (skipMessageIds?.has(recentMessage.id)) return false;
+    try {
+      return BigInt(recentMessage.id) > afterId;
+    } catch {
+      return false;
+    }
+  });
+}
+
 export async function extractContentFromMessages(
   queuedDatum: {
     message: import("discord.js").Message;
@@ -132,30 +114,19 @@ export async function extractContentFromMessages(
   },
   localMongo: import("mongodb").MongoClient,
   options: ExtractContentOptions = {},
-) {
-  const functionName = "extractContentFromMessages";
-
-  const { message, recentMessages } = queuedDatum;
-
+): Promise<ExtractedContent> {
   // All messages are kept as conversation context — bot messages, other users'
   // messages, and the current message. The agent needs the full channel history
   // to understand the ongoing discussion.
-  const filteredRecentMessages = recentMessages;
-
-  const totalMessages = filteredRecentMessages.size;
+  const { message, recentMessages } = queuedDatum;
+  const totalMessages = recentMessages.size;
 
   let recentXMessages: Message[];
   if (options.afterId) {
-    const afterId = BigInt(options.afterId);
-    recentXMessages = [...filteredRecentMessages.values()].filter(
-      (recentMessage: Message) => {
-        if (options.skipMessageIds?.has(recentMessage.id)) return false;
-        try {
-          return BigInt(recentMessage.id) > afterId;
-        } catch {
-          return false;
-        }
-      },
+    recentXMessages = messagesAfter(
+      recentMessages,
+      options.afterId,
+      options.skipMessageIds,
     );
     console.log(
       `PROCESSING ${recentXMessages.length} NEW MESSAGES after watermark ${options.afterId} (out of ${totalMessages} fetched)`,
@@ -166,7 +137,7 @@ export async function extractContentFromMessages(
     const messagesToFetch =
       options.windowSize ??
       (await AIService.generateTextDetermineHowManyMessagesToFetch(
-        (message as Message).content,
+        message.content,
         message,
         "",
       ));
@@ -175,831 +146,39 @@ export async function extractContentFromMessages(
       `PROCESSING ${messagesToFetch} MESSAGES (out of ${totalMessages} available)`,
     );
 
-    recentXMessages = filteredRecentMessages.last(messagesToFetch);
+    recentXMessages = recentMessages.last(messagesToFetch);
   }
   options.onWindowSelected?.(recentXMessages);
-  const client = message.client;
 
-  // Initialize collections
-  const participantsCollection = new Collection<
-    string,
-    { user: User; member: GuildMember | null; time?: number }
-  >();
-  const participantsAvatarsCollection = new Collection<string, string | null>();
-  const participantsUsersCollection = new Collection<string, User>();
-  const participantsMembersCollection = new Collection<string, GuildMember>();
-  let memberMentionsCollection = new Collection<string, GuildMember>();
-  let userMentionsCollection = new Collection<string, User>();
-  const messagesImagesCollection = new Collection<
-    string,
-    DiscordCollection<string, MessagePicture>
-  >();
-  const messagesTranscriptionsCollection = new Collection<
-    string,
-    DiscordCollection<string, { transcription: string }>
-  >();
-  const messagesEmojisCollection = new Collection<string, unknown>();
-  const conversation: ChatMessage[] = [];
-  // Discord ids of every message this extraction turned into conversation
-  // turns — the piggyback session records them so future slices never
-  // re-process a message the frozen history already represents.
-  const representedMessageIds: string[] = [];
-
-  // Prepare all async operations
-  const allPromises = {
-    emojis: [] as {
-      messageId: string;
-      promise: Promise<Collection<string, unknown>>;
-    }[],
-    audio: [] as {
-      message: Message;
-      promise: Promise<{
-        transcriptionsMap: Map<string, TranscriptionMapObject>;
-      }>;
-    }[],
-    images: [] as {
-      message: Message;
-      promise: ReturnType<typeof describePictures>;
-    }[],
-    replies: [] as {
-      messageId: string;
-      referenceId: string;
-      promise: Promise<Message | void | null>;
-    }[],
-  };
-
-  // First pass: collect all async operations
-  const messageProcessingData: MessageProcessingData[] = [];
-  // Link probes (is this URL an image? which GIF is this Tenor page?)
-  // are network round trips; they run concurrently and each message's
-  // captions start as soon as its own links are resolved.
-  const linkProbes: Promise<string[]>[] = [];
-  // Whoever's turn runs by the time a slow caption is asked for, the work
-  // of this one is booked under its asker.
-  const askedFor = { askedBy: message };
-  const seen = messagesSeen(
+  const extraction = startExtraction({
+    message,
+    recentMessages,
     recentXMessages,
-    client.user!.id,
-    // The one he answers and the links above it come with it (ReferenceImages).
-    chainIdsOf(message, (id) => recentMessages.get(id), REPLY_CHAIN_DEPTH + 1),
-  );
+    localMongo,
+    extraInContextIds: options.extraInContextIds,
+  });
+  const { content } = extraction;
+  const { timings } = options;
   const firstPassStartedAt = performance.now();
-  /** Queue IMAGE captions for a message once its image URLs are known. */
-  const queueImageCaptions = (recentMessage: Message) => {
-    const imageUrlsPromise =
-      DiscordUtilityService.extractImageUrlsFromMessage(recentMessage);
-    linkProbes.push(imageUrlsPromise);
-    allPromises.images.push({
-      message: recentMessage,
-      promise: imageUrlsPromise.then((imageUrls) =>
-        describePictures(imageUrls, localMongo, {
-          ...askedFor,
-          shown: seen.has(recentMessage.id),
-        }),
-      ),
-    });
-  };
 
-  if ((message as Message).guild) {
-    let index = 0;
-
-    // Real Discord snowflake ids of every message in the fetched window —
-    // plus everything frozen in the piggyback session — used to emit
-    // compact <replying-to in-context="true" /> references instead of
-    // re-quoting messages the model already has in full.
-    const inContextMessageIds = new Set([
-      ...recentXMessages.map((recentMessage: Message) => recentMessage.id),
-      ...(options.extraInContextIds ?? []),
-    ]);
-
-    // Pre-calculate message sequences
-    const messageSequenceInfo = new Map();
-    let currentSequenceAuthor = null;
-    let currentSequenceMessages: number[] = [];
-
-    for (let i = 0; i < recentXMessages.length; i++) {
-      const message = recentXMessages[i];
-      const isBot = message.author.id === client.user!.id;
-
-      if (isBot) {
-        // If we had a sequence going, finalize it
-        if (currentSequenceMessages.length > 0) {
-          const total = currentSequenceMessages.length;
-          for (const [
-            position,
-            msgIndex,
-          ] of currentSequenceMessages.entries()) {
-            messageSequenceInfo.set(msgIndex, {
-              xOfY: position + 1,
-              total: total,
-            });
-          }
-        }
-        // Reset for bot message
-        currentSequenceAuthor = null;
-        currentSequenceMessages = [];
-        // Bot messages don't get sequence info
-        messageSequenceInfo.set(i, { xOfY: 0, total: 0 });
-      } else {
-        // User message
-        if (message.author.id !== currentSequenceAuthor) {
-          // New author - finalize previous sequence if exists
-          if (currentSequenceMessages.length > 0) {
-            const total = currentSequenceMessages.length;
-            for (const [
-              position,
-              msgIndex,
-            ] of currentSequenceMessages.entries()) {
-              messageSequenceInfo.set(msgIndex, {
-                xOfY: position + 1,
-                total: total,
-              });
-            }
-          }
-          // Start new sequence
-          currentSequenceAuthor = message.author.id;
-          currentSequenceMessages = [i];
-        } else {
-          // Same author - continue sequence
-          currentSequenceMessages.push(i);
-        }
-      }
-    }
-
-    // Finalize the last sequence if it exists
-    if (currentSequenceMessages.length > 0) {
-      const total = currentSequenceMessages.length;
-      for (const [position, msgIndex] of currentSequenceMessages.entries()) {
-        messageSequenceInfo.set(msgIndex, {
-          xOfY: position + 1,
-          total: total,
-        });
-      }
-    }
-
-    // Now process messages with the correct counts
-    for (const recentMessage of recentXMessages) {
-      const member = recentMessage.member;
-      const user = (recentMessage as Message).author;
-
-      if (!user || !user.id) {
-        console.warn(
-          `❌ [DiscordService:getParticipants] User is null or missing ID in message: ${recentMessage.id}`,
-        );
-        index++;
-        continue;
-      }
-
-      const isBot = user.id === client.user!.id;
-      const isLastMessage = index === recentXMessages.length - 1;
-
-      // Get the sequence info for this message
-      const sequenceInfo = messageSequenceInfo.get(index) || {
-        xOfY: 0,
-        total: 0,
-      };
-      const userMessageXofY = sequenceInfo.xOfY;
-      const sequentialUserMessages = sequenceInfo.total;
-
-      const messageData: MessageProcessingData = {
-        index,
-        recentMessage,
-        member: member ?? null,
-        user,
-        isBot,
-        isLastMessage,
-        userMessageXofY,
-        sequentialUserMessages,
-      };
-
-      if (isBot) {
-        // Queue image captioning for the bot's own attachments (generated
-        // images). Captions are hash-cached in Mongo, so each image is only
-        // vision-captioned once. Without this, the bot's generated images
-        // reach the model as bare filenames ("lupos.png") and replies to
-        // them carry no indication that an image exists at all.
-        queueImageCaptions(recentMessage);
-
-        messageProcessingData.push(messageData);
-      } else {
-        // Collect user data
-        const userExists = participantsCollection.get(user.id);
-        if (!userExists) {
-          participantsCollection.set(user.id, { user, member });
-
-          // Store avatar URLs — the agent calls describe_image on-demand
-          // instead of pre-captioning every avatar on every message.
-          const avatarUrl = avatarUrlOf(user, member);
-          if (avatarUrl) {
-            participantsAvatarsCollection.set(user.id, avatarUrl);
-          }
-        } else if (
-          userExists.time !== undefined &&
-          userExists.time < recentMessage.createdTimestamp
-        ) {
-          userExists.time = recentMessage.createdTimestamp;
-        }
-
-        // Start the sticker caption now; the envelope step below joins it.
-        prefetch(() => collectStickerPart(recentMessage, localMongo, askedFor));
-
-        // Queue emoji extraction
-        allPromises.emojis.push({
-          messageId: recentMessage.id,
-          // The emojis of the message he answers are shown to him as well.
-          promise: extractEmojisFromAllMessage(recentMessage, localMongo, {
-            ...askedFor,
-            shown: isLastMessage,
-          }),
-        });
-
-        // Queue audio transcription
-        const audioUrls =
-          await DiscordUtilityService.extractAudioUrlsFromMessage(
-            recentMessage,
-          );
-        if (audioUrls?.length) {
-          allPromises.audio.push({
-            message: recentMessage,
-            promise: AIService.transcribeAudioUrls(
-              audioUrls,
-              recentMessage.id,
-              localMongo,
-              askedFor,
-            ),
-          });
-        }
-
-        // Queue image captioning
-        queueImageCaptions(recentMessage);
-
-        // Queue reply fetching — a message replied to from inside the
-        // fetched history is already in hand (and the history fetch itself
-        // evicts the newest messages from discord.js's 200-per-channel
-        // cache, so the cache would miss and cost a REST call each).
-        if (recentMessage.reference?.messageId) {
-          const channel = recentMessage.channel || (message as Message).channel;
-          const repliedMessage =
-            recentMessages.get(recentMessage.reference.messageId) ??
-            channel?.messages.cache.get(recentMessage.reference.messageId);
-          if (!repliedMessage) {
-            allPromises.replies.push({
-              messageId: recentMessage.id,
-              referenceId: recentMessage.reference!.messageId,
-              promise: channel?.messages
-                .fetch(recentMessage.reference!.messageId as string)
-                .catch((error: Error) => {
-                  console.log(
-                    `Could not fetch replied message ${recentMessage.reference?.messageId}:`,
-                    error.message,
-                  );
-                  return null;
-                }),
-            });
-          } else {
-            // discord.js's cache holds Discord's copy — blank if withheld.
-            messageData.repliedMessage = withLentContent(repliedMessage);
-          }
-        }
-
-        // Store participants
-        participantsUsersCollection.set(user.id, user);
-        if (member) {
-          participantsMembersCollection.set(member.id, member);
-        }
-
-        // Store mentions
-        const userMentions = recentMessage.mentions.users;
-        const memberMentions = recentMessage.mentions.members;
-        if (userMentions?.size) {
-          userMentionsCollection = new Collection([
-            ...userMentionsCollection,
-            ...userMentions,
-          ]);
-        }
-        if (memberMentions?.size) {
-          memberMentionsCollection = new Collection([
-            ...memberMentionsCollection,
-            ...memberMentions,
-          ]);
-        }
-
-        messageProcessingData.push(messageData);
-      }
-
-      index++;
-    }
-
-    void Promise.allSettled(linkProbes).then(() =>
-      options.timings?.record("links", performance.now() - firstPassStartedAt),
+  if (message.guild) {
+    const pending = await startLookups(extraction);
+    void Promise.allSettled(pending.linkProbes).then(() =>
+      timings?.record("links", performance.now() - firstPassStartedAt),
     );
-    // Execute all promises in parallel
-    const results = await Promise.allSettled([
-      ...allPromises.emojis.map(({ promise }) => promise),
-      ...allPromises.audio.map(({ promise }) => promise),
-      ...allPromises.images.map(({ promise }) => promise),
-      ...allPromises.replies.map(({ promise }) => promise),
-    ]);
+    const repliesMap = await settleLookups(content, pending);
+    timings?.record("media", performance.now() - firstPassStartedAt);
 
-    // Process results
-    let resultIndex = 0;
-
-    // Process emojis
-    for (const _item of allPromises.emojis) {
-      const result = results[resultIndex++] as PromiseSettledResult<
-        Collection<string, unknown>
-      >;
-      if (result.status === "fulfilled" && result.value?.size) {
-        for (const [emoji, emojiObject] of result.value.entries()) {
-          messagesEmojisCollection.set(emoji, emojiObject);
-        }
-      }
-    }
-
-    // Process audio
-    for (const item of allPromises.audio) {
-      const result = results[resultIndex++] as PromiseSettledResult<{
-        transcriptionsMap: Map<string, TranscriptionMapObject>;
-      }>;
-      if (result.status === "fulfilled") {
-        const { transcriptionsMap } = result.value;
-        messagesTranscriptionsCollection.set(
-          item.message.id,
-          new Collection(transcriptionsMap),
-        );
-        for (const [, transcriptionObject] of transcriptionsMap.entries()) {
-          console.log(
-            ...LogFormatter.transcribeSuccess({
-              functionName,
-              message: item.message,
-              audioUrl: transcriptionObject.url,
-              transcription: transcriptionObject.transcription,
-              cached: transcriptionObject.cached,
-            }),
-          );
-        }
-      }
-    }
-
-    // Process images
-    for (const item of allPromises.images) {
-      const result = results[resultIndex++] as PromiseSettledResult<
-        Awaited<ReturnType<typeof describePictures>>
-      >;
-      if (result.status === "fulfilled" && result.value.length) {
-        messagesImagesCollection.set(
-          item.message.id,
-          new Collection(result.value.map((picture) => [picture.url, picture])),
-        );
-        for (const picture of result.value) {
-          if (!("hash" in picture)) continue;
-          console.log(
-            ...LogFormatter.captionSuccess({
-              functionName,
-              hash: picture.hash,
-              message: item.message,
-              imageUrl: picture.url,
-              caption: picture.caption,
-              cached: picture.cached,
-            }),
-          );
-        }
-      }
-    }
-
-    // Process replies
-    const repliesMap: Record<string, Message> = {};
-    for (const item of allPromises.replies) {
-      const result = results[resultIndex++];
-      if (result.status === "fulfilled" && result.value) {
-        repliesMap[item.messageId] = withLentContent(result.value as Message);
-      }
-    }
-    options.timings?.record("media", performance.now() - firstPassStartedAt);
-
-    // Body parts of every user message (and of each replied-to message
-    // that is not already in context) — collected concurrently: a
-    // sticker is a caption lookup (download + Mongo), and one per
-    // message in turn used to add up.
     const envelopesStartedAt = performance.now();
-    const collectBodyParts = (bodyMessage: Message) =>
-      collectMessageBodyParts(
-        bodyMessage,
-        messagesTranscriptionsCollection,
-        messagesImagesCollection,
-        localMongo,
-      );
-    // The reply chain of the message Lupos answers: a reply to a reply to
-    // a reply is one exchange, and the question ("@Lupos which time did
-    // they agree on?") is usually about its earlier links. Walk the
-    // in-window part of the chain from the trigger; from the first message
-    // whose parent lies outside the window, quote up to REPLY_CHAIN_DEPTH
-    // earlier links nested inside its <replying-to>.
-    const chainIds = chainIdsOf(message, (id) =>
-      inContextMessageIds.has(id) ? recentMessages.get(id) : undefined,
-    );
-    const earlierLinks = async (
-      from: Message,
-      depth: number,
-    ): Promise<ReplyToPart | undefined> => {
-      const id = from.reference?.messageId;
-      if (!id || depth <= 0) return undefined;
-      const known = recentMessages.get(id);
-      if (inContextMessageIds.has(id)) {
-        return {
-          id,
-          author: known ? displayNameOf(known) : undefined,
-          authorId: known?.author?.id,
-          inContext: true,
-          contentWithheld: known ? isMessageContentWithheld(known) : undefined,
-        };
-      }
-      const channel = from.channel ?? message.channel;
-      const found: Message | null | undefined =
-        known ??
-        channel?.messages.cache.get(id) ??
-        (await channel?.messages.fetch(id).catch((error: Error) => {
-          console.log(`Could not fetch earlier reply ${id}:`, error.message);
-          return null;
-        }));
-      if (!found) return { id, deleted: true };
-      const parent = withLentContent(found);
-      const [parts, earlier] = await Promise.all([
-        collectBodyParts(parent),
-        earlierLinks(parent, depth - 1),
-      ]);
-      return { ...quotedReplyOf(parent, parts), replyTo: earlier };
-    };
-    const collectedBodyParts = await Promise.all(
-      messageProcessingData.map(async (messageData) => {
-        if (messageData.isBot) return null;
-        const { recentMessage } = messageData;
-        const repliedMessage: Message | undefined =
-          messageData.repliedMessage ||
-          (repliesMap[recentMessage.id] as Message | undefined);
-        const quotesReply =
-          !!recentMessage.reference?.messageId &&
-          !!repliedMessage &&
-          !inContextMessageIds.has(repliedMessage.id);
-        const [bodyParts, repliedParts, earlierReplies] = await Promise.all([
-          collectBodyParts(recentMessage),
-          quotesReply ? collectBodyParts(repliedMessage!) : undefined,
-          quotesReply && chainIds.has(recentMessage.id)
-            ? earlierLinks(repliedMessage!, REPLY_CHAIN_DEPTH)
-            : undefined,
-        ]);
-        return { repliedMessage, bodyParts, repliedParts, earlierReplies };
-      }),
-    );
-
-    // Build conversation with all collected data
-    for (const [messageIndex, messageData] of messageProcessingData.entries()) {
-      const {
-        recentMessage,
-        user,
-        isBot,
-        userMessageXofY,
-        sequentialUserMessages,
-      } = messageData;
-
-      representedMessageIds.push(recentMessage.id);
-
-      if (isBot) {
-        // Assistant turns carry exactly what the bot said. Platform-side
-        // context (embeds, reactions, vision captions of the bot's own
-        // attachments) goes into a separate <message-annotation> turn so
-        // the model never sees structure it didn't author in its own turns.
-        // Media-only bot posts get NO assistant turn — a contentless
-        // assistant message adds nothing (the annotation below carries the
-        // attachment context), and prism's harness strips empty assistant
-        // turns on some iterations but not others, which mutates history
-        // bytes mid-session and busts the provider prompt cache.
-        if (recentMessage.content?.trim()) {
-          conversation.push({
-            role: "assistant",
-            name: DiscordUtilityService.getUsernameNoSpaces(recentMessage),
-            content: recentMessage.content,
-          });
-        }
-
-        // Attachment metadata from the bot's own uploads
-        const imageAttached = recentMessage.attachments?.find(
-          (attachment: import("discord.js").Attachment) =>
-            attachment.contentType?.includes("image"),
-        );
-        const dimensions =
-          imageAttached?.width && imageAttached?.height
-            ? `${imageAttached.width}x${imageAttached.height}`
-            : undefined;
-        const sizeMb = imageAttached?.size
-          ? (imageAttached.size / 1024 / 1024).toFixed(2)
-          : undefined;
-
-        // Vision captions for the bot's own attachments (populated by the
-        // captioning queued in the first pass, keyed by message id).
-        const botImagesCollection = messagesImagesCollection.get(
-          recentMessage.id,
-        );
-        const botImages: { caption?: string; url?: string }[] =
-          botImagesCollection?.size
-            ? [...botImagesCollection.values()].map((imageObject) => ({
-                caption: imageObject.caption,
-                ...(imageObject.url?.startsWith("http")
-                  ? { url: imageObject.url }
-                  : {}),
-              }))
-            : [];
-
-        // Uploader-provided description — for the bot's own generated
-        // images this is the generate_image prompt set at upload time.
-        const imageDescription = imageAttached
-          ? imageAttached.description ||
-            imageAttached.title ||
-            imageAttached.name.replace(/[_-]/g, " ")
-          : undefined;
-
-        const annotationAttachments: AttachmentPart[] = [];
-        if (botImages.length) {
-          botImages.forEach((botImage, captionIndex: number) => {
-            annotationAttachments.push({
-              kind: "image",
-              caption: botImage.caption,
-              ...(botImage.url ? { url: botImage.url } : {}),
-              ...(captionIndex === 0
-                ? { description: imageDescription, dimensions, sizeMb }
-                : {}),
-            });
-          });
-        } else if (imageAttached) {
-          annotationAttachments.push({
-            kind: "image",
-            caption: imageDescription,
-            dimensions,
-            sizeMb,
-            ...(imageAttached.url ? { url: imageAttached.url } : {}),
-          });
-        }
-
-        // The bot's own video/audio/file uploads (trim_video clips, audio
-        // remixes) — URL handles so follow-up edits can chain on them.
-        for (const attachment of recentMessage.attachments?.values() ?? []) {
-          if (attachment.contentType?.startsWith("image/")) continue;
-          const mediaKind = attachment.contentType?.startsWith("video/")
-            ? "video"
-            : attachment.contentType?.startsWith("audio/")
-              ? "audio"
-              : "file";
-          const mediaUrl = attachment.proxyURL || attachment.url;
-          annotationAttachments.push({
-            kind: mediaKind,
-            description: attachment.name || undefined,
-            ...(attachment.size
-              ? { sizeMb: (attachment.size / 1024 / 1024).toFixed(2) }
-              : {}),
-            ...(mediaUrl?.startsWith("http") ? { url: mediaUrl } : {}),
-          });
-        }
-
-        const annotationEmbeds = embedPartsOf(recentMessage);
-
-        const annotation = buildMessageAnnotation({
-          forId: recentMessage.id,
-          attachments: annotationAttachments,
-          embeds: annotationEmbeds,
-          reactions: reactionsPartOf(recentMessage),
-        });
-        if (annotation) {
-          // Platform-generated context, not user input — system role, same
-          // as Prism's own mid-conversation injections. Providers without
-          // mid-turn system support demote it on the wire (the
-          // <message-annotation> tag remains the signal), and it stays
-          // out of user-facing paths like memory extraction.
-          conversation.push({
-            role: "system",
-            content: annotation,
-          });
-        }
-      } else {
-        // ── User message → <discord-message> envelope ─────────────
-        const { repliedMessage, bodyParts, repliedParts, earlierReplies } =
-          collectedBodyParts[messageIndex]!;
-
-        let replyTo: ReplyToPart | undefined;
-        if (recentMessage.reference?.messageId) {
-          if (!repliedMessage) {
-            replyTo = {
-              id: recentMessage.reference.messageId,
-              deleted: true,
-            };
-          } else if (inContextMessageIds.has(repliedMessage.id)) {
-            // The quoted message is already in this window verbatim —
-            // reference it by id instead of duplicating its content.
-            replyTo = {
-              id: repliedMessage.id,
-              author: displayNameOf(repliedMessage),
-              authorId: repliedMessage.author?.id,
-              inContext: true,
-              contentWithheld: isMessageContentWithheld(repliedMessage),
-            };
-          } else {
-            // Reply image URLs are context, not part of the current
-            // message — captions are included, images not re-attached.
-            replyTo = {
-              ...quotedReplyOf(repliedMessage, repliedParts),
-              replyTo: earlierReplies,
-            };
-          }
-        }
-
-        // Every message carries its reactions: they show how the room took
-        // it (which joke landed, who was piled on). A bribe still counts
-        // only on the message he answers — the persona's bribe rule says so.
-        const envelopeContent = buildDiscordMessageEnvelope({
-          id: recentMessage.id,
-          author: displayNameOf(recentMessage) || user.username,
-          authorUsername: user.username,
-          authorId: user.id,
-          time: toIsoTime(recentMessage.createdTimestamp),
-          sequence: { index: userMessageXofY, total: sequentialUserMessages },
-          edited: !!recentMessage.editedTimestamp,
-          contentWithheld: isMessageContentWithheld(recentMessage),
-          replyTo,
-          content: recentMessage.content || undefined,
-          transcription: bodyParts.transcription,
-          attachments: bodyParts.attachments,
-          sticker: bodyParts.sticker,
-          reactions: reactionsPartOf(recentMessage),
-        });
-
-        const msgEntry: ChatMessage = {
-          role: "user",
-          name: DiscordUtilityService.getUsernameNoSpaces(recentMessage),
-          content: envelopeContent,
-        };
-        // Attach image URLs to this specific message for multimodal vision
-        if (bodyParts.messageImageUrls.length > 0) {
-          msgEntry.images = bodyParts.messageImageUrls;
-        }
-        conversation.push(msgEntry);
-      }
-    }
-    options.timings?.record(
-      "envelopes",
-      performance.now() - envelopesStartedAt,
-    );
+    await addConversationTurns(extraction, pending.messages, repliesMap);
+    timings?.record("envelopes", performance.now() - envelopesStartedAt);
   }
 
   // Clean up collections
-  userMentionsCollection = userMentionsCollection.filter(
+  const { memberMentionsCollection } = content;
+  content.userMentionsCollection = content.userMentionsCollection.filter(
     (user: User) => !memberMentionsCollection.has(user.id),
   );
-  memberMentionsCollection.delete(client.user!.id);
-
-  return {
-    conversation,
-    memberMentionsCollection,
-    messagesEmojisCollection,
-    messagesImagesCollection,
-    messagesTranscriptionsCollection,
-    participantsAvatarsCollection,
-    participantsCollection,
-    participantsMembersCollection,
-    participantsUsersCollection,
-    representedMessageIds,
-    userMentionsCollection,
-  };
-}
-
-/** Display name of a message's author: server nickname > global name > username. */
-/** A message's embeds as envelope parts (title, text, fields, footer). */
-export function embedPartsOf(message: Message): EmbedPart[] {
-  return (message.embeds ?? []).map((embed: import("discord.js").Embed) => ({
-    title: embed.title || undefined,
-    description: embed.description || undefined,
-    url: embed.url || undefined,
-    fields: embed.fields?.length
-      ? embed.fields.map(
-          (field: { name: string; value: string }) =>
-            `${field.name}: ${field.value}`,
-        )
-      : undefined,
-    footer: embed.footer?.text || undefined,
-  }));
-}
-
-/** A replied-to message quoted in full (its images as captions only). */
-export function quotedReplyOf(
-  message: Message,
-  parts:
-    | Pick<
-        Awaited<ReturnType<typeof collectMessageBodyParts>>,
-        "transcription" | "attachments" | "sticker"
-      >
-    | undefined,
-): ReplyToPart {
-  return {
-    id: message.id,
-    author: displayNameOf(message),
-    authorId: message.author?.id,
-    time: toIsoTime(message.createdTimestamp),
-    contentWithheld: isMessageContentWithheld(message),
-    content: message.content || undefined,
-    transcription: parts?.transcription,
-    attachments: parts?.attachments,
-    sticker: parts?.sticker,
-    reactions: reactionsPartOf(message),
-  };
-}
-
-export function displayNameOf(message: Message): string | undefined {
-  return (
-    message.member?.displayName ||
-    message.author?.globalName ||
-    message.author?.username ||
-    undefined
-  );
-}
-
-/** Reactions on a message as a ReactionsPart, or undefined when there are none. */
-export function reactionsPartOf(message: Message): ReactionsPart | undefined {
-  if (!message.reactions?.cache?.size) return undefined;
-  return {
-    count: message.reactions.cache.size,
-    list: utilities.formatReactions(message.reactions.cache, "inline"),
-  };
-}
-
-/**
- * Collect the structured body parts of a message — voice transcription,
- * image attachments, and sticker — from the pre-computed per-message
- * collections. A picture that has no caption still gets its line, by
- * name and link. Also returns the raw image URLs so the caller can
- * attach them to the ChatMessage for multimodal vision.
- */
-export async function collectMessageBodyParts(
-  message: Message,
-  messagesTranscriptionsCollection: DiscordCollection<
-    string,
-    DiscordCollection<string, { transcription: string }>
-  >,
-  messagesImagesCollection: DiscordCollection<
-    string,
-    DiscordCollection<string, MessagePicture>
-  >,
-  localMongo: import("mongodb").MongoClient,
-): Promise<{
-  transcription?: string;
-  attachments: AttachmentPart[];
-  sticker?: StickerPart;
-  messageImageUrls: string[];
-}> {
-  const transcriptionsCollection = messagesTranscriptionsCollection.get(
-    message.id,
-  );
-  const transcription = transcriptionsCollection?.size
-    ? transcriptionsCollection.values().next().value?.transcription || undefined
-    : undefined;
-
-  const attachments: AttachmentPart[] = [];
-  const messageImageUrls: string[] = [];
-  const pictures = allPicturesOf(
-    message,
-    messagesImagesCollection.get(message.id),
-  );
-  for (const { url, caption, name, outcome } of pictures) {
-    attachments.push({
-      kind: "image",
-      ...(caption ? { caption } : { description: name }),
-      // http(s) only — data: URIs are pixels-only context, no text handle
-      ...(url?.startsWith("http") ? { url } : {}),
-    });
-    if (canBeShown({ outcome })) messageImageUrls.push(url);
-  }
-
-  // Video/audio/file attachments get envelope parts with URL handles so
-  // the model can reach them with tools (trim_video, remix_audio, read_url
-  // for text files, …) — without this, non-image media is invisible in the
-  // transcript. Images are covered above;
-  // voice messages keep their <transcription> for content, the audio part
-  // adds the handle.
-  for (const attachment of message.attachments?.values() ?? []) {
-    if (attachment.contentType?.startsWith("image/")) continue;
-    const mediaKind = attachment.contentType?.startsWith("video/")
-      ? "video"
-      : attachment.contentType?.startsWith("audio/")
-        ? "audio"
-        : "file";
-    const mediaUrl = attachment.proxyURL || attachment.url;
-    attachments.push({
-      kind: mediaKind,
-      description: attachment.name || undefined,
-      ...(attachment.size
-        ? { sizeMb: (attachment.size / 1024 / 1024).toFixed(2) }
-        : {}),
-      ...(mediaUrl?.startsWith("http") ? { url: mediaUrl } : {}),
-    });
-  }
-
-  const sticker = await collectStickerPart(message, localMongo);
-  return { transcription, attachments, sticker, messageImageUrls };
+  memberMentionsCollection.delete(extraction.botId);
+  return content;
 }

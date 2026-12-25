@@ -42,7 +42,7 @@ import {
   displayNameOf,
   embedPartsOf,
   quotedReplyOf,
-} from "#root/services/discord/ConversationExtractor.ts";
+} from "#root/services/discord/MessageBodyParts.ts";
 import CensorService from "#root/services/CensorService.ts";
 import { withLentContent } from "#root/services/discord/LentMessages.ts";
 import { firstPictureOf } from "#root/services/discord/ReplyChainImages.ts";

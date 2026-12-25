@@ -95,9 +95,9 @@ vi.mock("../../formatters/LogFormatter", () => ({
 }));
 vi.mock("../discord/ConversationExtractor", () => ({
   extractContentFromMessages: vi.fn(),
-  displayNameOf: vi.fn(),
   prefetchMessageCaptions: vi.fn(),
 }));
+vi.mock("../discord/MessageBodyParts", () => ({ displayNameOf: vi.fn() }));
 vi.mock("../discord/PromptBuilder", () => ({
   buildAndGenerateReply: vi.fn(),
   prefetchRepliedImageCaption: vi.fn(),
