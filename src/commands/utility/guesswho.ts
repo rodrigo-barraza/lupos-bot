@@ -4,16 +4,16 @@ import type {
   Guild,
   SlashCommandIntegerOption,
 } from "discord.js";
-import type { Document } from "mongodb";
 import {
   getMongoDb,
   addTimePeriodOptions,
   resolvePeriod,
   shuffleArray,
 } from "./commandUtils.ts";
-import { EXCLUDE_SOFT_DELETED } from "#root/constants.ts";
 import { computeVisibleChannels } from "#root/services/discord/ChannelVisibility.ts";
 import { clipped } from "#root/services/discord/ReplyChunks.ts";
+import { pickDecoys, pickMessage } from "./guesswho/archive.ts";
+import type { Decoy, RoundSearch } from "./guesswho/archive.ts";
 import { playRound } from "./guesswhoRound.ts";
 import type { GuessOption } from "./guesswhoRound.ts";
 
@@ -21,6 +21,53 @@ import type { GuessOption } from "./guesswhoRound.ts";
 function publicChannelIds(guild: Guild): string[] {
   const { channelIds, threadIds } = computeVisibleChannels(guild, null);
   return [...channelIds, ...threadIds];
+}
+
+/** Everyone's name in the server; the archived username for who has left. */
+async function readDisplayNames(
+  guild: Guild,
+  author: { id: string; username: string },
+  decoyUsers: Decoy[],
+): Promise<Map<string, string>> {
+  const allUserIds = [author.id, ...decoyUsers.map((u) => String(u._id))];
+  const memberPromises = allUserIds.map(async (userId: string) => {
+    try {
+      const member = await guild.members.fetch(userId);
+      return { userId, displayName: member.displayName };
+    } catch {
+      const user =
+        userId === author.id
+          ? { username: author.username }
+          : decoyUsers.find((u) => u._id === userId);
+      return { userId, displayName: user?.username ?? userId };
+    }
+  });
+
+  const memberData = await Promise.all(memberPromises);
+  return new Map(memberData.map((m) => [m.userId, m.displayName]));
+}
+
+/** The names to choose from, shuffled: the author's and the decoys'. */
+async function buildOptions(
+  guild: Guild,
+  author: { id: string; username: string },
+  decoyUsers: Decoy[],
+): Promise<GuessOption[]> {
+  const userDisplayNames = await readDisplayNames(guild, author, decoyUsers);
+  const allOptions: GuessOption[] = [
+    {
+      userId: author.id,
+      displayName: userDisplayNames.get(author.id) ?? "Unknown",
+      isCorrect: true,
+    },
+    ...decoyUsers.map((u) => ({
+      userId: String(u._id),
+      displayName: userDisplayNames.get(String(u._id)) ?? "",
+      isCorrect: false,
+    })),
+  ];
+  shuffleArray(allOptions);
+  return allOptions;
 }
 
 export default {
@@ -58,91 +105,17 @@ export default {
 
     const { unixStartDate, label: periodLabel } = resolvePeriod(interaction);
 
-    const invokerId = interaction.user.id;
-
-    const match: Record<string, unknown> = {
-      ...EXCLUDE_SOFT_DELETED,
-      createdTimestamp: { $gte: unixStartDate },
+    const search: RoundSearch = {
+      messages: messagesCollection,
       guildId: interaction.guildId,
       channelId,
-      "author.bot": { $ne: true },
-      "author.id": { $ne: invokerId },
-      content: {
-        $exists: true,
-        $ne: "",
-        $not: { $regex: "^[!./]" },
-      },
-      $expr: {
-        $gte: [{ $strLenCP: "$content" }, minLength],
-      },
+      unixStartDate,
+      nowTimestamp: Date.now(),
+      invokerId: interaction.user.id,
     };
 
-    let chosenMessage: Document | null = null;
-    const nowTimestamp = Date.now();
-    const maximumAttempts = 15;
-
-    // Try to find a message using the fast random timestamp method
-    for (let attemptIndex = 0; attemptIndex < maximumAttempts; attemptIndex++) {
-      const randomTimestamp =
-        unixStartDate +
-        Math.floor(Math.random() * (nowTimestamp - unixStartDate));
-
-      // Query a batch of messages after the random timestamp
-      let messageBatch = await messagesCollection
-        .find({
-          ...EXCLUDE_SOFT_DELETED,
-          guildId: interaction.guildId,
-          channelId,
-          createdTimestamp: { $gte: randomTimestamp },
-        })
-        .sort({ createdTimestamp: 1 })
-        .limit(100)
-        .toArray();
-
-      // If batch is empty, try looking before the random timestamp
-      if (messageBatch.length === 0) {
-        messageBatch = await messagesCollection
-          .find({
-            ...EXCLUDE_SOFT_DELETED,
-            guildId: interaction.guildId,
-            channelId,
-            createdTimestamp: { $lte: randomTimestamp, $gte: unixStartDate },
-          })
-          .sort({ createdTimestamp: -1 })
-          .limit(100)
-          .toArray();
-      }
-
-      // Filter the batch in-memory for our game requirements
-      const validMessages = messageBatch.filter((messageDocument: Document) => {
-        if (messageDocument.author?.bot === true) return false;
-        if (messageDocument.author?.id === invokerId) return false;
-        if (!messageDocument.content || messageDocument.content === "")
-          return false;
-        if (/^[!./]/.test(messageDocument.content)) return false;
-        if (messageDocument.content.length < minLength) return false;
-        return true;
-      });
-
-      if (validMessages.length > 0) {
-        // Pick a random message from the valid messages in this batch
-        const randomIndex = Math.floor(Math.random() * validMessages.length);
-        chosenMessage = validMessages[randomIndex];
-        break;
-      }
-    }
-
-    // Fallback to slow aggregation only if the extremely fast method yields nothing
-    if (!chosenMessage) {
-      const fallbackMessages = await messagesCollection
-        .aggregate([{ $match: match }, { $sample: { size: 1 } }])
-        .toArray();
-      if (fallbackMessages.length > 0) {
-        chosenMessage = fallbackMessages[0];
-      }
-    }
-
-    if (!chosenMessage) {
+    const message = await pickMessage(search, minLength);
+    if (!message) {
       await interaction.editReply({
         content:
           "No suitable messages found in the specified time period. Try adjusting your parameters!",
@@ -150,106 +123,15 @@ export default {
       return;
     }
 
-    const message = chosenMessage;
-    const correctUserId = message.author.id;
-    const correctUsername = message.author.username;
-
     // Create message link
     const messageLink = `https://discord.com/channels/${message.guildId}/${message.channelId}/${message.id}`;
 
-    // Get 7 other random users from the same time period as decoys
-    const uniqueDecoys = new Map<
-      string,
-      { _id: string; username: string; defaultAvatarURL: string }
-    >();
-
-    // Try to find decoy users using fast random timestamp queries
-    for (
-      let attemptIndex = 0;
-      attemptIndex < maximumAttempts && uniqueDecoys.size < 7;
-      attemptIndex++
-    ) {
-      const randomTimestamp =
-        unixStartDate +
-        Math.floor(Math.random() * (nowTimestamp - unixStartDate));
-
-      let decoyMessageBatch = await messagesCollection
-        .find({
-          ...EXCLUDE_SOFT_DELETED,
-          guildId: interaction.guildId,
-          channelId,
-          createdTimestamp: { $gte: randomTimestamp },
-        })
-        .sort({ createdTimestamp: 1 })
-        .limit(100)
-        .toArray();
-
-      if (decoyMessageBatch.length === 0) {
-        decoyMessageBatch = await messagesCollection
-          .find({
-            ...EXCLUDE_SOFT_DELETED,
-            guildId: interaction.guildId,
-            channelId,
-            createdTimestamp: { $lte: randomTimestamp, $gte: unixStartDate },
-          })
-          .sort({ createdTimestamp: -1 })
-          .limit(100)
-          .toArray();
-      }
-
-      for (const messageDocument of decoyMessageBatch) {
-        const author = messageDocument.author;
-        if (!author || author.bot === true) continue;
-
-        const authorId = String(author.id);
-        if (authorId === correctUserId || authorId === invokerId) continue;
-
-        uniqueDecoys.set(authorId, {
-          _id: authorId,
-          username: author.username,
-          defaultAvatarURL: author.defaultAvatarURL || author.avatar || "",
-        });
-
-        if (uniqueDecoys.size === 7) {
-          break;
-        }
-      }
-    }
-
-    // If we still don't have 7 decoys, fetch from recent messages in the guild (very fast index scan)
-    if (uniqueDecoys.size < 7) {
-      const recentMessages = await messagesCollection
-        .find({
-          ...EXCLUDE_SOFT_DELETED,
-          guildId: interaction.guildId,
-          channelId: { $in: publicChannels },
-        })
-        .sort({ createdTimestamp: -1 })
-        .limit(200)
-        .toArray();
-
-      for (const messageDocument of recentMessages) {
-        const author = messageDocument.author;
-        if (!author || author.bot === true) continue;
-
-        const authorId = String(author.id);
-        if (authorId === correctUserId || authorId === invokerId) continue;
-
-        uniqueDecoys.set(authorId, {
-          _id: authorId,
-          username: author.username,
-          defaultAvatarURL: author.defaultAvatarURL || author.avatar || "",
-        });
-
-        if (uniqueDecoys.size === 7) {
-          break;
-        }
-      }
-    }
-
-    const decoyUsers = Array.from(uniqueDecoys.values());
-
-    if (decoyUsers.length < 7) {
+    const decoyUsers = await pickDecoys(
+      search,
+      message.author.id,
+      publicChannels,
+    );
+    if (!decoyUsers) {
       await interaction.editReply({
         content:
           "Not enough active users found for a proper game. Try a longer time period!",
@@ -257,50 +139,11 @@ export default {
       return;
     }
 
-    // Fetch guild members to get display names
-    const allUserIds = [
-      correctUserId,
-      ...decoyUsers.map((u: Document) => String(u._id)),
-    ];
-    const memberPromises = allUserIds.map(async (userId: string) => {
-      try {
-        const member = await interaction.guild!.members.fetch(userId);
-        return { userId, displayName: member.displayName };
-      } catch {
-        const user =
-          userId === correctUserId
-            ? { username: correctUsername }
-            : decoyUsers.find((u: Record<string, unknown>) => u._id === userId);
-        return {
-          userId,
-          displayName:
-            (user as Record<string, string> | undefined)?.username ?? userId,
-        };
-      }
-    });
-
-    const memberData = await Promise.all(memberPromises);
-    const userDisplayNames = new Map(
-      memberData.map((m: { userId: string; displayName: string }) => [
-        m.userId,
-        m.displayName,
-      ]),
+    const allOptions = await buildOptions(
+      interaction.guild!,
+      message.author,
+      decoyUsers,
     );
-
-    // Create array of all options and shuffle
-    const allOptions: GuessOption[] = [
-      {
-        userId: correctUserId,
-        displayName: userDisplayNames.get(correctUserId) ?? "Unknown",
-        isCorrect: true,
-      },
-      ...decoyUsers.map((u: Document) => ({
-        userId: String(u._id),
-        displayName: userDisplayNames.get(String(u._id)) ?? "",
-        isCorrect: false,
-      })),
-    ];
-    shuffleArray(allOptions);
 
     // Truncate message if too long
     const displayContent = clipped(message.content, 500);
