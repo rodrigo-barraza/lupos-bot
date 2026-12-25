@@ -23,9 +23,11 @@ vi.mock("#root/services/DiscordUtilityService.ts", () => ({
     getDisplayName: vi.fn().mockResolvedValue("Someone"),
   },
 }));
-vi.mock("#root/services/discord/ConversationExtractor.ts", () => ({
+vi.mock("#root/services/discord/MessageBodyParts.ts", () => ({
   displayNameOf: (message: { author?: { username?: string } }) =>
     message.author?.username,
+}));
+vi.mock("#root/services/discord/ConversationExtractor.ts", () => ({
   extractEmojisFromAllMessage: vi.fn().mockResolvedValue(new Map()),
   splitEmojiNameAndId: vi.fn(),
 }));

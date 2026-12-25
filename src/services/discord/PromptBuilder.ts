@@ -53,10 +53,10 @@ import {
   rulesFromToolResults,
 } from "#root/services/discord/ImageRules.ts";
 import {
-  displayNameOf,
   extractEmojisFromAllMessage,
   splitEmojiNameAndId,
 } from "#root/services/discord/ConversationExtractor.ts";
+import { displayNameOf } from "#root/services/discord/MessageBodyParts.ts";
 import {
   buildRespondToDirective,
   conversationHasWithheldContent,
