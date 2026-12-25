@@ -289,6 +289,44 @@ describe("an archived message Discord no longer has", () => {
   });
 });
 
+describe("a checkpoint that cannot be written", () => {
+  const checkpointsOf = ({ mongo }: ReturnType<typeof fakeArchive>) =>
+    mongo.db("lupos").collection("MessageScrapeCheckpoints");
+  const refuse = async () => {
+    throw new Error("simulated Mongo failure");
+  };
+  const history = () => [5, 4, 3, 2, 1].map((seconds) => message(seconds));
+
+  it("loses none of the pages read, and is counted once", async () => {
+    const { archive, scrape, savedIds } = serverWith(
+      channelOf("one", "chat", history()),
+    );
+    vi.mocked(checkpointsOf(archive).updateOne).mockImplementationOnce(refuse);
+    expect(await scrape()).toMatchObject({
+      channelsProcessed: 1,
+      totalMessagesSaved: 4,
+      totalErrors: 1,
+      retryableErrors: 1,
+    });
+    expect(savedIds()).toEqual(["2", "3", "4", "5"]);
+    expect(archive.docs("MessageScrapeCheckpoints")).toEqual([]);
+  });
+
+  it("does not end the scrape of the other channels", async () => {
+    const { archive, scrape, savedIds } = serverWith(
+      channelOf("one", "chat", []),
+      channelOf("two", "chat", history()),
+    );
+    vi.mocked(checkpointsOf(archive).updateOne).mockImplementationOnce(refuse);
+    expect(await scrape({ concurrencyLimit: 1 })).toMatchObject({
+      channelsProcessed: 2,
+      totalMessagesSaved: 5,
+      totalErrors: 1,
+    });
+    expect(savedIds()).toEqual(["1", "2", "3", "4", "5"]);
+  });
+});
+
 describe("purgeDeletedMessagesForUsers", () => {
   const stored = (id: string, channelId: string, authorId = OWNER) => ({
     id,

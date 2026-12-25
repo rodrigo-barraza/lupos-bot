@@ -40,7 +40,11 @@ const CLEANUP_USER_IDS = [
 ];
 
 /** Result of saving one page, with its date for the progress log */
-type BulkSaveResult = PageResult & { _lastDate: string };
+type BulkSaveResult = PageResult & {
+  _lastDate: string;
+  /** Whether the save, or its checkpoint, broke: the scan reads no further. */
+  brokeOff: boolean;
+};
 
 /** What the scans of one run over a server share, and count together. */
 export interface ScrapeRun {
@@ -91,7 +95,14 @@ interface ChannelScan {
 /** What a page counts as that could not be read, or whose save broke. */
 function lostPage(error: unknown): BulkSaveResult {
   const retryable = isAccessRefused(error) ? 0 : 1;
-  return { saved: 0, duplicates: 0, errors: 1, retryable, _lastDate: "" };
+  return {
+    saved: 0,
+    duplicates: 0,
+    errors: 1,
+    retryable,
+    _lastDate: "",
+    brokeOff: true,
+  };
 }
 
 function countBatch(
@@ -154,41 +165,64 @@ function notePage(
   }
 }
 
-/** Save a page, then persist the checkpoint for crash recovery. */
+/** Persist how far the scan has come, for crash recovery. */
+async function saveCheckpoint(
+  run: ScrapeRun,
+  { channel, lastId }: ChannelScan,
+  batchDate: Date | undefined,
+): Promise<void> {
+  await run.checkpointCollection.updateOne(
+    { guildId: run.guildId, channelId: channel.id },
+    {
+      $set: {
+        version: CHECKPOINT_VERSION,
+        completed: false,
+        lastMessageId: lastId,
+        lastMessageDate: batchDate,
+        channelName: channel.name,
+        updatedAt: new Date(),
+      },
+    },
+    { upsert: true },
+  );
+}
+
+/**
+ * Save a page and its checkpoint. Never rejects, for nobody waits on it
+ * while the next page is fetched: what broke is in the counts.
+ */
 async function writePage(
   run: ScrapeRun,
   scan: ChannelScan,
   messageBatch: Message[],
   batchDate: Date | undefined,
 ): Promise<BulkSaveResult> {
-  const { channel } = scan;
-  const result = await saveHistoryPage(messageBatch, {
-    mongo: run.mongo,
-    collectionName: run.collectionName,
-    forceUpdate: run.forceUpdate,
-    liveWrites: scan.live,
-  });
-  scan.lostMessages ||= result.errors > 0;
-
-  if (run.autoResume && scan.lastId && !scan.lostMessages) {
-    await run.checkpointCollection.updateOne(
-      { guildId: run.guildId, channelId: channel.id },
-      {
-        $set: {
-          version: CHECKPOINT_VERSION,
-          completed: false,
-          lastMessageId: scan.lastId,
-          lastMessageDate: batchDate,
-          channelName: channel.name,
-          updatedAt: new Date(),
-        },
-      },
-      { upsert: true },
+  const _lastDate = batchDate?.toISOString().split("T")[0] ?? "unknown";
+  let result: PageResult = { saved: 0, duplicates: 0, errors: 0, retryable: 0 };
+  try {
+    result = await saveHistoryPage(messageBatch, {
+      mongo: run.mongo,
+      collectionName: run.collectionName,
+      forceUpdate: run.forceUpdate,
+      liveWrites: scan.live,
+    });
+    scan.lostMessages ||= result.errors > 0;
+    if (run.autoResume && scan.lastId && !scan.lostMessages) {
+      await saveCheckpoint(run, scan, batchDate);
+    }
+    return { ...result, _lastDate, brokeOff: false };
+  } catch (writeError: unknown) {
+    console.error(
+      `  [ERROR] Batch write failed for #${scan.channel.name}: ${errorMessage(writeError)}`,
     );
+    return {
+      ...result,
+      errors: result.errors + 1,
+      retryable: result.retryable + 1,
+      _lastDate,
+      brokeOff: true,
+    };
   }
-
-  const _lastDate = batchDate?.toISOString().split("T")[0];
-  return { ...result, _lastDate: _lastDate ?? "unknown" };
 }
 
 /** Read the next page and start to write it. Returns whether more follow. */
@@ -205,9 +239,12 @@ async function readPage(run: ScrapeRun, scan: ChannelScan): Promise<boolean> {
   const messages = await channel.messages.fetch(fetchOptions);
 
   // Wait for previous batch's write to complete before accumulating stats
+  let hasMoreMessages = true;
   if (scan.pendingWrite) {
-    countBatch(run, scan, await scan.pendingWrite);
+    const result = await scan.pendingWrite;
     scan.pendingWrite = null;
+    countBatch(run, scan, result);
+    if (result.brokeOff) hasMoreMessages = false;
   }
 
   if (!messages || messages.size === 0) {
@@ -216,7 +253,6 @@ async function readPage(run: ScrapeRun, scan: ChannelScan): Promise<boolean> {
   }
   notePage(scan, messages);
 
-  let hasMoreMessages = true;
   const lastMessageDate = messages.last()?.createdAt;
 
   // Check date limit
@@ -263,16 +299,7 @@ async function readHistory(run: ScrapeRun, scan: ChannelScan): Promise<void> {
   }
 
   // Drain the final pipelined write
-  if (scan.pendingWrite) {
-    try {
-      countBatch(run, scan, await scan.pendingWrite);
-    } catch (writeError: unknown) {
-      console.error(
-        `  [ERROR] Final batch write failed for #${channel.name}: ${errorMessage(writeError)}`,
-      );
-      countBatch(run, scan, lostPage(writeError));
-    }
-  }
+  if (scan.pendingWrite) countBatch(run, scan, await scan.pendingWrite);
 }
 
 /** The part of the scanned window whose messages must all have been met. */
@@ -372,23 +399,31 @@ async function cleanUpOrphans(
   }
 }
 
-/** Mark channel as completed so future runs skip it */
-async function markCompleted(
-  { checkpointCollection, guildId }: ScrapeRun,
-  channel: TextChannel,
-): Promise<void> {
-  await checkpointCollection.updateOne(
-    { guildId, channelId: channel.id },
-    {
-      $set: {
-        version: CHECKPOINT_VERSION,
-        completed: true,
-        channelName: channel.name,
-        updatedAt: new Date(),
+/**
+ * Mark channel as completed so future runs skip it. Unmarked, the next run
+ * reads it again: no reason to end the scans of the other channels.
+ */
+async function markCompleted(run: ScrapeRun, scan: ChannelScan): Promise<void> {
+  const { channel } = scan;
+  try {
+    await run.checkpointCollection.updateOne(
+      { guildId: run.guildId, channelId: channel.id },
+      {
+        $set: {
+          version: CHECKPOINT_VERSION,
+          completed: true,
+          channelName: channel.name,
+          updatedAt: new Date(),
+        },
       },
-    },
-    { upsert: true },
-  );
+      { upsert: true },
+    );
+  } catch (markError: unknown) {
+    console.error(
+      `  [ERROR] #${channel.name} not marked completed: ${errorMessage(markError)}`,
+    );
+    countBatch(run, scan, lostPage(markError));
+  }
 }
 
 /** Scan one channel; what came of it is counted on `run`. */
@@ -424,7 +459,7 @@ export async function scanChannel(
 
   await readHistory(run, scan);
   await cleanUpOrphans(run, scan);
-  if (run.autoResume && !scan.lostMessages) await markCompleted(run, channel);
+  if (run.autoResume && !scan.lostMessages) await markCompleted(run, scan);
 
   run.channelsProcessed++;
   const duration = ((Date.now() - channelStartTime) / 1000).toFixed(2);
