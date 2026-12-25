@@ -12,7 +12,8 @@ import type { StyleOptions } from "../console.ts";
 
 const TIME = "7:05:09 AM - ";
 const RESET = "\x1b[0m";
-const LOCATION = /\n\x1b\[0m\x1b\[2m\x1b\[3m\x1b\[37m\((.*)\)\x1b\[0m( ?)/;
+const PLACE_START = `\n${RESET}\x1b[2m\x1b[3m\x1b[37m(`;
+const PLACE_END = `)${RESET}`;
 
 let printed: string[];
 
@@ -40,8 +41,12 @@ function sayHello(
 
 /** The line with the place it was logged from cut out, and that place. */
 function split(line: string) {
-  const place = LOCATION.exec(line)?.[1];
-  return { text: line.replace(LOCATION, "<place>"), place };
+  const start = line.indexOf(PLACE_START);
+  const end = line.indexOf(PLACE_END, start);
+  return {
+    text: `${line.slice(0, start)}<place>${line.slice(end + PLACE_END.length)}`,
+    place: line.slice(start + PLACE_START.length, end),
+  };
 }
 
 describe("consoleLog", () => {
@@ -96,9 +101,9 @@ describe("consoleLog", () => {
 
   it("a caller without a name is its own place", () => {
     (() => consoleLog("=", "hello"))();
-    expect(printed[0]).toMatch(
-      /m=\S*console\.test\.ts:\d+:\d+\nhello\x1b\[0m \n.*\(undefined\)/,
-    );
+    const { text, place } = split(printed[0]);
+    expect(text).toMatch(/=\S*console\.test\.ts:\d+:\d+\nhello/);
+    expect(place).toBe("undefined");
   });
 
   it("'>!' is red, and other symbols carry no style and no caller", () => {
