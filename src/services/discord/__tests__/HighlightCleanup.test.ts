@@ -196,9 +196,11 @@ it("reads a message that Lupos himself reacted to", async () => {
   const general = { ...place, type: ChannelType.GuildText };
   const count_details = { normal: 6, burst: 0 };
   const fire = { emoji: { id: null, name: "🔥" }, count: 6, count_details };
+  const custom = { ...fire, emoji: { id: "55", name: "pepe" }, count: 2 };
   const lupos = { id: BOT_ID, username: "lupos", bot: true };
   const answers: Record<string, unknown> = {
     [Routes.user()]: lupos,
+    [Routes.currentApplication()]: { id: BOT_ID, name: "lupos" },
     [Routes.user(BOT_ID)]: lupos,
     [Routes.guild(GUILD_ID)]: { id: GUILD_ID, name: "Test Guild", roles },
     [Routes.guildChannels(GUILD_ID)]: [general],
@@ -219,12 +221,18 @@ it("reads a message that Lupos himself reacted to", async () => {
         message_id: "77",
         channel_id: PUBLIC_ID,
       },
-      reactions: [{ ...fire, burst_colors: [], me: true, me_burst: false }],
+      reactions: [
+        { ...fire, burst_colors: [], me: true, me_burst: false },
+        { ...custom, burst_colors: [], me: false, me_burst: false },
+      ],
     },
     [Routes.channelMessageReaction(PUBLIC_ID, "4", encodeURIComponent("🔥"))]: [
       ...people(5).map(String),
       BOT_ID,
     ].map((id) => ({ id, username: id })),
+    [Routes.channelMessageReaction(PUBLIC_ID, "4", "pepe%3A55")]: people(2).map(
+      (id) => ({ id: String(id), username: String(id) }),
+    ),
   };
   const real = new Client({ intents: [] });
   vi.spyOn(real.rest, "get").mockImplementation(async (route) => {
@@ -237,7 +245,7 @@ it("reads a message that Lupos himself reacted to", async () => {
   expect(await cleanHighlights(real, { apply: true, refresh })).toEqual(
     toRedraw("deleted"),
   );
-  expect(reactionsOf(edited()[0])).toBe("🔥 5\n5 people reacted");
+  expect(reactionsOf(edited()[0])).toBe("🔥 5  <:pepe:55> 2\n5 people reacted");
 
   // Closed while the script runs, which no event tells it.
   const deny = String(ViewChannel);

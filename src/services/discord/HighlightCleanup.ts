@@ -6,8 +6,9 @@
 // every message shown or quoted. Behind src/scripts/clean-old-highlights.ts.
 // ============================================================
 
-import { Routes } from "discord.js";
+import { ClientApplication, Routes } from "discord.js";
 import type {
+  APIApplication,
   APIUser,
   Client,
   ClientUser,
@@ -54,9 +55,10 @@ export interface MaintenanceOptions {
 }
 
 /**
- * Loads what a client that only sends requests lacks: the channels, and
- * itself, without which it cannot read a message it reacted to. Hands back
- * how to load the channels again: no event tells it that one was closed.
+ * Loads what a client that only sends requests lacks: the channels; itself,
+ * without which it cannot read a message it reacted to; and its application,
+ * without which it cannot read a reaction with a custom emoji. Hands back how
+ * to load the channels again: no event tells it that one was closed.
  */
 export async function loadWithoutGateway(
   client: Client,
@@ -64,6 +66,12 @@ export async function loadWithoutGateway(
 ): Promise<MaintenanceOptions["refresh"]> {
   const { id } = (await client.rest.get(Routes.user())) as APIUser;
   client.user = (await client.users.fetch(id)) as ClientUser;
+  const application = await client.rest.get(Routes.currentApplication());
+  // discord.js makes one only at the gateway's READY: its type is private.
+  client.application = Reflect.construct(ClientApplication, [
+    client,
+    application as APIApplication,
+  ]) as ClientApplication;
   const guild = await client.guilds.fetch(guildId);
   const refresh = async () => {
     await Promise.all([guild.channels.fetch(), guild.roles.fetch()]);
