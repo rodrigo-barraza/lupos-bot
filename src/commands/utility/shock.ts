@@ -263,6 +263,139 @@ function isCriticalHit() {
   return Math.random() < 0.0625; // 6.25% chance
 }
 
+/** Those who spoke recently and whom the bot can time out, each once. */
+function findShockable(
+  recentMessages: Message[],
+  ownerId: string,
+  now: number,
+): GuildMember[] {
+  const shockable = new Map<string, GuildMember>();
+  for (const message of recentMessages) {
+    const member = message.member;
+    if (!member || message.author.bot || message.author.id === ownerId) {
+      continue;
+    }
+    const isTimedOut =
+      member.communicationDisabledUntil &&
+      member.communicationDisabledUntil.getTime() > now;
+    if (!isTimedOut && member.moderatable) {
+      shockable.set(message.author.id, member);
+    }
+  }
+  return Array.from(shockable.values());
+}
+
+/** One use of /shock: who was hit, with what, and who was around. */
+interface Attack {
+  interaction: ChatInputCommandInteraction;
+  recentMessages: Message[];
+  victim: GuildMember;
+  moveName: string;
+  moveData: (typeof newParalysisMoves)[keyof typeof newParalysisMoves];
+}
+
+/** Whom it strikes and with which move, both by chance. */
+function rollAttack(
+  interaction: ChatInputCommandInteraction,
+  recentMessages: Message[],
+  shockable: GuildMember[],
+): Attack {
+  const victim = shockable[Math.floor(Math.random() * shockable.length)];
+  const moveNames = Object.keys(newParalysisMoves);
+  const moveName = moveNames[Math.floor(Math.random() * moveNames.length)];
+  const moveData =
+    newParalysisMoves[moveName as keyof typeof newParalysisMoves];
+  return { interaction, recentMessages, victim, moveName, moveData };
+}
+
+/** A move that missed, Pokemon-style, and the gold dropped in the fumble. */
+async function fumble(attack: Attack): Promise<string> {
+  const { interaction, recentMessages, victim, moveName, moveData } = attack;
+  const missMessages = [
+    `**${interaction.user}** used **${moveName}** ${moveData.emoji}**!**\nBut it failed!`,
+    `**${interaction.user}** used **${moveName}** ${moveData.emoji}**!**\n**${interaction.user}**'s attack missed!`,
+    `**${interaction.user}** used **${moveName}** ${moveData.emoji}**!**\nBut **${victim.user}** avoided the attack!`,
+  ];
+  const missMessage =
+    missMessages[Math.floor(Math.random() * missMessages.length)];
+
+  // Fumble tax: a whiff still drops gold — scaled by the timeout the
+  // move would have dealt — scattered to bystanders. High-power,
+  // low-accuracy moves are a genuine gamble now.
+  const wouldBeSeconds = calculateTimeoutDuration(moveData.power, false) / 1000;
+  const fumbleDrop = computeShockMissDropGold(
+    wouldBeSeconds,
+    (await readPouch(interaction)) ?? 0,
+  );
+  const fumbled =
+    fumbleDrop > 0 &&
+    (await dropGold(interaction, recentMessages, fumbleDrop, "miss"));
+  return fumbled
+    ? `${missMessage}\n💸 In the fumble, **${interaction.user}** dropped **${formatGold(fumbleDrop)}**... ${fumbled}`
+    : missMessage;
+}
+
+/**
+ * What hurting oneself costs, in one punchline line on the existing
+ * message: no buttons, no interruption.
+ */
+async function backfire(
+  { interaction, recentMessages }: Attack,
+  timeoutSeconds: number,
+): Promise<string> {
+  const pouch = await readPouch(interaction);
+  const dropAmount = computeShockDropGold(timeoutSeconds, pouch ?? 0);
+  if (dropAmount > 0) {
+    const dropped = await dropGold(
+      interaction,
+      recentMessages,
+      dropAmount,
+      "self",
+    );
+    return dropped
+      ? `💰 **${interaction.user}** dropped **${formatGold(dropAmount)}** in the chaos... ${dropped}`
+      : "";
+  }
+  return pouch !== null
+    ? `💰 **${interaction.user}** fumbled for gold to drop... but their pouch is empty!`
+    : "";
+}
+
+/** `recorded`: whether the shock, and what a critical hit pays, was saved. */
+async function describeShock(
+  attack: Attack,
+  { timeoutSeconds, isCrit }: Shock,
+  recorded: boolean,
+): Promise<string> {
+  const { interaction, victim, moveName, moveData } = attack;
+  const opening =
+    `**${interaction.user}** used **${moveName}** ${moveData.emoji}**!**\n` +
+    (isCrit ? `A critical hit!\n` : "");
+  const duration = `${timeoutSeconds} second${timeoutSeconds !== 1 ? "s" : ""}`;
+
+  // A self-shock reads like confusion self-damage
+  if (victim.user.id === interaction.user.id) {
+    return (
+      opening +
+      `**${interaction.user}** is confused**!**\n` +
+      `It hurt itself in its confusion**!**\n` +
+      `**${interaction.user}** is paralyzed**!** It can't move for the next ${duration}**!**\n\n` +
+      (await backfire(attack, timeoutSeconds))
+    );
+  }
+  const bounty =
+    isCrit && recorded
+      ? `🪙 Critical bounty: **+${SHOCK_CRIT_BONUS_GOLD}g** for ${interaction.user} · **+${SHOCK_CRIT_CONSOLATION_GOLD}g** insurance payout for ${victim.user}!`
+      : "";
+  return (
+    opening +
+    `Enemy **${victim.user}** is paralyzed**!** It may not attack**!**\n` +
+    `The wild **${victim.user}** is paralyzed**!**\n` +
+    `It can't move for the next ${duration}**!**\n\n` +
+    bounty
+  );
+}
+
 export default {
   data: new SlashCommandBuilder()
     .setName("shock")
@@ -274,7 +407,6 @@ export default {
 
   async execute(interaction: ChatInputCommandInteraction) {
     const guild = interaction.guild!;
-    const userId = interaction.user.id;
     const now = Date.now();
 
     const missed = (error: unknown): never => {
@@ -290,119 +422,32 @@ export default {
       });
     }
 
-    // Fetch last 25 messages from the channel
     const messages = await interaction.channel.messages
       .fetch({ limit: 25 })
       .catch(missed);
+    const recentMessages = Array.from(messages.values());
 
-    // Get unique users from messages (exclude bots)
-    const uniqueUsers = new Map<string, GuildMember>();
-
-    for (const message of messages.values()) {
-      const member = message.member;
-
-      // Skip if:
-      // - No member object
-      // - User is a bot
-      // - User is the guild owner
-      // - User is already timed out
-      if (
-        !member ||
-        message.author.bot ||
-        message.author.id === guild.ownerId
-      ) {
-        continue;
-      }
-
-      // Skip if user is already timed out
-      if (
-        member.communicationDisabledUntil &&
-        member.communicationDisabledUntil.getTime() > now
-      ) {
-        continue;
-      }
-
-      // Check if member can be timed out by the bot
-      if (member.moderatable) {
-        uniqueUsers.set(message.author.id, member);
-      }
-    }
-
-    if (uniqueUsers.size === 0) {
+    const shockable = findShockable(recentMessages, guild.ownerId, now);
+    if (shockable.length === 0) {
       giveBackCooldown(interaction);
       return interaction.editReply({
         content: "⚡ No eligible users found in the last 25 messages to shock!",
       });
     }
 
-    // Pick a random user
-    const usersArray = Array.from(uniqueUsers.values());
-    const randomMember =
-      usersArray[Math.floor(Math.random() * usersArray.length)];
-
-    // Check if user shocked themselves
-    const isSelfShock = randomMember.user.id === userId;
-
-    // Pick a random move
-    const moveNames = Object.keys(newParalysisMoves);
-    const randomMoveName =
-      moveNames[Math.floor(Math.random() * moveNames.length)];
-    const moveData =
-      newParalysisMoves[randomMoveName as keyof typeof newParalysisMoves];
-
-    // Check if the move hits
+    const attack = rollAttack(interaction, recentMessages, shockable);
+    const { victim, moveName, moveData } = attack;
     if (!doesMoveHit(moveData.accuracy)) {
-      // Move missed - Pokemon-style miss message
-      const missMessages = [
-        `**${interaction.user}** used **${randomMoveName}** ${moveData.emoji}**!**\nBut it failed!`,
-        `**${interaction.user}** used **${randomMoveName}** ${moveData.emoji}**!**\n**${interaction.user}**'s attack missed!`,
-        `**${interaction.user}** used **${randomMoveName}** ${moveData.emoji}**!**\nBut **${randomMember.user}** avoided the attack!`,
-      ];
-
-      let missMessage =
-        missMessages[Math.floor(Math.random() * missMessages.length)];
-
-      // Fumble tax: a whiff still drops gold — scaled by the timeout the
-      // move would have dealt — scattered to bystanders. High-power,
-      // low-accuracy moves are a genuine gamble now.
-      const wouldBeSeconds =
-        calculateTimeoutDuration(moveData.power, false) / 1000;
-      const fumbleDrop = computeShockMissDropGold(
-        wouldBeSeconds,
-        (await readPouch(interaction)) ?? 0,
-      );
-
-      const fumbled =
-        fumbleDrop > 0 &&
-        (await dropGold(
-          interaction,
-          Array.from(messages.values()),
-          fumbleDrop,
-          "miss",
-        ));
-      if (fumbled) {
-        missMessage += `\n💸 In the fumble, **${interaction.user}** dropped **${formatGold(fumbleDrop)}**... ${fumbled}`;
-      }
-
-      return interaction.editReply({
-        content: missMessage,
-      });
+      return interaction.editReply({ content: await fumble(attack) });
     }
 
-    // Check for critical hit
     const isCrit = isCriticalHit();
-
-    // Calculate timeout duration based on power (and critical hit)
     const timeoutDuration = calculateTimeoutDuration(moveData.power, isCrit);
-    const timeoutSeconds = timeoutDuration / 1000;
-
-    // Timeout the user
     const timeoutResult = await tryTimeoutMember(
-      randomMember,
+      victim,
       timeoutDuration,
-      `Shocked by ${interaction.user.tag} using /shock command with ${randomMoveName}${isCrit ? " (Critical Hit!)" : ""}`,
+      `Shocked by ${interaction.user.tag} using /shock command with ${moveName}${isCrit ? " (Critical Hit!)" : ""}`,
     );
-
     if (!timeoutResult.ok) {
       giveBackCooldown(interaction);
       return interaction.editReply({
@@ -413,57 +458,15 @@ export default {
       });
     }
 
-    const recorded = await recordShock(interaction, randomMember, {
-      move: randomMoveName,
+    const shock: Shock = {
+      move: moveName,
       power: moveData.power,
-      timeoutSeconds,
+      timeoutSeconds: timeoutDuration / 1000,
       isCrit,
-    });
-
-    // Format message differently for self-shock (like confusion self-damage)
-    let battleMessage: string;
-
-    if (isSelfShock) {
-      battleMessage =
-        `**${interaction.user}** used **${randomMoveName}** ${moveData.emoji}**!**\n` +
-        (isCrit ? `A critical hit!\n` : "") +
-        `**${interaction.user}** is confused**!**\n` +
-        `It hurt itself in its confusion**!**\n` +
-        `**${interaction.user}** is paralyzed**!** It can't move for the next ${timeoutSeconds} second${timeoutSeconds !== 1 ? "s" : ""}**!**\n\n`;
-
-      // Backfire punishment, in one punchline line on the existing message:
-      // no buttons, no interruption.
-      const pouch = await readPouch(interaction);
-      const dropAmount = computeShockDropGold(timeoutSeconds, pouch ?? 0);
-
-      if (dropAmount > 0) {
-        const dropped = await dropGold(
-          interaction,
-          Array.from(messages.values()),
-          dropAmount,
-          "self",
-        );
-        if (dropped) {
-          battleMessage += `💰 **${interaction.user}** dropped **${formatGold(dropAmount)}** in the chaos... ${dropped}`;
-        }
-      } else if (pouch !== null) {
-        battleMessage += `💰 **${interaction.user}** fumbled for gold to drop... but their pouch is empty!`;
-      }
-    } else {
-      battleMessage =
-        `**${interaction.user}** used **${randomMoveName}** ${moveData.emoji}**!**\n` +
-        (isCrit ? `A critical hit!\n` : "") +
-        `Enemy **${randomMember.user}** is paralyzed**!** It may not attack**!**\n` +
-        `The wild **${randomMember.user}** is paralyzed**!**\n` +
-        `It can't move for the next ${timeoutSeconds} second${timeoutSeconds !== 1 ? "s" : ""}**!**\n\n`;
-
-      if (isCrit && recorded) {
-        battleMessage += `🪙 Critical bounty: **+${SHOCK_CRIT_BONUS_GOLD}g** for ${interaction.user} · **+${SHOCK_CRIT_CONSOLATION_GOLD}g** insurance payout for ${randomMember.user}!`;
-      }
-    }
-
+    };
+    const recorded = await recordShock(interaction, victim, shock);
     await interaction.editReply({
-      content: battleMessage,
+      content: await describeShock(attack, shock, recorded),
     });
   },
 };
