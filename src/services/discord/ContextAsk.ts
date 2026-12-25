@@ -179,7 +179,8 @@ export async function sendAsk(
   if (refusal) return refusal;
   const localMongo = MongoService.getClient("local")!;
   const ask = askFromInteraction(interaction, words);
-  const { processMessage } = await import("#root/services/DiscordService.ts");
+  const { processMessage } =
+    await import("#root/services/discord/IncomingMessages.ts");
   console.log(
     `🖱️ [ContextAsk] ${interaction.user.username} asked Lupos "${words}" about message ${interaction.targetMessage.id}.`,
   );

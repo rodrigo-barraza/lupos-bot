@@ -80,13 +80,15 @@ vi.mock("#root/config.ts", () => ({
 vi.mock("#root/services/MongoService.ts", () => ({
   default: { getClient: () => ({}), getDb: () => db },
 }));
-vi.mock("#root/services/DiscordUtilityService.ts", async (importOriginal) => ({
-  ...(await importOriginal<object>()),
+vi.mock("#root/services/discord/EventHandler.ts", () => ({
   runEventHandler: (_name: string, handler: () => Promise<void>) => {
     const run = handler();
     running.push(run);
     return run;
   },
+}));
+vi.mock("#root/services/DiscordUtilityService.ts", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   default: {
     syncReactionsToMongo,
     getChannelById: () => ({

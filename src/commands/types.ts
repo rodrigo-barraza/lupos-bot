@@ -10,7 +10,7 @@ import type {
 /**
  * Optional guards every command can opt into.
  *
- * The dispatcher (DiscordService.luposOnInteractionCreate) enforces them
+ * The dispatcher (InteractionDispatch.luposOnInteractionCreate) enforces them
  * centrally so command files don't each re-implement guild checks,
  * permission checks, cooldowns, and error replies.
  */

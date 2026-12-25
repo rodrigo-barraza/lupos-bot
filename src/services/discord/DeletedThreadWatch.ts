@@ -17,7 +17,7 @@ import {
 } from "discord.js";
 import type { Client, GatewayDispatchPayload, Guild } from "discord.js";
 import { sleep } from "@rodrigo-barraza/utilities-library";
-import { runEventHandler } from "#root/services/DiscordUtilityService.ts";
+import { runEventHandler } from "#root/services/discord/EventHandler.ts";
 import MongoService from "#root/services/MongoService.ts";
 import {
   readDeletedThreadIds,

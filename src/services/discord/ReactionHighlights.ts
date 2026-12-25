@@ -22,9 +22,8 @@ import type {
 } from "discord.js";
 import type { MongoClient } from "mongodb";
 import config from "#root/config.ts";
-import DiscordUtilityService, {
-  runEventHandler,
-} from "#root/services/DiscordUtilityService.ts";
+import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
+import { runEventHandler } from "#root/services/discord/EventHandler.ts";
 import {
   isHighlightable,
   noteDeleted,

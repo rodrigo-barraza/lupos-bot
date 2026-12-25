@@ -19,7 +19,7 @@
 // When it fires, the agent turn's respond-to directive tells him he was
 // not addressed and may stay silent by replying exactly [[pass]].
 // Ignore lists, maintenance, flagged content and the per-user turn
-// limit are checked by the caller (DiscordService.processMessage).
+// limit are checked by the caller (IncomingMessages.processMessage).
 //
 // State is in memory: a restart forgets cooldowns and today's count.
 // ============================================================

@@ -4,55 +4,27 @@ import {
   createAudioResource,
   AudioPlayerStatus,
   StreamType,
-  EndBehaviorType,
 } from "@discordjs/voice";
 import type {
   VoiceConnection,
   AudioPlayer,
   AudioPlayerError,
   VoiceConnectionState,
-  VoiceReceiver,
-  AudioReceiveStream,
   AudioResource,
 } from "@discordjs/voice";
 import play from "play-dl";
 import type { YouTubeVideo } from "play-dl";
 import ytdl from "@distube/ytdl-core";
 import type ytdlTypes from "@distube/ytdl-core";
-import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
-import utilities from "#root/utilities.ts";
 import {
-  ActionRowBuilder,
-  ButtonBuilder,
-  ButtonStyle,
-  EmbedBuilder,
-  AttachmentBuilder,
-} from "discord.js";
-import type { Client, Message, GuildMember, TextChannel, APIEmbed } from "discord.js";
-
-// new
-import prism from "prism-media";
-import fs from "fs";
-import path from "path";
-import type { Transform, Readable } from "stream";
-
-interface QueueItem {
-  video: YouTubeVideo;
-  message: Message;
-}
-
-interface RecordingStreamEntry {
-  opusStream: AudioReceiveStream;
-  decoder: Transform;
-  outputStream: fs.WriteStream;
-  pcmPath: string;
-  mp3Path: string;
-}
-
-interface AudioMixerSource {
-  stream: Transform;
-  buffer: Buffer;
-}
+  buildControls,
+  createEmbed,
+  updateEmbed,
+} from "#root/services/youtube/NowPlayingPanel.ts";
+import type { QueueItem } from "#root/services/youtube/NowPlayingPanel.ts";
+import { startRecording } from "#root/services/youtube/VoiceRecorder.ts";
+import utilities from "#root/utilities.ts";
+import type { Client, Message, TextChannel, APIEmbed } from "discord.js";
 
 let connection: VoiceConnection | null;
 let player: AudioPlayer | null;
@@ -62,162 +34,7 @@ let currentVideo: YouTubeVideo | null = null; // Track the currently playing vid
 let nowPlayingMessage: Message | null = null; // Add this to track the now playing message
 let updateInterval: ReturnType<typeof setInterval> | null = null; // Add this to track the update interval
 let volumeLevel = 5;
-const statusStymbol = "▶";
 let currentMessage: Message | null = null; // Track the current message being processed
-
-
-// Add these variables at the top with your other variables
-const recordingStreams = new Map<string, RecordingStreamEntry>();
-let isRecording = false;
-let combinedStream: fs.WriteStream | null = null;
-let audioMixer: AudioMixer | null = null;
-
-// Simple audio mixer class
-class AudioMixer {
-  outputStream: fs.WriteStream;
-  sources: Map<string, AudioMixerSource>;
-  mixInterval: ReturnType<typeof setInterval> | null;
-  bufferSize: number;
-
-  constructor(outputStream: fs.WriteStream) {
-    this.outputStream = outputStream;
-    this.sources = new Map();
-    this.mixInterval = null;
-    this.bufferSize = 3840; // 20ms of 48kHz stereo 16-bit audio
-    this.startMixing();
-  }
-
-  addSource(id: string, stream: Transform) {
-    this.sources.set(id, {
-      stream,
-      buffer: Buffer.alloc(0),
-    });
-
-    stream.on("data", (chunk: Buffer) => {
-      const source = this.sources.get(id);
-      if (source) {
-        source.buffer = Buffer.concat([source.buffer, chunk]);
-      }
-    });
-
-    stream.on("end", () => {
-      this.sources.delete(id);
-      if (this.sources.size === 0) {
-        this.stopMixing();
-      }
-    });
-  }
-
-  startMixing() {
-    this.mixInterval = setInterval(() => {
-      if (this.sources.size === 0) return;
-
-      const mixed = Buffer.alloc(this.bufferSize);
-      let activeStreams = 0;
-
-      for (const [_id, source] of this.sources) {
-        if (source.buffer.length >= this.bufferSize) {
-          activeStreams++;
-          const chunk = source.buffer.slice(0, this.bufferSize);
-          source.buffer = source.buffer.slice(this.bufferSize);
-
-          // Mix audio by averaging samples
-          for (let i = 0; i < this.bufferSize; i += 2) {
-            const sample = chunk.readInt16LE(i);
-            const mixedSample = mixed.readInt16LE(i);
-            mixed.writeInt16LE(mixedSample + sample, i);
-          }
-        }
-      }
-
-      // Normalize mixed audio
-      if (activeStreams > 0) {
-        for (let i = 0; i < this.bufferSize; i += 2) {
-          const sample = mixed.readInt16LE(i);
-          mixed.writeInt16LE(Math.floor(sample / activeStreams), i);
-        }
-        this.outputStream.write(mixed);
-      }
-    }, 20); // Mix every 20ms
-  }
-
-  stopMixing() {
-    if (this.mixInterval) {
-      clearInterval(this.mixInterval);
-      this.mixInterval = null;
-    }
-    this.outputStream.end();
-  }
-
-  destroy() {
-    this.stopMixing();
-    this.sources.clear();
-  }
-}
-
-function createEmbed(video: YouTubeVideo, queueMessage: Message) {
-  const videoUrl = video.url;
-  const videoTitle = video.title;
-  const _videoDescription = video.description;
-  const videoDuration = video.durationRaw;
-  const _videoViews = video.views;
-  const _channelName = video.channel?.name;
-  const videoThumbnail = video.thumbnails[1]
-    ? video.thumbnails[1].url
-    : video.thumbnails[0].url;
-
-  const _username = DiscordUtilityService.getNameFromItem(queueMessage);
-  const _userProfilePicture = queueMessage.author.displayAvatarURL();
-
-  let formatted = "0:00";
-  if (player && "resource" in player.state && player.state.resource?.playbackDuration) {
-    formatted = utilities.formatPlaybackTime(player.state.resource.playbackDuration);
-  }
-
-  // formatted message with embed
-  const embed = {
-    color: 0x0099ff,
-    title: `Now Playing`,
-    url: videoUrl,
-    description: videoTitle,
-    fields: [
-      { name: "", value: "", inline: false },
-      { name: "", value: `Volume: ${volumeLevel}%` },
-    ],
-    footer: {
-      text: `${statusStymbol} ${formatted} / ${videoDuration}`,
-    },
-    author: {
-      name: queueMessage.author.globalName || queueMessage.author.username,
-      icon_url: queueMessage.author.displayAvatarURL(),
-    },
-    image: {
-      url: videoThumbnail,
-    },
-  };
-
-  // add a field with the name "Up Next:" and the value of all the next songs in the queue
-  if (queue.length > 0) {
-    const nextSongs = queue
-      .map(
-        (item: QueueItem, index: number) =>
-          `${index + 1}. ${item.video.title} (${item.video.durationRaw})`,
-      )
-      .join("\n");
-    embed.fields.push({
-      name: "Up Next:",
-      value: nextSongs,
-      inline: false,
-    });
-  } else {
-    embed.fields.push({
-      name: "Up Next",
-      value: "No songs in the queue.",
-      inline: false,
-    });
-  }
-  return embed;
-}
 
 class YouTubeService {
   static async processQueue(client: Client, message: Message) {
@@ -248,17 +65,24 @@ class YouTubeService {
 
       // if info.formats hasAudio
       // pick highest audioBitrate in info.formats
-      if (!info.formats.some((format: ytdlTypes.videoFormat) => format.hasAudio)) {
+      if (
+        !info.formats.some((format: ytdlTypes.videoFormat) => format.hasAudio)
+      ) {
         return await message.reply("No audio format found for this video!");
       } else {
         console.log("Audio format found!");
       }
-      const audioFormats = info.formats.filter((format: ytdlTypes.videoFormat) => format.hasAudio);
+      const audioFormats = info.formats.filter(
+        (format: ytdlTypes.videoFormat) => format.hasAudio,
+      );
       const highestAudioBitrate = Math.max(
-        ...audioFormats.map((format: ytdlTypes.videoFormat) => format.audioBitrate ?? 0),
+        ...audioFormats.map(
+          (format: ytdlTypes.videoFormat) => format.audioBitrate ?? 0,
+        ),
       );
       const selectedFormat = audioFormats.find(
-        (format: ytdlTypes.videoFormat) => format.audioBitrate === highestAudioBitrate,
+        (format: ytdlTypes.videoFormat) =>
+          format.audioBitrate === highestAudioBitrate,
       );
 
       const stream = ytdl(video.url, {
@@ -304,9 +128,15 @@ class YouTubeService {
 
       player.play(resource);
 
-      const embed = createEmbed(video, queueMessage);
+      const embed = createEmbed(video, queueMessage, {
+        player,
+        queue,
+        volumeLevel,
+      });
 
-      nowPlayingMessage = await (message.channel as TextChannel).send({ embeds: [embed] });
+      nowPlayingMessage = await (message.channel as TextChannel).send({
+        embeds: [embed],
+      });
       YouTubeService.startUpdateInterval();
     } catch (error: unknown) {
       console.error("Error processing queue:", error);
@@ -364,7 +194,9 @@ class YouTubeService {
 
       // Add message when song is added to queue
       if (isQueueProcessing) {
-        const _formatted = utilities.formatPlaybackTime(YouTubeService.getPlaybackDuration());
+        const _formatted = utilities.formatPlaybackTime(
+          YouTubeService.getPlaybackDuration(),
+        );
 
         // grab existing message embed and resend it with updated fields
         const existingEmbedData = nowPlayingMessage!.embeds[0].data;
@@ -439,253 +271,18 @@ class YouTubeService {
       if (connection!.state.status === "ready") {
         resolve();
       } else {
-        connection!.on("stateChange", (oldState: VoiceConnectionState, newState: VoiceConnectionState) => {
-          if (newState.status === "ready") {
-            resolve();
-          }
-        });
-      }
-    });
-
-    const receiver = connection!.receiver;
-
-    // Create recordings directory if it doesn't exist
-    const recordingsDir = path.join(import.meta.dirname, "../recordings");
-    if (!fs.existsSync(recordingsDir)) {
-      fs.mkdirSync(recordingsDir, { recursive: true });
-    }
-
-    // Create combined recording stream
-    const combinedFilename = `combined-${Date.now()}.pcm`;
-    const combinedPcmPath = path.join(recordingsDir, combinedFilename);
-    const combinedMp3Path = combinedPcmPath.replace(".pcm", ".mp3");
-    combinedStream = fs.createWriteStream(combinedPcmPath);
-    audioMixer = new AudioMixer(combinedStream);
-
-    // Listen for when user starts speaking
-    receiver.speaking.on("start", (userId: string) => {
-      if (isRecording) {
-        YouTubeService.createRecordingStream(receiver, userId, recordingsDir);
-      }
-    });
-
-    isRecording = true;
-
-    // Start recording for all users currently in the voice channel
-    const voiceChannel = message.member!.voice.channel;
-    voiceChannel.members.forEach((member: GuildMember) => {
-      if (!member.user.bot) {
-        // Don't record bots
-        YouTubeService.createRecordingStream(
-          receiver,
-          member.id,
-          recordingsDir,
+        connection!.on(
+          "stateChange",
+          (oldState: VoiceConnectionState, newState: VoiceConnectionState) => {
+            if (newState.status === "ready") {
+              resolve();
+            }
+          },
         );
       }
     });
 
-    const replyMessage = await message.reply(
-      "🔴 Recording started for the next **5 seconds**!",
-    );
-
-    setTimeout(() => {
-      if (isRecording) {
-        isRecording = false;
-
-        // Stop all active recordings
-        for (const [_userId, streams] of recordingStreams) {
-          if (streams.opusStream && !streams.opusStream.destroyed) {
-            streams.opusStream.destroy();
-          }
-          if (streams.decoder) {
-            streams.decoder.destroy();
-          }
-          if (streams.outputStream) {
-            streams.outputStream.end();
-          }
-        }
-        recordingStreams.clear();
-
-        // Stop the audio mixer and convert combined file
-        if (audioMixer) {
-          audioMixer.destroy();
-          audioMixer = null;
-
-          // Wait a bit for the stream to finish writing
-          setTimeout(async () => {
-            const stats = fs.statSync(combinedPcmPath);
-            if (stats.size > 0) {
-              try {
-                await YouTubeService.convertToMp3(
-                  combinedPcmPath,
-                  combinedMp3Path,
-                );
-
-                let userTags = voiceChannel.members
-                  .map((member: GuildMember) => `<@${member.user.id}>`)
-                  .join(", ")
-                  .replace(`<@${client.user!.id}>`, "");
-                // if there is only two users, remove the comma
-                if (userTags.endsWith(", ")) {
-                  userTags = userTags.slice(0, -2);
-                }
-
-                const attachment = new AttachmentBuilder(combinedMp3Path);
-                const embed = new EmbedBuilder()
-                  .setTitle("Audio Recording")
-                  .setDescription(
-                    `Requested by <@${message.author.id}> in <#${voiceChannel.id}>`,
-                  )
-                  .addFields({
-                    name: "Users Recorded",
-                    value: userTags || "No users recorded",
-                  })
-                  .setColor("#00FF00");
-
-                await replyMessage.edit({
-                  content: "",
-                  embeds: [embed],
-                  files: [attachment],
-                });
-              } catch (error: unknown) {
-                console.error("Failed to convert combined recording:", error);
-              }
-            } else {
-              fs.unlinkSync(combinedPcmPath);
-            }
-          }, 1000);
-        }
-      }
-    }, 5000); // 30 seconds
-  }
-
-  static createRecordingStream(receiver: VoiceReceiver, userId: string, recordingsDir: string) {
-    if (recordingStreams.has(userId) || !isRecording) return;
-
-    try {
-      const opusStream = receiver.subscribe(userId, {
-        end: {
-          behavior: EndBehaviorType.AfterSilence,
-          duration: 100,
-        },
-      });
-
-      if (!opusStream) {
-        console.log(`Failed to subscribe to user ${userId}`);
-        return;
-      }
-
-      // Create a decoder to convert Opus to raw PCM
-      const decoder = new prism.opus.Decoder({
-        frameSize: 960,
-        channels: 2,
-        rate: 48000,
-      });
-
-      // Create a second decoder for the mixer (we need two separate streams)
-      const mixerDecoder = new prism.opus.Decoder({
-        frameSize: 960,
-        channels: 2,
-        rate: 48000,
-      });
-
-      const filename = `${userId}-${Date.now()}.pcm`;
-      const pcmPath = path.join(recordingsDir, filename);
-      const mp3Path = pcmPath.replace(".pcm", ".mp3");
-      const outputStream = fs.createWriteStream(pcmPath);
-
-      recordingStreams.set(userId, {
-        opusStream,
-        decoder,
-        outputStream,
-        pcmPath,
-        mp3Path,
-      });
-
-      // Pipe to individual file
-      (opusStream as Readable)
-        .pipe(decoder)
-        .pipe(outputStream)
-        .on("finish", async () => {
-          console.log(`Recording saved for user ${userId}`);
-          const stats = fs.statSync(pcmPath);
-          if (stats.size > 0) {
-            try {
-              await YouTubeService.convertToMp3(pcmPath, mp3Path);
-            } catch (error: unknown) {
-              console.error(
-                `Failed to convert recording for user ${userId}:`,
-                error,
-              );
-            }
-          } else {
-            console.log(`Empty recording for user ${userId}, deleting...`);
-            fs.unlinkSync(pcmPath);
-          }
-          recordingStreams.delete(userId);
-        });
-
-      // Also pipe to the mixer for combined recording
-      if (audioMixer) {
-        const mixerStream = receiver.subscribe(userId, {
-          end: {
-            behavior: EndBehaviorType.AfterSilence,
-            duration: 100,
-          },
-        });
-
-        if (mixerStream) {
-          (mixerStream as Readable).pipe(mixerDecoder);
-          audioMixer.addSource(userId, mixerDecoder);
-        }
-      }
-
-      // Add error handling
-      opusStream.on("error", (error: Error) => {
-        console.error(`OpusStream error for user ${userId}:`, error);
-        recordingStreams.delete(userId);
-      });
-
-      decoder.on("error", (error: Error) => {
-        console.error(`Decoder error for user ${userId}:`, error);
-        recordingStreams.delete(userId);
-      });
-
-      outputStream.on("error", (error: Error) => {
-        console.error(`Output stream error for user ${userId}:`, error);
-        recordingStreams.delete(userId);
-      });
-    } catch (error: unknown) {
-      console.error(
-        `Error creating recording stream for user ${userId}:`,
-        error,
-      );
-    }
-  }
-
-  static async convertToMp3(pcmPath: string, mp3Path: string) {
-    const { default: ffmpeg } = await import("fluent-ffmpeg");
-
-    console.log(`Converting PCM to MP3: ${pcmPath} -> ${mp3Path}`);
-
-    return new Promise<string>((resolve: (value: string) => void, reject: (reason: Error) => void) => {
-      ffmpeg()
-        .input(pcmPath)
-        .inputOptions(["-f", "s16le", "-ar", "48000", "-ac", "2"])
-        .output(mp3Path)
-        .audioCodec("libmp3lame")
-        .audioBitrate(128)
-        .on("end", () => {
-          console.log(`MP3 saved: ${mp3Path}`);
-          fs.unlinkSync(pcmPath);
-          resolve(mp3Path);
-        })
-        .on("error", (error: Error) => {
-          console.error("FFmpeg error:", error);
-          reject(error);
-        })
-        .run();
-    });
+    return startRecording(client, message, connection!.receiver);
   }
 
   static startUpdateInterval() {
@@ -695,161 +292,17 @@ class YouTubeService {
     }
 
     updateInterval = setInterval(() => {
-
-
-      // empty bar with 45 spaces
-      let progressBar = "░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░";
-      let dividingLine = "───────────────────────────────────────────";
-
-      let volumeBar = "░░░░░░░░░░░░";
-
-      const progress =
-        YouTubeService.getPlaybackDuration() /
-        (currentVideo!.durationInSec * 1000);
-      const filledLength = Math.floor(progress * progressBar.length);
-      progressBar =
-        progressBar.substring(0, filledLength).replace(/░/g, "█") +
-        progressBar.substring(filledLength);
-
-      const formatted = utilities.formatPlaybackTime(YouTubeService.getPlaybackDuration());
-
-      dividingLine = dividingLine
-        .slice(formatted.length)
-        .slice(currentVideo!.durationRaw.length);
-
-      // replace volumeBar ░ with █ based on volumeLevel
-      const volumeFilledLength = Math.floor(
-        (volumeLevel / 100) * volumeBar.length,
-      );
-      volumeBar =
-        volumeBar.substring(0, volumeFilledLength).replace(/░/g, "█") +
-        volumeBar.substring(volumeFilledLength);
-
-      const dox = `\`\`\`
-${progressBar}
-${formatted} ${dividingLine} ${currentVideo!.durationRaw}
-\`\`\``;
-
-      const _vol = `\`\`\`
-🔊 ${volumeBar} ${volumeLevel}%
-\`\`\``;
-
-      // Create a completely new embed object
-      const existingEmbedData = nowPlayingMessage!.embeds[0].data;
-      const updatedEmbed: APIEmbed = {
-        ...existingEmbedData,
-        fields: [
-          {
-            name: "\u200b",
-            value: dox,
-          },
-          {
-            name: "\u200b",
-            value: `\`🔊 ${volumeLevel}% | Queue: ${queue.length} | Requested by @${currentMessage ? DiscordUtilityService.getNameFromItem(currentMessage) : "Unknown"}\``,
-            inline: true,
-          },
-        ],
-      };
-
-      if (queue.length > 0) {
-        const nextSongs = queue
-          .map(
-            (item: QueueItem, index: number) =>
-              `\`${index + 1}. ${item.video.title} (${item.video.durationRaw}) @${DiscordUtilityService.getNameFromItem(item.message)}\``,
-          )
-          .join("\n");
-        updatedEmbed.fields!.push({
-          name: "Up Next",
-          value: nextSongs,
-          inline: false,
-        });
-      } else {
-        updatedEmbed.fields!.push({
-          name: "Up Next",
-          value: "No songs in the queue.",
-          inline: false,
-        });
-      }
-
-      const actionRow = new ActionRowBuilder<ButtonBuilder>();
-      // if is paused change button to resume
-
-      const isThereANextSong = queue.length > 0;
-
-      actionRow.addComponents(
-        new ButtonBuilder()
-          .setCustomId("empty")
-          .setLabel("⠀⠀⠀⠀⠀⠀")
-          .setStyle(ButtonStyle.Secondary)
-          .setDisabled(true),
-      );
-      actionRow.addComponents(
-        new ButtonBuilder()
-          .setCustomId("back")
-          .setLabel("⏮️")
-          .setStyle(ButtonStyle.Primary)
-          .setDisabled(true),
-      );
-      if (
-        player!.state.status === AudioPlayerStatus.Playing ||
-        player!.state.status === AudioPlayerStatus.Buffering
-      ) {
-        actionRow.addComponents(
-          new ButtonBuilder()
-            .setCustomId("pause")
-            .setLabel("⏸️")
-            .setStyle(ButtonStyle.Primary),
-        );
-      } else {
-        actionRow.addComponents(
-          new ButtonBuilder()
-            .setCustomId("resume")
-            .setLabel("▶️")
-            .setStyle(ButtonStyle.Primary),
-        );
-      }
-      actionRow.addComponents(
-        new ButtonBuilder()
-          .setCustomId("next")
-          .setLabel("⏭️")
-          .setStyle(ButtonStyle.Primary)
-          .setDisabled(!isThereANextSong),
-      );
-      actionRow.addComponents(
-        new ButtonBuilder()
-          .setCustomId("empty2")
-          .setLabel("⠀⠀⠀⠀⠀⠀")
-          .setStyle(ButtonStyle.Secondary)
-          .setDisabled(true),
-      );
-      const volumeRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
-        new ButtonBuilder()
-          .setCustomId("empty3")
-          .setLabel("⠀⠀")
-          .setStyle(ButtonStyle.Secondary)
-          .setDisabled(true),
-        new ButtonBuilder()
-          .setCustomId("volumeDown")
-          .setLabel("Volume Down ⬇️")
-          .setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder()
-          .setCustomId("volumeLevel")
-          .setLabel(`🔊 ${volumeLevel.toString()}%`)
-          .setStyle(ButtonStyle.Secondary)
-          .setDisabled(true),
-        new ButtonBuilder()
-          .setCustomId("volumeUp")
-          .setLabel("⬆️ Volume Up")
-          .setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder()
-          .setCustomId("empty4")
-          .setLabel("⠀⠀")
-          .setStyle(ButtonStyle.Secondary)
-          .setDisabled(true),
-      );
+      const view = { queue, volumeLevel };
+      const updatedEmbed = updateEmbed(nowPlayingMessage!.embeds[0].data, {
+        ...view,
+        currentVideo: currentVideo!,
+        currentMessage,
+        playbackDuration: YouTubeService.getPlaybackDuration(),
+      });
+      const components = buildControls(player!.state.status, view);
 
       nowPlayingMessage!
-        .edit({ embeds: [updatedEmbed], components: [actionRow, volumeRow] })
+        .edit({ embeds: [updatedEmbed], components })
         .catch((error: Error) => {
           console.error("Failed to update embed:", error);
           YouTubeService.stopUpdateInterval();
@@ -921,7 +374,12 @@ ${formatted} ${dividingLine} ${currentVideo!.durationRaw}
     if (!player) return message.reply("No song is currently playing!");
 
     const args = message.content.split(" ");
-    if (args.length !== 2 || isNaN(Number(args[1])) || Number(args[1]) < 0 || Number(args[1]) > 100) {
+    if (
+      args.length !== 2 ||
+      isNaN(Number(args[1])) ||
+      Number(args[1]) < 0 ||
+      Number(args[1]) > 100
+    ) {
       return message.reply("Please provide a valid volume between 0 and 100.");
     }
 
@@ -1057,7 +515,8 @@ ${formatted} ${dividingLine} ${currentVideo!.durationRaw}
 
   private static getPlaybackDuration(): number {
     if (player && "resource" in player.state && player.state.resource) {
-      return (player.state.resource as AudioResource<YouTubeVideo>).playbackDuration;
+      return (player.state.resource as AudioResource<YouTubeVideo>)
+        .playbackDuration;
     }
     return 0;
   }
