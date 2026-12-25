@@ -44,7 +44,10 @@ import {
   participantUserIdsOf,
 } from "#root/services/discord/PromptSections.ts";
 import { attachReferences } from "#root/services/discord/ReferenceImages.ts";
-import type { ReplyTurnInput } from "#root/services/discord/ReplyTurn.ts";
+import type {
+  ConversationPeople,
+  ReplyTurnInput,
+} from "#root/services/discord/ReplyTurn.ts";
 import {
   addSelfPortrait,
   collectReferences,
@@ -130,6 +133,80 @@ function isBotImage(repliedTo: Message | null, botId: string): boolean {
   );
 }
 
+/** Whether a drawing is asked for, and of whom. */
+async function readDrawing({
+  message,
+  messageText,
+  hasImageAttachments,
+  recentMessages,
+  repliedTo,
+  botId,
+  people,
+}: {
+  message: Message;
+  /** The message's words, in lower case. */
+  messageText: string;
+  hasImageAttachments: boolean;
+  recentMessages: Collection<string, Message>;
+  repliedTo: Message | null;
+  botId: string;
+  people: ConversationPeople;
+}): Promise<{
+  /** The people it is about who were not tagged, by user id. */
+  peopleToDraw: Set<string>;
+  isBotSelfPortraitRequest: boolean;
+}> {
+  const repliedToBotImage = isBotImage(repliedTo, botId);
+
+  // Additive edits on a bot-image reply ("add me to this", "PUT MORE
+  // CHATTERS IN") carry image intent without any draw-verb — without
+  // this term the gate misses them and group/self detection never runs,
+  // so the request reaches the model with zero avatar references.
+  const isLikelyImageRequest =
+    hasImageAttachments ||
+    mightBeImageRequest(messageText) ||
+    (repliedToBotImage && isAdditiveEditRequest(messageText));
+
+  const peopleToDraw = isLikelyImageRequest
+    ? await findPeopleToDraw({
+        message,
+        recentMessages,
+        botId,
+        people,
+        repliedToBotImage,
+      })
+    : new Set<string>();
+
+  // Detect the bot being asked to draw ITSELF ("draw yourself", "take a
+  // selfie") — the canonical reference gets attached after the
+  // others, so Lupos stays the same recognizable wolf across self-portraits.
+  // Deliberately NOT gated on isLikelyImageRequest: selfie phrasings
+  // ("take a selfie") carry image intent without a draw-verb, and the
+  // regex is itself image-specific. Skipped for replies to bot images for
+  // the reason isBotImage gives: the replied-to image is the subject.
+  const isBotSelfPortraitRequest =
+    !repliedToBotImage && hasBotSelfPortraitRegex(wordsOf(message));
+  return { peopleToDraw, isBotSelfPortraitRequest };
+}
+
+/** Logs why a turn failed: nothing is posted. */
+function nothingAfter(error: unknown): GeneratedReply {
+  // PrismService's AgentTurnAbortedError, matched by name so test
+  // mocks of PrismService (default export only) keep working.
+  if ((error as Error)?.name === "AgentTurnAbortedError") {
+    // Trigger deleted mid-turn — the Prism turn was stopped; nothing
+    // gets posted (replyMessage sees the cancellation).
+    console.log(
+      `🗑️ [DiscordService] ${(error as Error).message} — reply abandoned.`,
+    );
+    return NO_REPLY;
+  }
+  console.error(...LogFormatter.error("buildAndGenerateReply", error as Error));
+  // Silence for an ambient turn; whoever asked is told that it failed
+  // (replyMessage, whenever an answer comes back empty).
+  return NO_REPLY;
+}
+
 /**
  * Builds the prompt of a turn and runs it: what to post, or why nothing
  * is. Never throws; a turn that fails comes back empty.
@@ -179,36 +256,15 @@ export async function buildAndGenerateReply({
     endStage("dossier");
 
     const repliedTo = await repliedToMessage(message, recentMessages);
-    const repliedToBotImage = isBotImage(repliedTo, bot.id);
-
-    // Additive edits on a bot-image reply ("add me to this", "PUT MORE
-    // CHATTERS IN") carry image intent without any draw-verb — without
-    // this term the gate misses them and group/self detection never runs,
-    // so the request reaches the model with zero avatar references.
-    const isLikelyImageRequest =
-      hasImageAttachments ||
-      mightBeImageRequest(messageText) ||
-      (repliedToBotImage && isAdditiveEditRequest(messageText));
-
-    const peopleToDraw = isLikelyImageRequest
-      ? await findPeopleToDraw({
-          message,
-          recentMessages,
-          botId: bot.id,
-          people: input,
-          repliedToBotImage,
-        })
-      : new Set<string>();
-
-    // Detect the bot being asked to draw ITSELF ("draw yourself", "take a
-    // selfie") — the canonical reference gets attached after the
-    // others, so Lupos stays the same recognizable wolf across self-portraits.
-    // Deliberately NOT gated on isLikelyImageRequest: selfie phrasings
-    // ("take a selfie") carry image intent without a draw-verb, and the
-    // regex is itself image-specific. Skipped for replies to bot images for
-    // the reason isBotImage gives: the replied-to image is the subject.
-    const isBotSelfPortraitRequest =
-      !repliedToBotImage && hasBotSelfPortraitRegex(wordsOf(message));
+    const { peopleToDraw, isBotSelfPortraitRequest } = await readDrawing({
+      message,
+      messageText,
+      hasImageAttachments,
+      recentMessages,
+      repliedTo,
+      botId: bot.id,
+      people: input,
+    });
 
     systemPrompt += describeOthers(message, recentMessages, input);
     systemPrompt += describeEmojis(input.messagesEmojisCollection);
@@ -274,21 +330,6 @@ export async function buildAndGenerateReply({
       promptStartedAt,
     });
   } catch (error: unknown) {
-    // PrismService's AgentTurnAbortedError, matched by name so test
-    // mocks of PrismService (default export only) keep working.
-    if ((error as Error)?.name === "AgentTurnAbortedError") {
-      // Trigger deleted mid-turn — the Prism turn was stopped; nothing
-      // gets posted (replyMessage sees the cancellation).
-      console.log(
-        `🗑️ [DiscordService] ${(error as Error).message} — reply abandoned.`,
-      );
-      return NO_REPLY;
-    }
-    console.error(
-      ...LogFormatter.error("buildAndGenerateReply", error as Error),
-    );
-    // Silence for an ambient turn; whoever asked is told that it failed
-    // (replyMessage, whenever an answer comes back empty).
-    return NO_REPLY;
+    return nothingAfter(error);
   }
 }
