@@ -68,10 +68,11 @@ class YouTubeService {
       if (
         !info.formats.some((format: ytdlTypes.videoFormat) => format.hasAudio)
       ) {
-        return await message.reply("No audio format found for this video!");
-      } else {
-        console.log("Audio format found!");
+        await message.reply("No audio format found for this video!");
+        await YouTubeService.processQueue(client, message);
+        return;
       }
+      console.log("Audio format found!");
       const audioFormats = info.formats.filter(
         (format: ytdlTypes.videoFormat) => format.hasAudio,
       );

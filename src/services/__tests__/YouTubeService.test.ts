@@ -11,6 +11,7 @@ const voice = vi.hoisted(() => ({
 }));
 const converted = vi.hoisted(() => [] as [string, string][]);
 const search = vi.hoisted(() => vi.fn());
+const source = vi.hoisted(() => ({ silent: false }));
 
 vi.mock("@discordjs/voice", () => ({
   joinVoiceChannel: () => voice.connection,
@@ -30,7 +31,7 @@ vi.mock("@distube/ytdl-core", () => ({
   default: Object.assign(() => ({}), {
     validateURL: () => true,
     getInfo: async () => ({
-      formats: [{ hasAudio: true, audioBitrate: 128, itag: 140 }],
+      formats: [{ hasAudio: !source.silent, audioBitrate: 128, itag: 140 }],
     }),
   }),
 }));
@@ -142,6 +143,7 @@ beforeEach(() => {
     vi.spyOn(console, method).mockImplementation(() => {});
   }
   shown = [];
+  source.silent = false;
   converted.length = 0;
   voice.player = fakePlayer();
   voice.connection = {
@@ -272,6 +274,29 @@ describe("the now playing message", () => {
     const edit = shown[0].edit.mockRejectedValue(new Error("Unknown Message"));
     await vi.advanceTimersByTimeAsync(5000);
     expect(edit).toHaveBeenCalledOnce();
+  });
+});
+
+describe("a video without sound", () => {
+  it("is passed over, and the next song still plays", async () => {
+    const playing = (title: string) => {
+      search.mockResolvedValue([video(title)]);
+      const request = fakeMessage(`!play ${title}`);
+      return YouTubeService.searchAndPlay(client, request as never).then(
+        () => request,
+      );
+    };
+    source.silent = true;
+    const refused = await playing("mute");
+    expect(refused.reply).toHaveBeenCalledWith(
+      "No audio format found for this video!",
+    );
+
+    source.silent = false;
+    await playing("loud");
+    expect(
+      (voice.player as ReturnType<typeof fakePlayer>).play,
+    ).toHaveBeenCalledOnce();
   });
 });
 
