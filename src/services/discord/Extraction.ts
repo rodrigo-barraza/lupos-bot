@@ -37,7 +37,7 @@ export interface ExtractedContent {
   participantsAvatarsCollection: Collection<string, string | null>;
   participantsCollection: Collection<
     string,
-    { user: User; member: GuildMember | null; time?: number }
+    { user: User; member: GuildMember | null }
   >;
   participantsMembersCollection: Collection<string, GuildMember>;
   participantsUsersCollection: Collection<string, User>;

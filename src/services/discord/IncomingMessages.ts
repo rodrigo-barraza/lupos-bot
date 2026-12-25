@@ -206,7 +206,7 @@ async function answerAddressedMessage(
   message: Message,
   actionType: string,
   addressing: AddressingMode,
-  { isDirectMessage, isSelfMessage, isMessageFromBot }: MessageOrigin,
+  { isMessageFromBot }: MessageOrigin,
 ): Promise<void> {
   // IGNORE MESSAGES FROM BOT ACCOUNTS
   if (isMessageFromBot) {
@@ -221,11 +221,6 @@ async function answerAddressedMessage(
         channel.roleId,
       );
     }
-  }
-
-  // IGNORE MESSAGES FROM THE BOT ITSELF
-  if (isDirectMessage && isSelfMessage) {
-    return;
   }
 
   // IGNORE MESSAGES FROM SPECIFIC USERS AND USERS WITH SPECIFIC ROLES

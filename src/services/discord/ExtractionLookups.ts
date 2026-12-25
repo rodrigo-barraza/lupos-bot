@@ -209,10 +209,9 @@ function queueTranscription(
 /** Collect user data */
 function noteParticipant(
   content: ExtractedContent,
-  { user, member, recentMessage }: MessageProcessingData,
+  { user, member }: MessageProcessingData,
 ): void {
-  const userExists = content.participantsCollection.get(user.id);
-  if (!userExists) {
+  if (!content.participantsCollection.has(user.id)) {
     content.participantsCollection.set(user.id, { user, member });
 
     // Store avatar URLs — the agent calls describe_image on-demand
@@ -221,11 +220,6 @@ function noteParticipant(
     if (avatarUrl) {
       content.participantsAvatarsCollection.set(user.id, avatarUrl);
     }
-  } else if (
-    userExists.time !== undefined &&
-    userExists.time < recentMessage.createdTimestamp
-  ) {
-    userExists.time = recentMessage.createdTimestamp;
   }
 }
 
