@@ -12,7 +12,7 @@ import {
 } from "./support/replyTurnScene.ts";
 import { Collection } from "discord.js";
 
-const { generateDescription } = await import("../PromptBuilder.ts");
+const { generateDescription } = await import("../ParticipantDossier.ts");
 
 const HOUR = 60 * 60 * 1000;
 

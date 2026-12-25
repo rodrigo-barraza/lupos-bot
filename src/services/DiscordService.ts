@@ -74,7 +74,7 @@ import {
   buildAndGenerateReply,
   prefetchRepliedImageCaption,
 } from "#root/services/discord/PromptBuilder.ts";
-import type { TurnUsage } from "#root/services/discord/PromptBuilder.ts";
+import type { TurnUsage } from "#root/services/discord/GeneratedReply.ts";
 import PrepTimings from "#root/services/discord/PrepTimings.ts";
 import { heldHistory } from "#root/services/discord/ReplyHistory.ts";
 import { prepareReply } from "#root/services/discord/ReplyPreparation.ts";
