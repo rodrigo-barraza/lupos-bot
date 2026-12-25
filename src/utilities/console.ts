@@ -18,19 +18,23 @@ export interface StyleOptions {
   color?: string | null;
 }
 
-export function consoleLog(
-  symbol: string,
-  message: string | null | undefined,
-  styleOptions: StyleOptions = {},
-) {
-  const debugLevel = 3;
-  if (!symbol) {
-    return;
-  }
-  const resetStyle = "\x1b[0m";
+const debugLevel = 3;
+const resetStyle = "\x1b[0m";
 
-  const stack = new Error().stack;
-  const callerLine = stack ? stack.split("\n")[2] : "";
+const colorCodes: Record<string, number> = {
+  black: 30,
+  red: 31,
+  green: 32,
+  yellow: 33,
+  blue: 34,
+  magenta: 35,
+  cyan: 36,
+  white: 37,
+  orange: 33,
+};
+
+/** The function named in a line of a stack trace, and its place. */
+function parseCallerLine(callerLine: string) {
   let trimmedCallerLine = callerLine.trim().replace("at ", "");
 
   trimmedCallerLine = trimmedCallerLine
@@ -49,44 +53,11 @@ export function consoleLog(
     funcName = splitString[0];
     lineLocation = splitString[1];
   }
+  return { funcName, lineLocation };
+}
 
-  // --- Constants for styling ---
-  const colorCodes: Record<string, number> = {
-    black: 30,
-    red: 31,
-    green: 32,
-    yellow: 33,
-    blue: 34,
-    magenta: 35,
-    cyan: 36,
-    white: 37,
-    orange: 33,
-  };
-
-  const time = TemporalHelpers.format(TemporalHelpers.now(), "h:mm:ss a");
-
-  let logText = "";
-
-  const location = `\n${resetStyle}\x1b[2m\x1b[3m\x1b[37m(${lineLocation})${resetStyle}`;
-
-  if (debugLevel >= 2) {
-    if (symbol === "<") {
-      logText = `${symbol}${funcName}`;
-    } else if (symbol === ">" || symbol === "=") {
-      logText = `${symbol}${funcName}`;
-    }
-  }
-
-  if (message !== undefined && message !== null) {
-    logText += `\n${message}`;
-  }
-
-  if (debugLevel >= 3) {
-    if (symbol === "<") {
-      logText += location;
-    }
-  }
-
+/** The codes for the styles asked for, the colour last. */
+function styleCodes(styleOptions: StyleOptions): string[] {
   const {
     bold = false,
     faint = false,
@@ -119,19 +90,65 @@ export function consoleLog(
   if (lowerCaseColor && colorCodes[lowerCaseColor]) {
     styleCodeList.push(colorCodes[lowerCaseColor].toString());
   }
+  return styleCodeList;
+}
 
+/** The style a symbol brings of its own. */
+function symbolStyleCodes(symbol: string): string[] {
   if (symbol === "<") {
-    styleCodeList.push("1");
-    styleCodeList.push("34");
+    return ["1", "34"];
   } else if (symbol === ">") {
-    styleCodeList.push("1");
-    styleCodeList.push("32");
+    return ["1", "32"];
   } else if (symbol === ">!") {
-    styleCodeList.push("1");
-    styleCodeList.push("31");
+    return ["1", "31"];
   } else if (symbol === "=") {
-    styleCodeList.push("33");
+    return ["33"];
   }
+  return [];
+}
+
+export function consoleLog(
+  symbol: string,
+  message: string | null | undefined,
+  styleOptions: StyleOptions = {},
+) {
+  if (!symbol) {
+    return;
+  }
+
+  // Read here and nowhere deeper: line 2 is whoever called consoleLog.
+  const stack = new Error().stack;
+  const callerLine = stack ? stack.split("\n")[2] : "";
+  const { funcName, lineLocation } = parseCallerLine(callerLine);
+
+  const time = TemporalHelpers.format(TemporalHelpers.now(), "h:mm:ss a");
+
+  let logText = "";
+
+  const location = `\n${resetStyle}\x1b[2m\x1b[3m\x1b[37m(${lineLocation})${resetStyle}`;
+
+  if (debugLevel >= 2) {
+    if (symbol === "<") {
+      logText = `${symbol}${funcName}`;
+    } else if (symbol === ">" || symbol === "=") {
+      logText = `${symbol}${funcName}`;
+    }
+  }
+
+  if (message !== undefined && message !== null) {
+    logText += `\n${message}`;
+  }
+
+  if (debugLevel >= 3) {
+    if (symbol === "<") {
+      logText += location;
+    }
+  }
+
+  const styleCodeList = [
+    ...styleCodes(styleOptions),
+    ...symbolStyleCodes(symbol),
+  ];
 
   if (logText.length) {
     let finalOutput = `${time} - `;
