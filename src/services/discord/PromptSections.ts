@@ -21,7 +21,7 @@ import {
 import type {
   ConversationPeople,
   TurnSession,
-} from "#root/services/discord/ReplyTurn.ts";
+} from "#root/services/discord/ReplyTurnInput.ts";
 import utilities from "#root/utilities.ts";
 
 /** Who he is, and the server and channel the message was sent in. */

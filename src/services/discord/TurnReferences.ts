@@ -34,7 +34,7 @@ import {
   type ReferenceImage,
   referencesBlock,
 } from "#root/services/discord/ReferenceImages.ts";
-import type { ConversationPeople } from "#root/services/discord/ReplyTurn.ts";
+import type { ConversationPeople } from "#root/services/discord/ReplyTurnInput.ts";
 
 // Canonical Lupos reference for self-portraits: a pinned still of the bot's
 // Discord profile avatar. Attaching it on self-portrait intent keeps him the

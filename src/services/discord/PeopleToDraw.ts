@@ -17,7 +17,7 @@ import {
   hasSelfReferenceRegex,
   type KnownParticipant,
 } from "#root/services/discord/ImageIntent.ts";
-import type { ConversationPeople } from "#root/services/discord/ReplyTurn.ts";
+import type { ConversationPeople } from "#root/services/discord/ReplyTurnInput.ts";
 
 /** What a message says. */
 export const wordsOf = (message: Message): string =>

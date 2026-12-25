@@ -50,7 +50,7 @@ import { attachReferences } from "#root/services/discord/ReferenceImages.ts";
 import type {
   ConversationPeople,
   ReplyTurnInput,
-} from "#root/services/discord/ReplyTurn.ts";
+} from "#root/services/discord/ReplyTurnInput.ts";
 import {
   addSelfPortrait,
   collectReferences,

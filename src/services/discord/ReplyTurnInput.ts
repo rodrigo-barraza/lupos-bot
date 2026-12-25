@@ -1,5 +1,5 @@
 // ============================================================
-// ReplyTurn — what answering a message takes
+// ReplyTurnInput — what answering a message takes
 // ============================================================
 
 import type { Collection, GuildMember, Message, User } from "discord.js";

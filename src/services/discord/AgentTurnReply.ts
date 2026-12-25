@@ -35,7 +35,7 @@ import {
   withoutPassToken,
 } from "#root/services/discord/MessageEnvelope.ts";
 import type PrepTimings from "#root/services/discord/PrepTimings.ts";
-import type { TurnHandles } from "#root/services/discord/ReplyTurn.ts";
+import type { TurnHandles } from "#root/services/discord/ReplyTurnInput.ts";
 import {
   appendVerbatimCodeResults,
   audioOf,
