@@ -17,8 +17,8 @@ import {
   pointForStage,
   startHeist,
   successCount,
-} from "../heistGame.ts";
-import type { HeistCrewMember } from "../heistGame.ts";
+} from "../heistState.ts";
+import type { HeistCrewMember } from "../heistState.ts";
 
 const NOW = 1_800_000_000_000;
 

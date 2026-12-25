@@ -4,8 +4,8 @@ import {
   DEFAULT_ROYALE_PLAYERS,
   MAX_ROYALE_PLAYERS,
   MIN_ROYALE_PLAYERS,
-  executeDeathrollRoyale,
-} from "./deathroll/royale.ts";
+} from "./deathroll/royaleState.ts";
+import { executeDeathrollRoyale } from "./deathroll/royale.ts";
 
 export default {
   data: new SlashCommandBuilder()

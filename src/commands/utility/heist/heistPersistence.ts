@@ -27,7 +27,7 @@ import {
   splitHeistLoot,
 } from "./heistMath.ts";
 import type { HeistOutcome } from "./heistMath.ts";
-import type { HeistCrewMember, HeistState } from "./heistGame.ts";
+import type { HeistCrewMember, HeistState } from "./heistState.ts";
 
 const ACTIVE_HEISTS_COLLECTION = "LuposActiveHeists";
 const HEIST_HISTORY_COLLECTION = "LuposHeistHistory";
