@@ -65,17 +65,24 @@ class YouTubeService {
 
       // if info.formats hasAudio
       // pick highest audioBitrate in info.formats
-      if (!info.formats.some((format: ytdlTypes.videoFormat) => format.hasAudio)) {
+      if (
+        !info.formats.some((format: ytdlTypes.videoFormat) => format.hasAudio)
+      ) {
         return await message.reply("No audio format found for this video!");
       } else {
         console.log("Audio format found!");
       }
-      const audioFormats = info.formats.filter((format: ytdlTypes.videoFormat) => format.hasAudio);
+      const audioFormats = info.formats.filter(
+        (format: ytdlTypes.videoFormat) => format.hasAudio,
+      );
       const highestAudioBitrate = Math.max(
-        ...audioFormats.map((format: ytdlTypes.videoFormat) => format.audioBitrate ?? 0),
+        ...audioFormats.map(
+          (format: ytdlTypes.videoFormat) => format.audioBitrate ?? 0,
+        ),
       );
       const selectedFormat = audioFormats.find(
-        (format: ytdlTypes.videoFormat) => format.audioBitrate === highestAudioBitrate,
+        (format: ytdlTypes.videoFormat) =>
+          format.audioBitrate === highestAudioBitrate,
       );
 
       const stream = ytdl(video.url, {
@@ -127,7 +134,9 @@ class YouTubeService {
         volumeLevel,
       });
 
-      nowPlayingMessage = await (message.channel as TextChannel).send({ embeds: [embed] });
+      nowPlayingMessage = await (message.channel as TextChannel).send({
+        embeds: [embed],
+      });
       YouTubeService.startUpdateInterval();
     } catch (error: unknown) {
       console.error("Error processing queue:", error);
@@ -185,7 +194,9 @@ class YouTubeService {
 
       // Add message when song is added to queue
       if (isQueueProcessing) {
-        const _formatted = utilities.formatPlaybackTime(YouTubeService.getPlaybackDuration());
+        const _formatted = utilities.formatPlaybackTime(
+          YouTubeService.getPlaybackDuration(),
+        );
 
         // grab existing message embed and resend it with updated fields
         const existingEmbedData = nowPlayingMessage!.embeds[0].data;
@@ -260,11 +271,14 @@ class YouTubeService {
       if (connection!.state.status === "ready") {
         resolve();
       } else {
-        connection!.on("stateChange", (oldState: VoiceConnectionState, newState: VoiceConnectionState) => {
-          if (newState.status === "ready") {
-            resolve();
-          }
-        });
+        connection!.on(
+          "stateChange",
+          (oldState: VoiceConnectionState, newState: VoiceConnectionState) => {
+            if (newState.status === "ready") {
+              resolve();
+            }
+          },
+        );
       }
     });
 
@@ -360,7 +374,12 @@ class YouTubeService {
     if (!player) return message.reply("No song is currently playing!");
 
     const args = message.content.split(" ");
-    if (args.length !== 2 || isNaN(Number(args[1])) || Number(args[1]) < 0 || Number(args[1]) > 100) {
+    if (
+      args.length !== 2 ||
+      isNaN(Number(args[1])) ||
+      Number(args[1]) < 0 ||
+      Number(args[1]) > 100
+    ) {
       return message.reply("Please provide a valid volume between 0 and 100.");
     }
 
@@ -496,7 +515,8 @@ class YouTubeService {
 
   private static getPlaybackDuration(): number {
     if (player && "resource" in player.state && player.state.resource) {
-      return (player.state.resource as AudioResource<YouTubeVideo>).playbackDuration;
+      return (player.state.resource as AudioResource<YouTubeVideo>)
+        .playbackDuration;
     }
     return 0;
   }
