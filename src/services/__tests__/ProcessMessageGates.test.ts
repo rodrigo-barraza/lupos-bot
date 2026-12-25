@@ -89,7 +89,7 @@ vi.mock("../discord/DeletedThreadWatch", () => ({ default: {} }));
 
 const botSettings: Record<string, string[]> = {};
 
-const { processMessage } = await import("../DiscordService.ts");
+const { processMessage } = await import("../discord/IncomingMessages.ts");
 const DiscordState = (await import("../discord/DiscordState.ts")).default;
 const { agentTurnRateLimiter } =
   await import("../discord/AgentTurnRateLimiter.ts");

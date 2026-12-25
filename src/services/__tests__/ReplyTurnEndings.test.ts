@@ -95,7 +95,7 @@ vi.mock("#root/services/discord/DeletedThreadWatch.ts", () => ({
   default: {},
 }));
 
-const { processMessage } = await import("../DiscordService.ts");
+const { processMessage } = await import("../discord/IncomingMessages.ts");
 const { default: DiscordState } = await import("../discord/DiscordState.ts");
 const { default: ChannelSessionCache } =
   await import("../discord/ChannelSessionCache.ts");

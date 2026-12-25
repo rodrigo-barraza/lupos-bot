@@ -63,7 +63,7 @@ vi.mock("#root/services/discord/DeletedThreadWatch.ts", () => ({
   default: {},
 }));
 
-const { processMessage } = await import("../DiscordService.ts");
+const { processMessage } = await import("../discord/IncomingMessages.ts");
 
 const client = { user: { id: "1" } };
 

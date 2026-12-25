@@ -22,7 +22,7 @@ vi.mock("#root/wrappers/DiscordWrapper.ts", () => ({
 vi.mock("#root/services/discord/ChannelSessionCache.ts", () => ({
   default: { invalidate: vi.fn() },
 }));
-vi.mock("#root/services/DiscordService.ts", () => ({
+vi.mock("#root/services/discord/IncomingMessages.ts", () => ({
   reanswerAfterShow: vi.fn(async () => state.reanswering),
 }));
 
@@ -37,7 +37,8 @@ const { clearLends, withLentContent } =
 const ChannelSessionCache = (
   await import("#root/services/discord/ChannelSessionCache.ts")
 ).default;
-const { reanswerAfterShow } = await import("#root/services/DiscordService.ts");
+const { reanswerAfterShow } =
+  await import("#root/services/discord/IncomingMessages.ts");
 
 const LUPOS_ID = "1198099566088699904";
 const WHITEMANE_ID = "609471635308937237";

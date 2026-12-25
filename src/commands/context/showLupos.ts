@@ -55,7 +55,7 @@ export async function showMessageToLupos(
 
   const author = shown.member?.displayName ?? shown.author.displayName;
   const { reanswerAfterShow } =
-    await import("#root/services/DiscordService.ts");
+    await import("#root/services/discord/IncomingMessages.ts");
   const reanswering = await reanswerAfterShow(client, shown, user.id).catch(
     (error: unknown) => {
       console.error(

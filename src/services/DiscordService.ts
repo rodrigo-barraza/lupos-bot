@@ -1,924 +1,50 @@
-import { confirmReactionOnly } from "#root/services/discord/ReactionOnlyReply.ts";
-import {
-  type ImageRules,
-  recordImageRules,
-} from "#root/services/discord/ImageRules.ts";
-import { NO_PING } from "#root/services/discord/ReplyDelivery.ts";
-import BotSettingsService from "#root/services/BotSettingsService.ts";
-import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
-import { Collection, ChannelType, EmbedBuilder } from "discord.js";
-import type {
-  Message,
-  Client,
-  GuildMember,
-  User,
-  Presence,
-  VoiceState,
-  PartialMessage,
-  Interaction,
-  ChatInputCommandInteraction,
-  MessageContextMenuCommandInteraction,
-  Guild,
-  TextChannel,
-  Collection as DiscordCollection,
-} from "discord.js";
+import type { Client, Message, PartialMessage, Presence } from "discord.js";
+import type { MongoClient } from "mongodb";
 
-import fs from "node:fs";
-import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { DISCORD_GUILDS } from "@rodrigo-barraza/utilities-library/taxonomy";
 
-import config from "#root/config.ts";
-
-import {
-  DISCORD_GUILDS,
-  DISCORD_USERS,
-} from "@rodrigo-barraza/utilities-library/taxonomy";
-
-import channels from "#root/arrays/channels.ts";
-
-import DiscordWrapper, {
-  isMessageContentWithheld,
-} from "#root/wrappers/DiscordWrapper.ts";
-import YouTubeService from "#root/services/YouTubeService.ts";
-import MongoService from "#root/services/MongoService.ts";
-import PrismService from "#root/services/PrismService.ts";
-import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
-import type { ChatMessage } from "#root/services/AIService.ts";
-import CurrentService from "#root/services/CurrentService.ts";
-
-import BirthdayJob from "#root/jobs/scheduled/BirthdayJob.ts";
-import ActivityRoleAssignmentJob from "#root/jobs/scheduled/ActivityRoleAssignmentJob.ts";
-
-import PermanentTimeOutJob from "#root/jobs/scheduled/PermanentTimeOutJob.ts";
-import RandomTagJob from "#root/jobs/scheduled/RandomTagJob.ts";
-import ServerIconJob from "#root/jobs/scheduled/ServerIconJob.ts";
-import CountdownIconJob from "#root/jobs/scheduled/CountdownIconJob.ts";
-import EventReactJob from "#root/jobs/event-driven/ReactJob.ts";
+import { mode } from "#root/botMode.ts";
 import ActivityGold from "#root/commands/utility/gold/activityGold.ts";
-import { startGoldRecovery } from "#root/commands/utility/gold/recovery.ts";
-
-import utilities from "#root/utilities.ts";
-import type { TransformedPrismResponse } from "#root/types/prism.ts";
-// EXTRACTED MODULES (Phase 1 decomposition)
-import DeletedMessageLogger from "#root/services/discord/DeletedMessageLogger.ts";
-import DiscordState from "#root/services/discord/DiscordState.ts";
+import config from "#root/config.ts";
+import { YOUTUBE_BUTTON_ACTIONS } from "#root/constants.ts";
+import LogFormatter from "#root/formatters/LogFormatter.ts";
+import BotSettingsService from "#root/services/BotSettingsService.ts";
+import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
+import MongoService from "#root/services/MongoService.ts";
+import YouTubeService from "#root/services/YouTubeService.ts";
+import { mentionsBot } from "#root/services/discord/Addressee.ts";
+import ArchiveCatchUp from "#root/services/discord/ArchiveCatchUp.ts";
+import { luposOnReady } from "#root/services/discord/BotReady.ts";
 import ButtonRouter from "#root/services/discord/ButtonRouter.ts";
-import DmInboxService from "#root/services/discord/DmInboxService.ts";
-import { extractContentFromMessages } from "#root/services/discord/ConversationExtractor.ts";
-import type { ExtractContentOptions } from "#root/services/discord/ConversationExtractor.ts";
+import { rescrapeChannels } from "#root/services/discord/ChannelRescrape.ts";
 import ChannelSessionCache from "#root/services/discord/ChannelSessionCache.ts";
-import AIService from "#root/services/AIService.ts";
-import { buildMessageAnnotation } from "#root/services/discord/MessageEnvelope.ts";
-import type { AttachmentPart } from "#root/services/discord/MessageEnvelope.ts";
+import { loadCommands } from "#root/services/discord/CommandLoader.ts";
+import DeletedMessageLogger from "#root/services/discord/DeletedMessageLogger.ts";
+import DeletedThreadWatch from "#root/services/discord/DeletedThreadWatch.ts";
+import DiscordState from "#root/services/discord/DiscordState.ts";
+import { processMessage } from "#root/services/discord/IncomingMessages.ts";
+import { luposOnInteractionCreate } from "#root/services/discord/InteractionDispatch.ts";
+import LaughOnlyAutoMod from "#root/services/discord/LaughOnlyAutoMod.ts";
+import { deleteIfLaugh } from "#root/services/discord/LaughOnlyMessages.ts";
+import { forgetLendIfEdited } from "#root/services/discord/LentMessages.ts";
 import {
-  buildAndGenerateReply,
-  prefetchRepliedImageCaption,
-} from "#root/services/discord/PromptBuilder.ts";
-import type { TurnUsage } from "#root/services/discord/PromptBuilder.ts";
-import PrepTimings from "#root/services/discord/PrepTimings.ts";
-import { heldHistory } from "#root/services/discord/ReplyHistory.ts";
-import { prepareReply } from "#root/services/discord/ReplyPreparation.ts";
-import {
-  drainReplyQueue,
-  reportFailure,
-  stopTypingIfChannelIdle,
-} from "#root/services/discord/ReplyQueue.ts";
-import { isTargetGone } from "#root/services/discord/ReplySender.ts";
-import { AgentStatusTracker } from "#root/services/discord/AgentStatusTracker.ts";
-import {
-  mentionsBot,
-  resolveAddressing,
-} from "#root/services/discord/Addressee.ts";
-import type {
-  AddressingMode,
-  ReplyMode,
-} from "#root/services/discord/Addressee.ts";
-import {
-  agentTurnRateLimiter,
-  RATE_LIMITED_REACTION,
-} from "#root/services/discord/AgentTurnRateLimiter.ts";
-import {
-  AMBIENT_LIMITS,
-  evaluateAmbientInterjection,
-  recordAmbientInterjection,
-} from "#root/services/discord/AmbientInterjection.ts";
-import {
-  buildMemoryParticipants,
-  isVisibleToEveryone,
-} from "#root/services/discord/MemoryExtraction.ts";
-import {
-  tryFoldIntoRunningTurn,
-  pointsIntoRunningTurn,
-  noteMessageChanged,
-} from "#root/services/discord/TurnSteering.ts";
-import type { SteerableTurn } from "#root/services/discord/TurnSteering.ts";
-import {
-  formatEmotionDetail,
-  formatMoodStatusLine,
-  type PrismSomaticSnapshot,
-} from "#root/formatters/SomaticStatsFormatter.ts";
+  luposOnGuildMemberAdd,
+  luposOnGuildMemberRemove,
+  luposOnGuildMemberUpdate,
+  luposOnVoiceStateUpdate,
+} from "#root/services/discord/MemberEvents.ts";
+import { repairUniqueMessageIds } from "#root/services/discord/MessageIdIndex.ts";
 import {
   luposOnReadyDeleteNewAccounts,
   luposOnReadyPurgeYoungAccounts,
   luposOnReadySweepForbiddenCombo,
-  revokeRoleFromAllMembers,
 } from "#root/services/discord/ModerationSweeps.ts";
-// Importing BirthdayOnboarding also registers its "birthday-month-" button handler
-import BirthdayOnboarding from "#root/services/discord/BirthdayOnboarding.ts";
 import { luposOnChannelCreate } from "#root/services/discord/OnboardingDefaults.ts";
-// Importing RolePicker also registers its "pick-role-" button handler
-// with ButtonRouter at module load.
-import { generateRolesEmbedMessage } from "#root/services/discord/RolePicker.ts";
-import { traceIdOf } from "#root/utilities/traceIds.ts";
-import { commandFor, isMessageCommand } from "#root/commands/types.ts";
-import type { RegisteredCommand } from "#root/commands/types.ts";
-import ReactionHighlights from "#root/services/discord/ReactionHighlights.ts";
-import DeletedThreadWatch from "#root/services/discord/DeletedThreadWatch.ts";
 import PresenceTracker from "#root/services/discord/PresenceTracker.ts";
-import { deleteIfLaugh } from "#root/services/discord/LaughOnlyMessages.ts";
-import LaughOnlyAutoMod from "#root/services/discord/LaughOnlyAutoMod.ts";
-import {
-  applyLends,
-  findAnsweredAsk,
-  forgetLendIfEdited,
-  withLentContent,
-} from "#root/services/discord/LentMessages.ts";
-
-import { startCooldown } from "#root/services/discord/CommandCooldowns.ts";
-import LogFormatter from "#root/formatters/LogFormatter.ts";
-
-import {
-  APRIL_FOOLS_MODE,
-  EXPLOSION_GIFS,
-  YOUTUBE_BUTTON_ACTIONS,
-  MONGO_DB_NAME,
-} from "#root/constants.ts";
-import { ensureBotIndexes } from "#root/services/discord/DatabaseIndexes.ts";
-import ArchiveCatchUp from "#root/services/discord/ArchiveCatchUp.ts";
-import { repairUniqueMessageIds } from "#root/services/discord/MessageIdIndex.ts";
-import { rescrapeChannels } from "#root/services/discord/ChannelRescrape.ts";
-import CensorService from "#root/services/CensorService.ts";
-import {
-  kickIfTooNew,
-  kickIfForbiddenCombo,
-} from "#root/services/AccountGuardService.ts";
-import { mode } from "#root/botMode.ts";
-
-/**
- * Session bookkeeping after the bot's reply lands in Discord: mark the
- * posted message ids as already-represented (the frozen assistant turn
- * carries their raw text), and freeze a <message-annotation> turn for
- * any posted media so its URL handles stay reachable for follow-up
- * tool chains (rotate/trim/remix) without re-processing the message.
- */
-/**
- * Keep the in-world rules of the picture this reply posted, keyed to the
- * message that carries it. Fire-and-forget: a failed write loses the
- * rules of one picture, never the reply.
- */
-function keepPostedImageRules(
-  mongo: import("mongodb").MongoClient,
-  sentMessages: Message[],
-  rules: ImageRules | null,
-  imageBytes: Buffer | null,
-  parentMessageIds: string[],
-): void {
-  if (!rules) return;
-  const carrier = sentMessages.find((sentMessage) =>
-    sentMessage.attachments?.some((attachment) =>
-      Boolean(attachment.contentType?.startsWith("image/")),
-    ),
-  );
-  if (!carrier) return;
-  recordImageRules(mongo, carrier, rules, imageBytes, parentMessageIds).catch(
-    (error: unknown) =>
-      console.warn(
-        `⚠️ [DiscordService] Could not keep image rules for ${carrier.id}: ${(error as Error)?.message ?? error}`,
-      ),
-  );
-}
-
-function recordSessionReplyPosts(
-  channelId: string,
-  sentMessages: Message[],
-): void {
-  if (!sentMessages.length) return;
-  ChannelSessionCache.recordBotPosts(
-    channelId,
-    sentMessages.map((sentMessage) => sentMessage.id),
-  );
-
-  const annotationTurns: ChatMessage[] = [];
-  for (const sentMessage of sentMessages) {
-    const attachments: AttachmentPart[] = [];
-    for (const attachment of sentMessage.attachments?.values() ?? []) {
-      const kind = attachment.contentType?.startsWith("image/")
-        ? "image"
-        : attachment.contentType?.startsWith("video/")
-          ? "video"
-          : attachment.contentType?.startsWith("audio/")
-            ? "audio"
-            : "file";
-      const mediaUrl = attachment.proxyURL || attachment.url;
-      attachments.push({
-        kind,
-        description: attachment.description || attachment.name || undefined,
-        ...(attachment.size
-          ? { sizeMb: (attachment.size / 1024 / 1024).toFixed(2) }
-          : {}),
-        ...(mediaUrl?.startsWith("http") ? { url: mediaUrl } : {}),
-      });
-    }
-    if (!attachments.length) continue;
-    const annotation = buildMessageAnnotation({
-      forId: sentMessage.id,
-      attachments,
-    });
-    if (annotation) {
-      annotationTurns.push({ role: "system", content: annotation });
-    }
-  }
-  if (annotationTurns.length) {
-    ChannelSessionCache.appendFrozenTurns(channelId, annotationTurns);
-  }
-}
-
-async function replyMessage(
-  queuedDatum: {
-    message: import("discord.js").Message;
-    recentMessages: import("discord.js").Collection<
-      string,
-      import("discord.js").Message
-    >;
-    actionType?: string;
-    replyMode?: ReplyMode;
-    timings?: PrepTimings;
-  },
-  localMongo: import("mongodb").MongoClient,
-  steering: SteerableTurn | null = null,
-) {
-  // Handles incoming Discord messages and message updates
-  const message = queuedDatum.message;
-  // Messages someone showed him ("Show Lupos") read as they were shown.
-  // Applied as the turn starts, so a message shown while it queued counts.
-  applyLends(queuedDatum.recentMessages);
-  const timings =
-    queuedDatum.timings ?? new PrepTimings(message.createdTimestamp);
-  timings.recordQueueWait();
-  const actionType = queuedDatum.actionType;
-  const replyMode = queuedDatum.replyMode ?? "mention";
-
-  const client = message.client;
-  const guild = (message as Message).guild;
-  const channel = (message as Message).channel;
-  const member = (message as Message).member;
-  const user = message.author;
-  const combinedNames = utilities.getCombinedNamesFromUserOrMember({
-    member,
-    user,
-  });
-
-  CurrentService.setUser(user);
-  CurrentService.setMessage(message);
-  CurrentService.setStartTime(Date.now());
-  CurrentService.setTraceId(traceIdOf(message));
-
-  // Check if message was deleted before we start processing
-  if (DiscordState.isMessageCancelled((message as Message).id)) {
-    console.log(
-      `🗑️ [DiscordService] Message ${(message as Message).id} was deleted before processing started, skipping.`,
-    );
-    return;
-  }
-
-  // An uninvited interjection that sat in the reply queue behind other
-  // turns has missed its moment — drop it rather than answer stale chat.
-  if (
-    replyMode === "ambient" &&
-    Date.now() - (message as Message).createdTimestamp >
-      AMBIENT_LIMITS.maxQueueDelayMs
-  ) {
-    console.log(
-      `🌙 [DiscordService] Dropped ambient turn for ${(message as Message).id} — waited too long in the queue.`,
-    );
-    return;
-  }
-
-  let combinedGuildInformation: string | null = null;
-  let combinedChannelInformation: string | null = null;
-
-  // Live presence statuses for the whole reply lifecycle — "👀 Reading…",
-  // "🤔 Thinking…", tool-by-tool progress, then a recap that yields
-  // to his current mood after a few seconds.
-  const statusTracker = new AgentStatusTracker({
-    pushStatus: (status) =>
-      DiscordUtilityService.setUserActivity(client, status),
-    fetchIdleStatus: async () => {
-      const snapshot =
-        (await PrismService.getSomaticSnapshot()) as unknown as PrismSomaticSnapshot;
-      if (!snapshot?.emotion) return null;
-      return formatMoodStatusLine(formatEmotionDetail(snapshot.emotion));
-    },
-  });
-
-  const start = performance.now();
-
-  if (guild) {
-    combinedGuildInformation =
-      utilities.getCombinedGuildInformationFromGuild(guild) || null;
-    combinedChannelInformation =
-      utilities.getCombinedChannelInformationFromChannel(
-        channel as import("discord.js").TextChannel,
-      ) || null;
-    console.log(
-      ...LogFormatter.receivedGuildMessage(
-        message as Message,
-        actionType || "",
-      ),
-    );
-  } else {
-    console.log(
-      ...LogFormatter.receivedDirectMessage(
-        message as Message,
-        actionType || "",
-      ),
-    );
-  }
-
-  // Emoji reactions are no longer pre-generated here — the agent reacts
-  // autonomously via the react_to_discord_message tool (message ids ride
-  // in the <discord-message> envelopes).
-
-  // Image detection is no longer needed — the agent decides autonomously
-  // whether to generate images via the generate_image tool.
-
-  // Extract content from recent messages — either the full heuristic
-  // window (rebaseline) or only the slice newer than the piggyback
-  // session's watermark, so the frozen history keeps its exact bytes
-  // and the provider's prompt cache stays warm across rapid triggers.
-  const sessionChannelId = (message as Message).channel.id;
-  const heuristicWindowSize =
-    await AIService.generateTextDetermineHowManyMessagesToFetch(
-      (message as Message).content,
-      message,
-      "",
-    );
-  const sessionPlan = ChannelSessionCache.planFor({
-    channelId: sessionChannelId,
-    recentMessageIds: [...queuedDatum.recentMessages.keys()],
-    windowSize: heuristicWindowSize,
-  });
-  const piggybackPlan = sessionPlan.mode === "piggyback" ? sessionPlan : null;
-  if (!piggybackPlan) {
-    console.log(
-      `🧩 [DiscordService] Session rebaseline for channel ${sessionChannelId}: ${sessionPlan.mode === "rebaseline" ? sessionPlan.reason : ""}`,
-    );
-  }
-  const extractOptions: ExtractContentOptions = {
-    ...(piggybackPlan
-      ? {
-          afterId: piggybackPlan.session.watermarkId,
-          skipMessageIds: piggybackPlan.skipIds,
-          extraInContextIds: piggybackPlan.session.messageIds,
-        }
-      : { windowSize: heuristicWindowSize }),
-    // The replied-to image's caption the prompt will need runs alongside
-    // the history extraction instead of after it.
-    onWindowSelected: (windowMessages) =>
-      prefetchRepliedImageCaption({
-        message: message as Message,
-        recentMessages: queuedDatum.recentMessages,
-        extractedMessageIds: new Set(
-          windowMessages.map((windowMessage) => windowMessage.id),
-        ),
-        localMongo,
-      }),
-    timings,
-  };
-
-  const {
-    conversation: extractedConversation,
-    memberMentionsCollection,
-    messagesEmojisCollection,
-    messagesImagesCollection,
-    participantsAvatarsCollection,
-    participantsCollection,
-    participantsMembersCollection,
-    participantsUsersCollection,
-    representedMessageIds,
-    userMentionsCollection,
-  } = await timings.time("extract", () =>
-    extractContentFromMessages(queuedDatum, localMongo, extractOptions),
-  );
-
-  const conversation = piggybackPlan
-    ? [...piggybackPlan.session.frozenConversation, ...extractedConversation]
-    : extractedConversation;
-
-  // Check if message was deleted during content extraction
-  if (DiscordState.isMessageCancelled((message as Message).id)) {
-    console.log(
-      `🗑️ [DiscordService] Message ${(message as Message).id} was deleted during content extraction, aborting.`,
-    );
-    statusTracker.finishCancelled();
-    stopTypingIfChannelIdle(sessionChannelId);
-    CurrentService.clearTraceId();
-    return;
-  }
-
-  const {
-    generatedText,
-    image,
-    audioRef,
-    videoUrl,
-    imageUrl,
-    imagePrompt,
-    imageRules,
-    imageRuleParentIds,
-    passed,
-    reactionOnly,
-    spent,
-  } = await buildAndGenerateReply({
-    conversation: conversation as unknown as Record<string, unknown>[],
-    memberMentionsCollection,
-    messagesEmojisCollection,
-    messagesImagesCollection,
-    participantsAvatarsCollection:
-      participantsAvatarsCollection as import("discord.js").Collection<
-        string,
-        string
-      >,
-    participantsCollection:
-      participantsCollection as unknown as import("discord.js").Collection<
-        string,
-        GuildMember | User | { id: string }
-      >,
-    participantsMembersCollection,
-    participantsUsersCollection,
-    queuedDatum,
-    userMentionsCollection,
-    localMongo,
-    statusTracker,
-    session: {
-      channelId: sessionChannelId,
-      piggyback: !!piggybackPlan,
-      representedMessageIds,
-      cumulativeParticipantUserIds:
-        piggybackPlan?.session.participantUserIds ?? [],
-    },
-    replyMode,
-    ...(steering && { steering }),
-    timings,
-  });
-
-  // Deleted while the reply was generated (an abandoned agent turn comes
-  // back empty) — checked before the empty-reply fallback, which would
-  // otherwise report a failure to a message that is gone.
-  if (DiscordState.isMessageCancelled((message as Message).id)) {
-    console.log(
-      `🗑️ [DiscordService] Message ${(message as Message).id} was deleted during reply generation, not sending reply.`,
-    );
-    ChannelSessionCache.invalidate(sessionChannelId);
-    statusTracker.finishCancelled();
-    return;
-  }
-
-  const nothingToPost =
-    !generatedText && !image && !audioRef && !videoUrl && !imageUrl;
-
-  // Unaddressed and he chose silence ([[pass]]): post nothing, leave the
-  // channel session as it was (PromptBuilder skipped the commit), and
-  // stop typing unless another reply for this channel is queued. An
-  // ambient turn that failed or came back empty is silent too — the
-  // failure line below is for people who actually asked him something.
-  // Addressed, and his reaction was the whole answer: no words, but the
-  // reaction must be there for the person who asked (ReactionOnlyReply).
-  if (reactionOnly) {
-    let delivered = false;
-    try {
-      const outcome = await confirmReactionOnly(message as Message);
-      if (outcome !== "reacted") {
-        console.warn(
-          `🫡 [DiscordService] Reaction-only answer to ${(message as Message).id} had no reaction on it: ${outcome}.`,
-        );
-      }
-      // Delivered only when the member can see it: his reaction is
-      // there, or the fallback went out. A deleted message or a check
-      // that could not be made answers no one, so folded follow-ups are
-      // handed back to be answered on their own.
-      delivered = outcome === "reacted" || outcome.startsWith("fallback");
-    } catch (error: unknown) {
-      console.warn(
-        `❌ [DiscordService] Reaction-only answer to ${(message as Message).id} could not be shown: ${String(error)}`,
-      );
-      statusTracker.finishError();
-    }
-    if (delivered) {
-      if (steering) steering.delivered = true;
-      statusTracker.finishSuccess();
-      void recordReplyMetrics(localMongo, message, spent);
-    } else {
-      statusTracker.finishCancelled();
-    }
-    stopTypingIfChannelIdle(sessionChannelId);
-    CurrentService.clearTraceId();
-    return;
-  }
-
-  if (passed || (replyMode === "ambient" && nothingToPost)) {
-    if (!passed) ChannelSessionCache.invalidate(sessionChannelId);
-    statusTracker.finishCancelled();
-    stopTypingIfChannelIdle(sessionChannelId);
-    CurrentService.clearTraceId();
-    return;
-  }
-
-  if (nothingToPost) {
-    // The committed session expects this turn's reply to exist in the
-    // channel — without one, the frozen history would drift from Discord.
-    ChannelSessionCache.invalidate(sessionChannelId);
-    statusTracker.finishError();
-    await reportFailure(message);
-
-    console.error(`❌ [DiscordService:replyMessage] NO RESPONSE GENERATED
-${member ? `Member: ${combinedNames}` : `User: ${combinedNames}`}
-${combinedGuildInformation ? `Guild: ${combinedGuildInformation}` : "Direct Message"}
-${combinedChannelInformation ? `Channel: ${combinedChannelInformation}` : ""}
-${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.getDiscordMessageUrl(guild?.id || "", channel?.id || "", (message as Message).id)}` : ""}`);
-    return;
-  }
-  // SEND THE REPLY
-  try {
-    await message.fetch();
-
-    const { sentMessages } = await DiscordUtilityService.sendMessageInChunks(
-      "reply",
-      message,
-      generatedText,
-      image as Buffer | null,
-      // The generate_image prompt names the attachment, so a later rebuild
-      // of the context can say what the picture shows.
-      imagePrompt ?? null,
-      audioRef,
-      videoUrl,
-      imageUrl,
-      { ambient: replyMode === "ambient" },
-    );
-    if (steering) steering.delivered = true;
-    recordSessionReplyPosts(sessionChannelId, sentMessages);
-    keepPostedImageRules(
-      localMongo,
-      sentMessages,
-      imageRules ?? null,
-      image as Buffer | null,
-      imageRuleParentIds ?? [],
-    );
-    // Reply landed — replace the live status with the persistent recap.
-    statusTracker.finishSuccess();
-  } catch (error: unknown) {
-    // Still there, so whoever asked is told (ReplyQueue).
-    if (!isTargetGone(error)) throw error;
-    ChannelSessionCache.invalidate(sessionChannelId);
-    statusTracker.finishError();
-    console.warn(`❌ [DiscordService:replyMessage] MESSAGE GONE: ${error}
-    ${member ? `Member: ${combinedNames}` : `User: ${combinedNames}`}
-    ${combinedGuildInformation ? `Guild: ${combinedGuildInformation}` : "Direct Message"}
-    ${combinedChannelInformation ? `Channel: ${combinedChannelInformation}` : ""}
-    ${combinedGuildInformation && combinedChannelInformation ? `URL: ${utilities.getDiscordMessageUrl(guild?.id || "", channel?.id || "", (message as Message).id)}` : ""}`);
-    return;
-  }
-
-  DiscordState.lastMessageSentTime = TemporalHelpers.nowISO();
-  CurrentService.setEndTime(Date.now());
-
-  // Fire-and-forget memory extraction from the conversation — only where
-  // @everyone can read along, so nothing said in a private channel
-  // resurfaces as a "memory" somewhere public.
-  const guildId = (message as Message).guildId;
-  if (
-    guildId &&
-    conversation?.length > 0 &&
-    isVisibleToEveryone((message as Message).channel)
-  ) {
-    const memoryParticipants = buildMemoryParticipants(
-      participantsCollection,
-      memberMentionsCollection,
-    );
-    if (memoryParticipants.length > 0) {
-      // Only send the last ~10 user messages for extraction (skip system/assistant)
-      const recentUserMessages = conversation
-        .filter((m: ChatMessage) => m.role === "user")
-        .slice(-10);
-
-      PrismService.extractMemories({
-        guildId,
-        channelId: (message as Message).channel?.id || "",
-        messages: recentUserMessages,
-        participants: memoryParticipants,
-        sourceMessageId: (message as Message).id,
-        traceId: CurrentService.getTraceId() || undefined,
-      })
-        .then((result: TransformedPrismResponse) => {
-          if (result?.count && result.count > 0) {
-            console.log(
-              `🧠 [DiscordService] Extracted ${result.count} memory/memories from conversation.`,
-            );
-          }
-        })
-        .catch((error: Error) => {
-          console.warn(
-            `🧠 [DiscordService] Memory extraction failed: ${error.message}`,
-          );
-        });
-    }
-  }
-
-  const end = performance.now();
-  const duration = end - start;
-
-  if (guild) {
-    console.log(
-      ...LogFormatter.replyGuildMessageSuccess(
-        message,
-        generatedText || "",
-        duration,
-      ),
-    );
-  } else {
-    console.log(
-      ...LogFormatter.replyDirectMessageSuccess(
-        message,
-        generatedText || "",
-        duration,
-      ),
-    );
-  }
-
-  void recordReplyMetrics(localMongo, message, spent);
-  CurrentService.clearTraceId();
-
-  return;
-}
-
-/**
- * Queue, as their own turns, the follow-ups a finished turn took in
- * (TurnSteering) but did not answer — it failed, was abandoned, its reply
- * never posted, or the follow-up only reached it as it ended. They pass
- * the turn allowance then, like any turn (a fold itself is free).
- */
-async function requeueUnansweredFolds(
-  client: Client,
-  localMongo: import("mongodb").MongoClient,
-  steering: SteerableTurn,
-) {
-  const queued: Promise<void>[] = [];
-  for (const { message, replyMode } of await steering.settle()) {
-    if (DiscordState.isMessageCancelled(message.id)) continue;
-    console.log(
-      `🧵 [DiscordService] Follow-up ${message.id} was not answered by the turn it joined — queueing it as its own turn.`,
-    );
-    if (!(await admitAgentTurn(message))) continue;
-    // Each takes its place at once: the next one is not to wait until this
-    // one is answered, behind whatever is asked meanwhile.
-    queued.push(
-      acceptAndQueueReply(
-        client,
-        localMongo,
-        message,
-        "CREATE",
-        replyMode,
-      ).catch((error: unknown) =>
-        console.error(
-          `❌ [DiscordService] Could not queue follow-up ${message.id}:`,
-          error,
-        ),
-      ),
-    );
-  }
-  await Promise.all(queued);
-}
-
-/**
- * Start one job or boot step in the background. Its failure, now or later,
- * is logged under its name and never reaches the ones started after it.
- */
-function startIndependently(name: string, start: () => unknown) {
-  const started = (async () => {
-    await start();
-  })();
-  started.catch((error: unknown) =>
-    console.error(`❌ [DiscordService] ${name} failed to start:`, error),
-  );
-}
-
-async function luposOnReady(
-  client: Client,
-  { mongo }: { mongo: import("mongodb").MongoClient },
-) {
-  console.log(...LogFormatter.botReady(client));
-  consoleLogAllGuilds(client);
-
-  startIndependently("Database indexes", () =>
-    ensureBotIndexes(mongo.db(MONGO_DB_NAME)),
-  );
-
-  // Every process that answers clicks finishes what the last one left, also
-  // under maintenance: the games stay open then.
-  if (mode !== "messages") startGoldRecovery(client);
-
-  // Warm up the Discord REST connection pool — the first REST call after
-  // gateway connect can stall on DNS/TLS in Docker (Synology bridge network).
-  // Issuing a lightweight call here primes the pool so sendTyping() doesn't hang.
-  try {
-    if (client.application) {
-      await client.application.fetch();
-      console.log("🔌 [DiscordService] REST connection pool warmed up");
-    }
-  } catch (error: unknown) {
-    console.warn(
-      `⚠️ [DiscordService] REST warmup failed: ${(error as Error).message}`,
-    );
-  }
-
-  // ─── Maintenance Gate ──────────────────────────────────────────
-  if (config.UNDER_MAINTENANCE) {
-    if (client.user) {
-      client.user.setPresence({
-        activities: [{ name: "🚧 Under maintenance 🚧", type: 4 }],
-        status: "idle",
-      });
-    }
-    console.log(
-      "🚧 Lupos is under maintenance — skipping normal initialization.",
-    );
-    return;
-  }
-
-  DiscordUtilityService.setUserActivity(
-    client,
-    APRIL_FOOLS_MODE ? `:3` : `Don't @ me...`,
-  );
-
-  if (mode !== "messages") {
-    // ─── What one process does for all: role picker, sweeps, jobs ──
-
-    startIndependently("Archive catch-up", () =>
-      ArchiveCatchUp.start(client, mongo),
-    );
-    startIndependently("Role picker refresh", () =>
-      generateRolesEmbedMessage(client),
-    );
-
-    // ─── Boot sweeps (config-gated, default OFF) ──────────────────
-    // These used to run unconditionally on every `services` boot. They are
-    // destructive (mass kick / bulk role strip), so they now fail safe and
-    // must be explicitly opted into via env flags set to the literal "true".
-    if (config.ENABLE_BOOT_ACCOUNT_SWEEP) {
-      // Sweep existing members: kick accounts < 4 weeks old that joined while bot was offline
-      startIndependently("Boot account sweep", () =>
-        luposOnReadyDeleteNewAccounts(client),
-      );
-    } else {
-      console.log(
-        "⏭️ [luposOnReady] Boot account sweep skipped — set ENABLE_BOOT_ACCOUNT_SWEEP=true to enable.",
-      );
-    }
-
-    if (config.ENABLE_BOOT_ROLE_REVOKE) {
-      // Bulk role revocation — strip target role from all members in the specified guild
-      startIndependently("Boot role revoke", () =>
-        revokeRoleFromAllMembers(client),
-      );
-    } else {
-      console.log(
-        "⏭️ [luposOnReady] Boot role revoke skipped — set ENABLE_BOOT_ROLE_REVOKE=true to enable.",
-      );
-    }
-
-    if (config.ROLE_ID_BIRTHDAY_MONTH) {
-      startIndependently("BirthdayJob", () =>
-        BirthdayJob.startJob(client, mongo),
-      );
-    }
-
-    // Agent reminders (schedule_discord_reminder) — delivered from Mongo
-    // every 30s; one process only, like the other scheduled jobs.
-    startIndependently("RemindersJob", async () => {
-      const { default: RemindersJob } =
-        await import("#root/jobs/scheduled/RemindersJob.ts");
-      return RemindersJob.startJob(client);
-    });
-
-    if (config.EMOJI_ID_FLAG && config.ROLE_ID_FLAG) {
-      startIndependently("ReactJob", () => EventReactJob.startJob(client));
-    }
-
-    startIndependently("PermanentTimeOutJob", () =>
-      PermanentTimeOutJob.startJob(client),
-    );
-
-    // The laugh-only rule while message content is withheld: an AutoMod
-    // rule finds the laughs, the execution handler deletes them.
-    startIndependently("LaughOnlyAutoMod", () =>
-      LaughOnlyAutoMod.start(client),
-    );
-
-    // Silent voice-presence gold (1g/min with ≥2 humans, capped daily)
-    startIndependently("Voice gold sweep", () =>
-      ActivityGold.startVoiceGoldSweep(client),
-    );
-
-    if (
-      config.CHANNEL_ID_POLITICS &&
-      config.ROLE_ID_YAPPER &&
-      config.ROLE_ID_REACTOR
-    ) {
-      const activityRoles = {
-        client,
-        mongo,
-        primaryChannelId: config.CHANNEL_ID_POLITICS as string,
-        roleIdYapper: config.ROLE_ID_YAPPER,
-        roleIdReactor: config.ROLE_ID_REACTOR,
-        periodMinutes: 60,
-        intervalMinutes: 1,
-      };
-      startIndependently("ActivityRoleAssignmentJob", () =>
-        ActivityRoleAssignmentJob.startJob(activityRoles),
-      );
-    }
-  } else if (mode === "messages") {
-    // Reset bot nickname to "Lupos" in specific guild on startup
-    try {
-      const targetGuild = client.guilds.cache.get(
-        config.GUILD_ID_GROBBULUS as string,
-      );
-      if (targetGuild) {
-        const botMember = await targetGuild.members.fetch(client.user!.id);
-        if (botMember) {
-          await botMember.setNickname("Lupos");
-          console.log(
-            `Bot nickname reset to "Lupos" in guild ${targetGuild.name}`,
-          );
-        }
-      }
-    } catch (error: unknown) {
-      console.error("Failed to reset bot nickname on startup:", error);
-    }
-
-    // April Fools: Random tag job
-    if (APRIL_FOOLS_MODE) {
-      startIndependently("RandomTagJob", () =>
-        RandomTagJob.startJob({
-          client,
-          guildId: config.GUILD_ID_PRIMARY as string,
-          channelId: config.CHANNEL_ID_POLITICS as string,
-        }),
-      );
-
-      // April Fools: Server icon rotation
-      startIndependently("ServerIconJob", () =>
-        ServerIconJob.startJob({
-          client,
-          guildId: config.GUILD_ID_PRIMARY as string,
-        }),
-      );
-    }
-  }
-
-  // Countdown icon overlays — run in ALL modes (daily countdown on guild icon)
-  const countdownIconDefinitions = [
-    {
-      guildId: config.GUILD_ID_PRIMARY,
-      targetDateString: config.COUNTDOWN_ICON_TARGET_DATE,
-      baseIconFilename: "base-icon.gif",
-      baseIconFallbackUrl:
-        "https://cdn.discordapp.com/attachments/634583290984136716/1524160419399467168/whitemane-icon-fire-ashes-final.gif",
-    },
-    {
-      guildId: config.GUILD_ID_CLOCK_CREW,
-      targetDateString: config.COUNTDOWN_ICON_TARGET_DATE_CLOCK_CREW,
-      baseIconFilename: "clock-crew-base-icon.png",
-    },
-  ];
-  const activeCountdownDefinitions = countdownIconDefinitions.filter(
-    (definition) => definition.guildId && definition.targetDateString,
-  );
-  for (const definition of activeCountdownDefinitions) {
-    startIndependently(`Countdown icon of ${definition.guildId}`, async () => {
-      const { parseTargetDateString } =
-        await import("#root/utilities/CountdownIconOverlay.ts");
-      return CountdownIconJob.startJob({
-        client,
-        guildId: definition.guildId as string,
-        targetDate: parseTargetDateString(
-          definition.targetDateString as string,
-        ),
-        baseIconFilename: definition.baseIconFilename,
-        baseIconFallbackUrl: definition.baseIconFallbackUrl,
-      });
-    });
-  }
-}
+import ReactionHighlights from "#root/services/discord/ReactionHighlights.ts";
+import { noteMessageChanged } from "#root/services/discord/TurnSteering.ts";
+import utilities from "#root/utilities.ts";
+import DiscordWrapper from "#root/wrappers/DiscordWrapper.ts";
 
 async function luposOnReadyReports(client: Client) {
   utilities.consoleLog("<", "luposOnReadyReports");
@@ -932,7 +58,7 @@ async function luposOnReadyReports(client: Client) {
 
 async function luposOnReadyCloneMessages(
   client: Client,
-  { localMongo }: { localMongo: import("mongodb").MongoClient },
+  { localMongo }: { localMongo: MongoClient },
 ) {
   await DiscordUtilityService.fetchAndSaveAllServerMessages(
     client,
@@ -949,491 +75,9 @@ async function luposOnReadyCloneMessages(
 
 async function luposOnReadyDeleteDuplicateMessages(
   client: Client,
-  { localMongo }: { localMongo: import("mongodb").MongoClient },
+  { localMongo }: { localMongo: MongoClient },
 ) {
   await repairUniqueMessageIds(localMongo);
-}
-
-/**
- * Check if a message or its replied-to message contains flagged words.
- * If flagged, sends a reply and returns true; otherwise returns false.
-
- */
-async function rejectIfFlaggedContent(message: Message) {
-  const FLAGGED_REPLY = "beep boop, no slurs, ya dumbass";
-
-  // Check direct message content
-  if (
-    (message as Message).content &&
-    CensorService.containsFlaggedWords((message as Message).content)
-  ) {
-    console.log(
-      `⛔ [DiscordService] Message contains flagged words, ignoring.`,
-    );
-    try {
-      await message.reply({ content: FLAGGED_REPLY, ...NO_PING });
-    } catch (error: unknown) {
-      console.log("Error sending flagged words response:", error);
-    }
-    return true;
-  }
-
-  // Check replied-to message content
-  if (message.reference && (message.reference.messageId as string)) {
-    try {
-      const repliedMessage = withLentContent(
-        await (message as Message).channel.messages.fetch(
-          message.reference.messageId as string,
-        ),
-      );
-      if (
-        repliedMessage.content &&
-        CensorService.containsFlaggedWords(repliedMessage.content)
-      ) {
-        console.log(
-          `⛔ [DiscordService] Replied message contains flagged words, ignoring.`,
-        );
-        try {
-          await message.reply({ content: FLAGGED_REPLY, ...NO_PING });
-        } catch (error: unknown) {
-          console.log("Error sending flagged words response:", error);
-        }
-        return true;
-      }
-    } catch (error: unknown) {
-      console.log("Error fetching replied message:", error);
-    }
-  }
-
-  return false;
-}
-
-/**
- * Send a self-destructing maintenance mode countdown message.
- * Randomly selects an explosion GIF and counts down from 10s before deleting.
-
- */
-async function sendMaintenanceCountdown(message: Message) {
-  let secondsRemaining = 10;
-  const randomExplosionGif =
-    EXPLOSION_GIFS[Math.floor(Math.random() * EXPLOSION_GIFS.length)];
-
-  try {
-    const sentMessage = await message.reply({
-      content: `I AM CURRENTLY UNDER MAINTENANCE, TRY AGAIN LATER.\nMESSAGE SELF DESTRUCTING IN ${secondsRemaining} SECONDS`,
-      ...NO_PING,
-    });
-
-    const interval = setInterval(async () => {
-      secondsRemaining--;
-      try {
-        if (secondsRemaining <= 0) {
-          clearInterval(interval);
-          await sentMessage.delete();
-        } else if (secondsRemaining < 3) {
-          await sentMessage.edit(randomExplosionGif);
-        } else {
-          await sentMessage.edit(
-            `I AM CURRENTLY UNDER MAINTENANCE, TRY AGAIN LATER.\nMESSAGE SELF DESTRUCTING IN ${secondsRemaining} SECONDS`,
-          );
-        }
-      } catch (error: unknown) {
-        console.error(error);
-        clearInterval(interval);
-      }
-    }, 1000);
-  } catch (error: unknown) {
-    console.error(error);
-  }
-}
-
-/** Whether the author is on an ignore list or holds an ignored role. */
-function isIgnoredAuthor(message: Message) {
-  if (BotSettingsService.get("USER_IDS_IGNORE").includes(message.author.id)) {
-    return true;
-  }
-  const member = (message as Message).member;
-  return Boolean(
-    member?.roles.cache.some((role: import("discord.js").Role) =>
-      BotSettingsService.get("ROLES_IDS_IGNORE").includes(role.id),
-    ),
-  );
-}
-
-/**
- * Take a turn from the author's agent-turn allowance. Over the limit the
- * message gets one ⏳ reaction instead of a reply.
- */
-async function admitAgentTurn(message: Message) {
-  const verdict = agentTurnRateLimiter.consume(message.author.id);
-  if (!verdict) return true;
-  console.log(
-    `⏳ [processMessage] ${message.author.username} hit the ${verdict} agent-turn limit — reacting instead of replying.`,
-  );
-  try {
-    await message.react(RATE_LIMITED_REACTION);
-  } catch (error: unknown) {
-    console.warn(
-      `⚠️ [processMessage] Could not add the rate-limit reaction: ${(error as Error).message}`,
-    );
-  }
-  return false;
-}
-
-async function processMessage(
-  client: Client,
-  {
-    localMongo,
-  }: {
-    mongo: import("mongodb").MongoClient;
-    localMongo: import("mongodb").MongoClient;
-  },
-  message: Message,
-  actionType: string,
-) {
-  const isDirectMessage = (message as Message).channel.type === ChannelType.DM;
-  const isSelfMessage = message.author.id === client.user!.id;
-  const isDirectMessageFromSelf = isDirectMessage && isSelfMessage;
-  const isMessageFromBot = message.author.bot;
-  const isMentioningBot = isDirectMessage || mentionsBot(message, client.user!);
-
-  if ((message as Message).guildId === (config.GUILD_ID_GROBBULUS as string)) {
-    return;
-  }
-
-  // A listed member's NEW laugh-only messages ("lol", "lmao", "haha", …),
-  // and laughs with one word ("what lmao"), are deleted as they arrive and
-  // never reach the rest of the pipeline.
-  // This reads the content; while Discord withholds it, LaughOnlyAutoMod
-  // deletes them instead.
-  if (
-    actionType === "CREATE" &&
-    !isDirectMessage &&
-    !isMessageFromBot &&
-    BotSettingsService.get("USER_IDS_LAUGH_ONLY_DELETED").includes(
-      message.author.id,
-    ) &&
-    (await deleteIfLaugh(message))
-  ) {
-    return;
-  }
-
-  if (
-    BotSettingsService.get("USER_IDS_DISALLOWED").includes(message.author.id)
-  ) {
-    return;
-  }
-
-  // Lupos never converses over DMs — the birthday onboarding prompt
-  // (button interactions) is the only DM surface. Incoming DMs are
-  // relayed to #dm-inbox in Lupos Logs so replies (e.g. to the invite
-  // campaign) are seen; fire-and-forget so a relay hiccup can't block
-  // the pipeline.
-  if (isDirectMessage) {
-    if (!isSelfMessage && !isMessageFromBot && actionType === "CREATE") {
-      void DmInboxService.relayDirectMessage(client, message);
-    }
-    return;
-  }
-
-  // Is this message talking TO Lupos — an @-mention, a reply to one of
-  // his messages (ping on or off), or his name used vocatively? Bots
-  // (himself included) only ever count by mention, as before, and are
-  // dropped below either way.
-  const resolvedAddressing: AddressingMode | null =
-    isSelfMessage || isMessageFromBot
-      ? isMentioningBot
-        ? "mention"
-        : null
-      : await resolveAddressing(message, client.user!);
-  // Without the MessageContent intent a reply with its ping off arrives
-  // with its content withheld (an @-mention still carries it) — Lupos
-  // can't read it, so it doesn't count as talking to him.
-  // A reply its author makes, under a picture, while their own turn is
-  // running ("no, this one") points that turn at it: it counts as a
-  // reply to him, so it folds into the turn (or queues) like one.
-  const pointing =
-    !resolvedAddressing &&
-    actionType === "CREATE" &&
-    !isSelfMessage &&
-    !isMessageFromBot &&
-    !isIgnoredAuthor(message) &&
-    pointsIntoRunningTurn(message as Message);
-  const addressing: AddressingMode | null =
-    (resolvedAddressing === "reply" || pointing) &&
-    isMessageContentWithheld(message)
-      ? null
-      : pointing
-        ? "reply"
-        : resolvedAddressing;
-
-  // Check for flagged words in message content or replied-to content —
-  // on every path that can lead to a reply.
-  if (!isSelfMessage && !isMessageFromBot && addressing) {
-    if (await rejectIfFlaggedContent(message)) return;
-  }
-
-  try {
-    if (!message.author.bot) {
-      const date = utilities.getCombinedDateInformationFromDate(
-        message.createdAt.getTime(),
-        true,
-      );
-
-      let logMessage = `${date}
-Message: ${message.cleanContent}`;
-
-      if (message.attachments?.size > 0) {
-        logMessage += `\nAttachment Message: ${[...message.attachments.values()].map((att: import("discord.js").Attachment) => att.url).join(", ")}`;
-      }
-
-      if (message.stickers?.size > 0) {
-        logMessage += `\nSticker Message: ${[...message.stickers.values()].map((sticker: import("discord.js").Sticker) => sticker.name).join(", ")}`;
-      }
-
-      if (message.reference && (message.reference.messageId as string)) {
-        logMessage += `\nReply Message: Yes, to message ID ${message.reference.messageId as string}`;
-      }
-
-      logMessage += `
-Guild: ${(message as Message).guild?.name}
-Channel: #${((message as Message).channel as TextChannel)?.name}
-Author: ${utilities.getCombinedNamesFromUserOrMember({ member: (message as Message).member, user: message.author })}
-URL: ${utilities.getDiscordMessageUrl((message as Message).guild?.id || "", (message as Message).channel.id, (message as Message).id)}`;
-
-      console.log(logMessage);
-    }
-  } catch (error: unknown) {
-    console.log("Error saving message to MongoDB:", error);
-  }
-
-  if (config.CHANNEL_IDS_JUKEBOX.includes((message as Message).channelId)) {
-    await YouTubeService.searchAndPlay(client, message);
-    await YouTubeService.stop(client, message);
-    await YouTubeService.next(client, message);
-    await YouTubeService.pause(client, message);
-    await YouTubeService.resume(client, message);
-    await YouTubeService.setVolume(client, message);
-  }
-
-  if (!addressing) {
-    // Not talking to Lupos — in an ambient channel he may still chime in.
-    await considerAmbientInterjection(client, localMongo, message, actionType);
-    return;
-  }
-
-  // IGNORE MESSAGES FROM BOT ACCOUNTS
-  if (isMessageFromBot) {
-    return;
-  }
-
-  // ASSIGN ROLES TO USERS BASED ON CHANNELS
-  for (const channel of channels) {
-    if ((message as Message).channelId === channel.id) {
-      await DiscordUtilityService.addRoleToMember(
-        (message as Message).member!,
-        channel.roleId,
-      );
-    }
-  }
-
-  // IGNORE MESSAGES FROM THE BOT ITSELF
-  if (isDirectMessageFromSelf) {
-    return;
-  }
-
-  // IGNORE MESSAGES FROM SPECIFIC USERS AND USERS WITH SPECIFIC ROLES
-  if (isIgnoredAuthor(message)) {
-    return;
-  }
-
-  if (config.UNDER_MAINTENANCE && message.author.id !== DISCORD_USERS.owner) {
-    // Only the owner can interact with Lupos during maintenance
-    if ((message as Message).guild?.id === config.GUILD_ID_PRIMARY) {
-      await sendMaintenanceCountdown(message);
-    }
-    return;
-  }
-
-  // A follow-up to the turn this author has streaming in this channel
-  // right now joins that turn instead of waiting behind it (round-2
-  // contract §4) — and costs no turn of its own.
-  if (
-    actionType === "CREATE" &&
-    (await tryFoldIntoRunningTurn(message, addressing))
-  ) {
-    return;
-  }
-
-  // Per-user allowance of agent turns (burst + daily; owner exempt)
-  if (!(await admitAgentTurn(message))) {
-    return;
-  }
-
-  await acceptAndQueueReply(
-    client,
-    localMongo,
-    message,
-    actionType,
-    addressing,
-  );
-}
-
-/**
- * The ambient path: a message nobody addressed to Lupos, in a channel on
- * the CHANNEL_IDS_AMBIENT list, may still get an (uninvited) agent turn.
- * The same gates as every other path come first — bots, ignore lists and
- * roles, maintenance, flagged content, the author's turn allowance — so
- * nothing reaches the classifier (AmbientInterjection) that couldn't be
- * answered anyway. Every "no" is silent: nobody asked him anything.
- */
-async function considerAmbientInterjection(
-  client: Client,
-  localMongo: import("mongodb").MongoClient,
-  message: Message,
-  actionType: string,
-) {
-  if (actionType !== "CREATE") return;
-  if (
-    !BotSettingsService.get("CHANNEL_IDS_AMBIENT").includes(
-      (message as Message).channelId,
-    )
-  ) {
-    return;
-  }
-  if (message.author.bot || message.author.id === client.user!.id) return;
-  if (isIgnoredAuthor(message)) return;
-  if (config.UNDER_MAINTENANCE) return;
-  if (CensorService.containsFlaggedWords(message.content || "")) return;
-  if (agentTurnRateLimiter.check(message.author.id)) return;
-
-  const verdict = await evaluateAmbientInterjection(message, client.user!.id);
-  if (!verdict.interject) return;
-  if (DiscordState.isMessageCancelled((message as Message).id)) return;
-  if (agentTurnRateLimiter.consume(message.author.id)) return;
-  recordAmbientInterjection((message as Message).channelId);
-  console.log(
-    `🌙 [processMessage] Chiming in unaddressed on ${(message as Message).id} in #${((message as Message).channel as TextChannel)?.name} (score ${verdict.score}).`,
-  );
-  await acceptAndQueueReply(client, localMongo, message, actionType, "ambient");
-}
-
-/**
- * One answered message in MetricsMessageGeneration, the activity endpoint's
- * count of Discord replies: a posted reply and a reaction-only answer alike.
- * Not awaited by the queue, and never throws: losing a count costs no one
- * an answer.
- */
-async function recordReplyMetrics(
-  localMongo: import("mongodb").MongoClient,
-  message: Message,
-  spent: TurnUsage | undefined,
-): Promise<void> {
-  try {
-    await localMongo
-      .db(MONGO_DB_NAME)
-      .collection("MetricsMessageGeneration")
-      .insertOne({
-        models: spent?.model ?? "",
-        provider: spent?.provider ?? "",
-        usage: spent?.usage ?? null,
-        costDollars: spent?.estimatedCost ?? null,
-        guildId: message.guild?.id || "DM",
-        guildName: message.guild?.name || "DM",
-        channel: (message.channel as TextChannel)?.name || "DM",
-        channelId: message.channel?.id || "DM",
-        messageId: message.id,
-        userId: message.author?.id,
-        userName: message.author?.username,
-        content: message.cleanContent,
-      });
-  } catch (error: unknown) {
-    console.warn(
-      `📉 [DiscordService] Reply metrics for ${message.id} not recorded: ${String(error)}`,
-    );
-  }
-}
-
-/**
- * The tail every reply path shares once a message has passed its gates:
- * record it as taken, give it its place in the single global reply queue
- * and prepare its answer there (draining the queue if nothing else is).
- */
-async function acceptAndQueueReply(
-  client: Client,
-  localMongo: import("mongodb").MongoClient,
-  message: Message,
-  actionType: string,
-  replyMode: ReplyMode,
-) {
-  // Every gate passed — this message gets a reply. Recording it here,
-  // before the history fetch, closes the window in which an edit made
-  // while the reply is still being generated queued a second one.
-  DiscordState.markAcceptedForReply(message.id);
-  const timings = new PrepTimings(message.createdTimestamp);
-  const prepared = prepareReply(client, localMongo, message, {
-    replyMode,
-    timings,
-  });
-  DiscordState.queuedData.push({
-    message,
-    recentMessages: heldHistory(message),
-    prepared,
-    actionType: actionType || "",
-    replyMode,
-    timings,
-  });
-
-  await drainReplyQueue({
-    answer: (queued, steering) => replyMessage(queued, localMongo, steering),
-    settle: (steering) => requeueUnansweredFolds(client, localMongo, steering),
-  });
-  // Another drain may still have it before it.
-  await prepared;
-}
-
-/**
- * Someone just showed Lupos a message he couldn't read ("Show Lupos").
- * If they had asked him about it moments ago and he answered without
- * seeing it (findAnsweredAsk), that ask goes through the gates again, now
- * that he can see what it replies to. Returns whether the ask was taken
- * up again; its turn runs in the background.
- */
-async function reanswerAfterShow(
-  client: Client,
-  shown: Message,
-  askerId: string,
-): Promise<boolean> {
-  const localMongo = MongoService.getClient("local");
-  const lupos = client.user;
-  if (!localMongo || !lupos) return false;
-  const recent = await DiscordUtilityService.fetchMessages(
-    client,
-    shown.channelId,
-    { limit: 100 },
-  );
-  if (!recent) return false;
-  const ask = findAnsweredAsk(recent.values(), {
-    shownId: shown.id,
-    askerId,
-    luposId: lupos.id,
-  });
-  if (!ask) return false;
-  console.log(
-    `👀 [DiscordService] ${ask.author.username} showed Lupos message ${shown.id} — taking up their ask ${ask.id} again.`,
-  );
-  void processMessage(
-    client,
-    { mongo: localMongo, localMongo },
-    ask,
-    "UPDATE",
-  ).catch((error: unknown) =>
-    console.error(
-      `❌ [DiscordService] Answering ask ${ask.id} again failed:`,
-      error,
-    ),
-  );
-  return true;
 }
 
 async function luposOnMessageCreate(
@@ -1442,8 +86,8 @@ async function luposOnMessageCreate(
     mongo,
     localMongo,
   }: {
-    mongo: import("mongodb").MongoClient;
-    localMongo: import("mongodb").MongoClient;
+    mongo: MongoClient;
+    localMongo: MongoClient;
   },
   message: Message,
 ) {
@@ -1456,8 +100,8 @@ async function luposOnMessageCreateCloneMessage(
     _mongo,
     localMongo,
   }: {
-    _mongo: import("mongodb").MongoClient;
-    localMongo: import("mongodb").MongoClient;
+    _mongo: MongoClient;
+    localMongo: MongoClient;
   },
   message: Message,
 ) {
@@ -1480,8 +124,8 @@ async function luposOnMessageUpdateCloneMessage(
     _mongo,
     localMongo,
   }: {
-    _mongo: import("mongodb").MongoClient;
-    localMongo: import("mongodb").MongoClient;
+    _mongo: MongoClient;
+    localMongo: MongoClient;
   },
   oldMessage: Message | PartialMessage,
   newMessage: Message | PartialMessage,
@@ -1495,8 +139,8 @@ async function luposOnMessageUpdate(
     mongo,
     localMongo,
   }: {
-    mongo: import("mongodb").MongoClient;
-    localMongo: import("mongodb").MongoClient;
+    mongo: MongoClient;
+    localMongo: MongoClient;
   },
   oldMessage: Message | PartialMessage,
   newMessage: Message | PartialMessage,
@@ -1571,108 +215,12 @@ async function luposOnMessageUpdate(
 // ── Delegated to DeletedMessageLogger ───────────────────────────
 async function luposOnMessageDelete(
   client: Client,
-  mongo: import("mongodb").MongoClient,
+  mongo: MongoClient,
   message: Message,
 ) {
   // handleMessageDelete forgets it in this process first (sessions, turns,
   // queued replies, right-click asks, lent copies), then archives it.
   return DeletedMessageLogger.handleMessageDelete(client, mongo, message);
-}
-
-// Whenever a new member joins the server
-async function luposOnGuildMemberAdd(
-  client: Client,
-  mongo: import("mongodb").MongoClient,
-  member: GuildMember,
-) {
-  const functionName = "luposOnGuildMemberAdd";
-  if (member.guild.id !== config.GUILD_ID_PRIMARY) return;
-  console.log(...LogFormatter.memberJoinedGuild(functionName, member));
-
-  // Kick accounts less than 4 weeks old (unless whitelisted)
-  const wasKicked = await kickIfTooNew(member, functionName);
-  if (wasKicked) return;
-
-  // Assign politics mute role if user is in the muted list
-  if (
-    BotSettingsService.get("USER_IDS_POLITICS_MUTED").includes(member.id) &&
-    config.ROLE_ID_POLITICS_MUTE
-  ) {
-    await DiscordUtilityService.addRoleToMember(
-      member,
-      config.ROLE_ID_POLITICS_MUTE,
-    );
-  }
-
-  await PermanentTimeOutJob.applyOnJoin(client, member);
-
-  // Rejoin safety net: restore the birthday role for members who already
-  // picked a month. The DM prompt is sent after onboarding completes.
-  await BirthdayOnboarding.syncExistingBirthday(client, member);
-}
-
-// Whenever a member is updated
-async function luposOnGuildMemberUpdate(
-  client: Client,
-  mongo: import("mongodb").MongoClient,
-  oldMember: GuildMember,
-  newMember: GuildMember,
-) {
-  const functionName = "luposOnGuildMemberUpdate";
-
-  // Revert bot nickname if changed in specific server
-  if (
-    newMember.guild.id === (config.GUILD_ID_GROBBULUS as string) &&
-    newMember.id === client.user!.id
-  ) {
-    const expectedNickname = "Lupos";
-    // Only act if nickname changed AND is not the expected name
-    if (
-      oldMember.nickname !== newMember.nickname &&
-      newMember.nickname !== expectedNickname
-    ) {
-      try {
-        await newMember.setNickname(expectedNickname);
-        console.log(
-          `[${functionName}] Bot nickname was changed to "${newMember.nickname}", reverted to "${expectedNickname}"`,
-        );
-      } catch (error: unknown) {
-        console.error(
-          `[${functionName}] Failed to revert bot nickname:`,
-          error,
-        );
-      }
-    }
-  }
-
-  if (oldMember.guild.id !== config.GUILD_ID_PRIMARY) return;
-
-  // Kick if member now holds the forbidden role combo (Horde + Apex Legends).
-  // Always check — oldMember can be a partial with an empty role cache,
-  // making size-based comparisons unreliable.
-  await kickIfForbiddenCombo(newMember, functionName);
-
-  // Whenever a user completes onboarding
-  const justFinished = BirthdayOnboarding.hasJustFinished(oldMember, newMember);
-  if (justFinished) {
-    console.log(
-      ...LogFormatter.memberUpdateOnboardingComplete(functionName, newMember),
-    );
-    await generateRolesEmbedMessage(client);
-  } else if (!oldMember.partial || !BirthdayOnboarding.isFinished(newMember)) {
-    return;
-  }
-
-  // Re-check both guards. After onboarding the member has all their chosen
-  // roles; one not seen before may have joined while the bot was away.
-  const freshMember = await newMember.guild.members.fetch(newMember.id);
-  if (await kickIfTooNew(freshMember, functionName)) return;
-  if (await kickIfForbiddenCombo(freshMember, functionName)) return;
-
-  // DM the birthday month picker (skips bots, rejoins, closed DMs)
-  if (justFinished) {
-    await BirthdayOnboarding.sendBirthdayPrompt(client, freshMember);
-  }
 }
 
 // ─── Button handlers (registered with ButtonRouter below) ───────
@@ -1697,117 +245,6 @@ for (const youtubeButtonId of Object.keys(YOUTUBE_BUTTON_ACTIONS)) {
   ButtonRouter.register(youtubeButtonId, handleYouTubeButton);
 }
 
-// ─── Slash-command dispatch ──────────────────────────────────────
-
-async function dispatchCommand(
-  client: Client,
-  interaction:
-    | ChatInputCommandInteraction
-    | MessageContextMenuCommandInteraction,
-) {
-  const functionName = "dispatchCommand";
-  const command = commandFor(
-    (
-      client as Client & {
-        commands: DiscordCollection<string, RegisteredCommand>;
-      }
-    ).commands,
-    interaction,
-  );
-
-  if (!command) {
-    console.error(...LogFormatter.commandNotFound(functionName, interaction));
-    return;
-  }
-
-  // ── Central guards (commands opt in via their Command metadata) ──
-  if (command.guildOnly && !interaction.guild) {
-    await interaction.reply({
-      content: "This command can only be used in a server!",
-      ephemeral: true,
-    });
-    return;
-  }
-
-  if (command.botPermissions?.length && interaction.guild) {
-    const me = interaction.guild.members.me;
-    const missing = command.botPermissions.filter(
-      (permission: bigint) => !me?.permissions.has(permission),
-    );
-    if (missing.length > 0) {
-      await interaction.reply({
-        content:
-          "I don't have the permissions I need to run this command here!",
-        ephemeral: true,
-      });
-      return;
-    }
-  }
-
-  if (command.cooldownSeconds) {
-    const readyMs = startCooldown(interaction, command.cooldownSeconds);
-    if (readyMs !== null) {
-      await interaction.reply({
-        content: `⏳ Slow down — you can use ${interaction.isChatInputCommand() ? `/${interaction.commandName}` : `"${interaction.commandName}"`} again <t:${Math.ceil(readyMs / 1000)}:R>.`,
-        ephemeral: true,
-      });
-      return;
-    }
-  }
-
-  try {
-    if (isMessageCommand(command)) {
-      await command.execute(
-        interaction as MessageContextMenuCommandInteraction,
-      );
-    } else {
-      await command.execute(interaction as ChatInputCommandInteraction);
-    }
-  } catch (error: unknown) {
-    // Always log — a command failure must never be silent.
-    console.log(
-      ...LogFormatter.commandError(functionName, interaction, error as Error),
-    );
-    const errorReply = {
-      content: "There was an error while executing this command!",
-    };
-    try {
-      if (interaction.deferred || interaction.replied) {
-        await interaction.editReply(errorReply);
-      } else {
-        await interaction.reply({ ...errorReply, ephemeral: true });
-      }
-    } catch {
-      // Interaction token expired — nothing more we can do.
-    }
-  }
-}
-
-async function luposOnInteractionCreate(
-  client: Client,
-  mongo: import("mongodb").MongoClient,
-  interaction: Interaction,
-) {
-  const functionName = "luposOnInteractionCreate";
-  if (interaction.isButton() || interaction.isStringSelectMenu()) {
-    await ButtonRouter.dispatch(client, interaction);
-  } else if (interaction.isChatInputCommand()) {
-    console.log(
-      ...LogFormatter.interactionCreateCommand(functionName, interaction),
-    );
-    if (interaction.commandName === "ping") {
-      await interaction.reply("Pong!");
-      return;
-    }
-    await dispatchCommand(client, interaction);
-  } else if (interaction.isMessageContextMenuCommand()) {
-    console.log(
-      ...LogFormatter.interactionCreateCommand(functionName, interaction),
-    );
-    await dispatchCommand(client, interaction);
-  }
-}
-
 // ── Delegated to PresenceTracker ────────────────────────────────
 async function luposOnPresenceUpdate(
   client: Client,
@@ -1815,79 +252,6 @@ async function luposOnPresenceUpdate(
   newPresence: Presence,
 ) {
   return PresenceTracker.handlePresenceUpdate(client, oldPresence, newPresence);
-}
-
-async function luposOnGuildMemberRemove(
-  client: Client,
-  mongo: import("mongodb").MongoClient,
-  member: GuildMember,
-) {
-  if (member.guild.id === (config.GUILD_ID_PRIMARY as string)) {
-    if (config.CHANNEL_ID_LEAVERS) {
-      const leaversLogChannel = DiscordUtilityService.getChannelById(
-        client,
-        config.CHANNEL_ID_LEAVERS,
-      ) as TextChannel;
-      if (leaversLogChannel) {
-        let description = "";
-        description += `Tag: <@${member.id}>\n`;
-        description += `ID: \`${member.user.id}\`\n`;
-        description += `Global Name: \`${member.user.globalName}\`\n`;
-        description += `Username: \`${member.user.username}\`\n`;
-        if (member.joinedTimestamp) {
-          const joinedDateTime = TemporalHelpers.fromMillis(
-            member.joinedTimestamp,
-          );
-          // Friday, October 14, 1983, 9:30:33 AM Eastern Daylight Time
-          const joinedDate =
-            TemporalHelpers.formatDateTimeHugeWithSeconds(joinedDateTime);
-          description += `Joined Server: \`${joinedDate}\`\n`;
-        }
-        description += `Current Member Count: \`${member.guild.memberCount}\`\n`;
-        const embed = new EmbedBuilder()
-          .setAuthor({
-            name: member.user.username,
-            iconURL: member.user.displayAvatarURL(),
-          })
-          .setTitle(`${member.user.username} has left the server`)
-          .setDescription(description)
-          .setColor("#FF0000");
-        // .setTimestamp()
-        // .setFooter({ text: `User ID: ${member.id}`, iconURL: member.user.displayAvatarURL() });
-        await leaversLogChannel.send({ embeds: [embed] });
-      }
-    }
-  }
-}
-
-async function luposOnVoiceStateUpdate(
-  client: Client,
-  mongo: import("mongodb").MongoClient,
-  oldState: VoiceState,
-  newState: VoiceState,
-) {
-  if (newState.channelId) {
-    if (!newState.member) return;
-    console.log(...LogFormatter.memberJoinedVoiceChannel(newState));
-    if (newState.member.guild.id === (config.GUILD_ID_PRIMARY as string)) {
-      const voiceChatterRoleId = config.ROLE_ID_VOICE_CHATTER;
-      if (voiceChatterRoleId) {
-        await DiscordUtilityService.addRoleToMember(
-          newState.member,
-          voiceChatterRoleId,
-        );
-      }
-    }
-  } else {
-    console.log(...LogFormatter.memberLeftVoiceChannel(oldState));
-  }
-}
-
-async function consoleLogAllGuilds(client: Client) {
-  const guilds = DiscordUtilityService.getAllGuilds(
-    client,
-  ) as unknown as DiscordCollection<string, Guild>;
-  console.log(...LogFormatter.displayAllGuilds(guilds));
 }
 
 type TaskHandler = (...args: unknown[]) => void;
@@ -1917,6 +281,72 @@ async function prepareTask(
 const logInForTask = () =>
   DiscordWrapper.loginOrThrow("lupos", config.LUPOS_TOKEN as string);
 
+/** Register what this process listens to, in the order it is to be told. */
+function registerBotEvents(luposClient: Client, mongo: MongoClient) {
+  const localMongo = mongo;
+  // ─── Data-driven event registration ─────────────────────────────
+  // Each entry: [registrationMethod, ...args]
+  // "mongoBoth" = { mongo, localMongo }, "mongo" = mongo only, "none" = no db arg
+  const cloneEvents: [string, ...unknown[]][] = [
+    [
+      "onEventMessageCreate",
+      { mongo, localMongo },
+      luposOnMessageCreateCloneMessage,
+    ],
+    [
+      "onEventMessageUpdate",
+      { mongo, localMongo },
+      luposOnMessageUpdateCloneMessage,
+    ],
+    // Rides the clone set so it runs in "services" and "default" modes
+    // (one process only — the atomic day-doc guard covers the rest).
+    ["onEventMessageCreate", { mongo, localMongo }, luposOnChatActivityGold],
+  ];
+  const messageEvents: [string, ...unknown[]][] = [
+    ["onEventMessageCreate", { mongo, localMongo }, luposOnMessageCreate],
+    ["onEventMessageUpdate", { mongo, localMongo }, luposOnMessageUpdate],
+  ];
+  const guildEvents: [string, ...unknown[]][] = [
+    ["onEventGuildMemberAdd", mongo, luposOnGuildMemberAdd],
+    ["onEventGuildMemberUpdate", mongo, luposOnGuildMemberUpdate],
+    ["onEventChannelCreate", luposOnChannelCreate],
+    // Same process as LaughOnlyAutoMod.start in luposOnReady.
+    ["onEventAutoModerationActionExecution", LaughOnlyAutoMod.onExecution],
+  ];
+  const interactionEvents: [string, ...unknown[]][] = [
+    ["onEventsOf", mongo, ReactionHighlights],
+    ["onEventsOf", mongo, DeletedThreadWatch],
+    ["onEventInteractionCreate", mongo, luposOnInteractionCreate],
+    ["onEventMessageDelete", mongo, luposOnMessageDelete],
+    ["onEventPresenceUpdate", luposOnPresenceUpdate],
+    ["onEventGuildMemberRemove", mongo, luposOnGuildMemberRemove],
+    ["onEventVoiceStateUpdate", mongo, luposOnVoiceStateUpdate],
+  ];
+
+  // The message process holds the reply queue, the running turns and the
+  // channel sessions: it must hear every delete (one message or a purge)
+  // to forget what it holds, while the archive stays the other's.
+  messageEvents.push(["onEventMessageDeleteForget"]);
+  const EVENT_REGISTRATIONS: Record<string, [string, ...unknown[]][]> = {
+    services: [...cloneEvents, ...guildEvents, ...interactionEvents],
+    messages: [...messageEvents],
+    default: [
+      ...cloneEvents,
+      ...guildEvents,
+      ...messageEvents,
+      ...interactionEvents,
+    ],
+  };
+
+  const eventsToRegister =
+    EVENT_REGISTRATIONS[mode ?? "default"] ?? EVENT_REGISTRATIONS.default;
+  for (const [method, ...args] of eventsToRegister) {
+    (DiscordUtilityService as Record<string, (...args: unknown[]) => void>)[
+      method
+    ](luposClient, ...args);
+  }
+}
+
 const DiscordService = {
   // LUPOS
   async initializeBotLupos() {
@@ -1938,67 +368,7 @@ const DiscordService = {
       { mongo, localMongo },
       luposOnReady as (...args: unknown[]) => void,
     );
-    // ─── Data-driven event registration ─────────────────────────────
-    // Each entry: [registrationMethod, ...args]
-    // "mongoBoth" = { mongo, localMongo }, "mongo" = mongo only, "none" = no db arg
-    const cloneEvents: [string, ...unknown[]][] = [
-      [
-        "onEventMessageCreate",
-        { mongo, localMongo },
-        luposOnMessageCreateCloneMessage,
-      ],
-      [
-        "onEventMessageUpdate",
-        { mongo, localMongo },
-        luposOnMessageUpdateCloneMessage,
-      ],
-      // Rides the clone set so it runs in "services" and "default" modes
-      // (one process only — the atomic day-doc guard covers the rest).
-      ["onEventMessageCreate", { mongo, localMongo }, luposOnChatActivityGold],
-    ];
-    const messageEvents: [string, ...unknown[]][] = [
-      ["onEventMessageCreate", { mongo, localMongo }, luposOnMessageCreate],
-      ["onEventMessageUpdate", { mongo, localMongo }, luposOnMessageUpdate],
-    ];
-    const guildEvents: [string, ...unknown[]][] = [
-      ["onEventGuildMemberAdd", mongo, luposOnGuildMemberAdd],
-      ["onEventGuildMemberUpdate", mongo, luposOnGuildMemberUpdate],
-      ["onEventChannelCreate", luposOnChannelCreate],
-      // Same process as LaughOnlyAutoMod.start in luposOnReady.
-      ["onEventAutoModerationActionExecution", LaughOnlyAutoMod.onExecution],
-    ];
-    const interactionEvents: [string, ...unknown[]][] = [
-      ["onEventsOf", mongo, ReactionHighlights],
-      ["onEventsOf", mongo, DeletedThreadWatch],
-      ["onEventInteractionCreate", mongo, luposOnInteractionCreate],
-      ["onEventMessageDelete", mongo, luposOnMessageDelete],
-      ["onEventPresenceUpdate", luposOnPresenceUpdate],
-      ["onEventGuildMemberRemove", mongo, luposOnGuildMemberRemove],
-      ["onEventVoiceStateUpdate", mongo, luposOnVoiceStateUpdate],
-    ];
-
-    // The message process holds the reply queue, the running turns and the
-    // channel sessions: it must hear every delete (one message or a purge)
-    // to forget what it holds, while the archive stays the other's.
-    messageEvents.push(["onEventMessageDeleteForget"]);
-    const EVENT_REGISTRATIONS: Record<string, [string, ...unknown[]][]> = {
-      services: [...cloneEvents, ...guildEvents, ...interactionEvents],
-      messages: [...messageEvents],
-      default: [
-        ...cloneEvents,
-        ...guildEvents,
-        ...messageEvents,
-        ...interactionEvents,
-      ],
-    };
-
-    const eventsToRegister =
-      EVENT_REGISTRATIONS[mode ?? "default"] ?? EVENT_REGISTRATIONS.default;
-    for (const [method, ...args] of eventsToRegister) {
-      (DiscordUtilityService as Record<string, (...args: unknown[]) => void>)[
-        method
-      ](luposClient, ...args);
-    }
+    registerBotEvents(luposClient, mongo);
 
     // Log readiness for message-processing modes
     if (mode !== "services") {
@@ -2006,48 +376,7 @@ const DiscordService = {
       console.log(...LogFormatter.readyToProcessMessageUpdates());
     }
 
-    // Create a collection to store your commands
-    const commands = new Collection<string, unknown>();
-    Object.assign(luposClient, { commands });
-
-    // Load all commands from the commands directory. Only descend into
-    // directories — the folder also holds plain modules (types.ts).
-    const foldersPath = path.join(import.meta.dirname, "..", "commands");
-    const commandFolders = fs
-      .readdirSync(foldersPath, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name);
-
-    for (const folder of commandFolders) {
-      const commandsPath = path.join(foldersPath, folder);
-      // Source runs directly under Node's type-stripping (no build), so
-      // command files are .ts. Keep .js for safety, but never load .d.ts
-      // declaration files.
-      const commandFiles = fs
-        .readdirSync(commandsPath)
-        .filter(
-          (file: string) =>
-            (file.endsWith(".ts") || file.endsWith(".js")) &&
-            !file.endsWith(".d.ts"),
-        );
-
-      for (const file of commandFiles) {
-        const filePath = path.join(commandsPath, file);
-        const command = (await import(pathToFileURL(filePath).href)).default;
-
-        if (!command) {
-          console.log(`[WARNING] Skipping ${file} — no default export found.`);
-          continue;
-        }
-
-        if ("data" in command && "execute" in command) {
-          commands.set(command.data.name, command);
-          console.log(...LogFormatter.commandLoaded(command.data.name));
-        } else {
-          console.error(...LogFormatter.commandFailedToLoad(command.data.name));
-        }
-      }
-    }
+    await loadCommands(luposClient);
     DiscordWrapper.login("lupos", token);
   },
   async cloneMessages() {
@@ -2131,9 +460,7 @@ const DiscordService = {
     // Create the Mongo client first — reports mode boots standalone, so no
     // other initializer has registered "local" yet.
     await MongoService.createClient("local", config.DATABASE_URL as string);
-    const mongo = MongoService.getClient(
-      "local",
-    ) as import("mongodb").MongoClient;
+    const mongo = MongoService.getClient("local") as MongoClient;
     const luposClient = DiscordWrapper.createClient("lupos");
     DiscordUtilityService.onEventClientReady(
       luposClient,
@@ -2143,10 +470,5 @@ const DiscordService = {
     await logInForTask();
   },
 };
-
-// The message gate, exported for tests (mocked discord.js objects).
-export { processMessage };
-// For the "Show Lupos" message command (commands/context/showLupos.ts).
-export { reanswerAfterShow };
 
 export default DiscordService;
