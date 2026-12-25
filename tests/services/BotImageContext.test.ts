@@ -172,7 +172,7 @@ const AIService = (await import("../../src/services/AIService.ts")).default;
 const { extractContentFromMessages } =
   await import("../../src/services/discord/ConversationExtractor.ts");
 const { extractGenerateImagePrompt } =
-  await import("../../src/services/discord/PromptBuilder.ts");
+  await import("../../src/services/discord/GeneratedReply.ts");
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 const BOT_USER_ID = "bot-id-999";

@@ -41,8 +41,8 @@ const ChannelSessionCache = (
   await import("#root/services/discord/ChannelSessionCache.ts")
 ).default;
 const DiscordState = (await import("../DiscordState.ts")).default;
-const { buildAndGenerateReply, pictureOf } =
-  await import("../PromptBuilder.ts");
+const { buildAndGenerateReply } = await import("../PromptBuilder.ts");
+const { pictureOf } = await import("../GeneratedReply.ts");
 const { aggregateAgentEvents } =
   await import("#root/services/AgentTurnEvents.ts");
 const { openSteerableTurn, resetTurnSteering } =
