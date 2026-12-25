@@ -7,7 +7,7 @@
 // (AgentContext). AgentTurnReply asks the agent and reads its answer.
 // ============================================================
 
-import type { Attachment, Collection, Embed, Message } from "discord.js";
+import type { Attachment, Collection, Embed, Message, User } from "discord.js";
 import type { MongoClient } from "mongodb";
 
 import LogFormatter from "#root/formatters/LogFormatter.ts";
@@ -18,7 +18,10 @@ import {
   buildAgentContext,
   serverLoreFor,
 } from "#root/services/discord/AgentContext.ts";
-import { runReplyTurn } from "#root/services/discord/AgentTurnReply.ts";
+import {
+  type PreparedTurn,
+  runReplyTurn,
+} from "#root/services/discord/AgentTurnReply.ts";
 import { extractEmojisFromAllMessage } from "#root/services/discord/ConversationExtractor.ts";
 import DiscordState from "#root/services/discord/DiscordState.ts";
 import {
@@ -189,6 +192,101 @@ async function readDrawing({
   return { peopleToDraw, isBotSelfPortraitRequest };
 }
 
+/** What the agent is sent, and what reading its answer needs of the prompt. */
+async function buildPrompt(
+  input: Omit<ReplyTurnInput, "replyMode" | "timings">,
+  bot: User,
+  emojisInMessagePromise: ReturnType<typeof extractEmojisFromAllMessage>,
+  endStage: (stage: string) => void,
+): Promise<
+  Pick<
+    PreparedTurn,
+    | "repliedTo"
+    | "conversation"
+    | "agentContext"
+    | "participantUserIds"
+    | "imageRuleRecords"
+  >
+> {
+  const { localMongo, session } = input;
+  const { message, recentMessages } = input.queuedDatum;
+  const serverContext = serverLoreFor(message, recentMessages);
+  let systemPrompt = await describeAuthor(
+    describePlace(message, bot),
+    message,
+    recentMessages,
+    input,
+  );
+
+  // Cheap heuristic: might the user be asking for image generation?
+  // This avoids two expensive AI calls (name extraction + group detection)
+  // on every message. The agent still decides autonomously — this just
+  // controls whether we pre-fetch avatars and detect group refs.
+  const messageText = wordsOf(message).toLowerCase();
+  const hasImageAttachments = !!message.attachments?.some((attachment) =>
+    attachment.contentType?.startsWith("image/"),
+  );
+  endStage("dossier");
+
+  const repliedTo = await repliedToMessage(message, recentMessages);
+  const { peopleToDraw, isBotSelfPortraitRequest } = await readDrawing({
+    message,
+    messageText,
+    hasImageAttachments,
+    recentMessages,
+    repliedTo,
+    botId: bot.id,
+    people: input,
+  });
+
+  systemPrompt += describeOthers(message, recentMessages, input);
+  systemPrompt += describeEmojis(input.messagesEmojisCollection);
+  const participantUserIds = participantUserIdsOf(message, input, session);
+
+  const { references, imageContext, imageRuleRecords } =
+    await collectReferences({
+      message,
+      botId: bot.id,
+      repliedTo,
+      recentMessages,
+      people: input,
+      peopleToDraw,
+      pictures: input.messagesImagesCollection as unknown as PicturesByMessage,
+      hasImageAttachments,
+      emojisInMessagePromise,
+      localMongo,
+      endStage,
+    });
+  const agentContext = await buildAgentContext({
+    message,
+    systemPrompt,
+    serverContext,
+    imageContext,
+    participantUserIds,
+    imageRuleRecords,
+    messageText,
+  });
+
+  if (isBotSelfPortraitRequest) addSelfPortrait(references, bot);
+  // No system prompt injected here — Prism's SystemPromptAssembler
+  // builds the complete prompt (persona + agentContext blocks). The
+  // agent and the generate_image tool read the references off the turn
+  // being answered.
+  const conversation = attachReferences(
+    [...(input.conversation || [])] as unknown as ChatMessage[],
+    references,
+    message.id,
+  );
+
+  return {
+    repliedTo,
+    conversation,
+    agentContext,
+    participantUserIds,
+    imageRuleRecords,
+  };
+}
+
 /** Logs why a turn failed: nothing is posted. */
 function nothingAfter(error: unknown): GeneratedReply {
   // PrismService's AgentTurnAbortedError, matched by name so test
@@ -224,86 +322,23 @@ export async function buildAndGenerateReply({
     timings.record(stage, now - stageStartedAt);
     stageStartedAt = now;
   };
-  const { localMongo, session } = input;
-  const { message, recentMessages } = input.queuedDatum;
+  const { message } = input.queuedDatum;
   const bot = message.client.user;
   // The trigger's custom emojis ride as reference images. Started now,
-  // awaited where they are added (TurnReferences) — the captions don't depend on
-  // anything in between.
+  // awaited where they are added (TurnReferences) — the captions don't
+  // depend on anything in between.
   const emojisInMessagePromise = extractEmojisFromAllMessage(
     message,
-    localMongo,
+    input.localMongo,
     { askedBy: message, shown: true },
   );
   emojisInMessagePromise.catch(() => {}); // surfaces at its await
   try {
-    const serverContext = serverLoreFor(message, recentMessages);
-    let systemPrompt = await describeAuthor(
-      describePlace(message, bot),
-      message,
-      recentMessages,
+    const prompt = await buildPrompt(
       input,
-    );
-
-    // Cheap heuristic: might the user be asking for image generation?
-    // This avoids two expensive AI calls (name extraction + group detection)
-    // on every message. The agent still decides autonomously — this just
-    // controls whether we pre-fetch avatars and detect group refs.
-    const messageText = wordsOf(message).toLowerCase();
-    const hasImageAttachments = !!message.attachments?.some((attachment) =>
-      attachment.contentType?.startsWith("image/"),
-    );
-    endStage("dossier");
-
-    const repliedTo = await repliedToMessage(message, recentMessages);
-    const { peopleToDraw, isBotSelfPortraitRequest } = await readDrawing({
-      message,
-      messageText,
-      hasImageAttachments,
-      recentMessages,
-      repliedTo,
-      botId: bot.id,
-      people: input,
-    });
-
-    systemPrompt += describeOthers(message, recentMessages, input);
-    systemPrompt += describeEmojis(input.messagesEmojisCollection);
-    const participantUserIds = participantUserIdsOf(message, input, session);
-
-    const { references, imageContext, imageRuleRecords } =
-      await collectReferences({
-        message,
-        botId: bot.id,
-        repliedTo,
-        recentMessages,
-        people: input,
-        peopleToDraw,
-        pictures:
-          input.messagesImagesCollection as unknown as PicturesByMessage,
-        hasImageAttachments,
-        emojisInMessagePromise,
-        localMongo,
-        endStage,
-      });
-    const agentContext = await buildAgentContext({
-      message,
-      systemPrompt,
-      serverContext,
-      imageContext,
-      participantUserIds,
-      imageRuleRecords,
-      messageText,
-    });
-
-    if (isBotSelfPortraitRequest) addSelfPortrait(references, bot);
-    // No system prompt injected here — Prism's SystemPromptAssembler
-    // builds the complete prompt (persona + agentContext blocks). The
-    // agent and the generate_image tool read the references off the turn
-    // being answered.
-    const conversation = attachReferences(
-      [...(input.conversation || [])] as unknown as ChatMessage[],
-      references,
-      message.id,
+      bot,
+      emojisInMessagePromise,
+      endStage,
     );
 
     // Check if message was deleted before starting expensive agent call
@@ -315,15 +350,11 @@ export async function buildAndGenerateReply({
     }
 
     return await runReplyTurn({
+      ...prompt,
       message,
       bot,
-      repliedTo,
-      conversation,
-      agentContext,
-      participantUserIds,
-      imageRuleRecords,
       replyMode,
-      session,
+      session: input.session,
       steering: input.steering,
       statusTracker: input.statusTracker,
       timings,
