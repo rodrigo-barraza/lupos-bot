@@ -225,7 +225,7 @@ Extract along existing seams (a `discord/` folder already exists from Phase 1):
 - `discord/ChannelAnalytics.ts` — reports-mode console analytics (`:2583-3135`).
 - `discord/ConversationExtractor.ts` — `extractContentFromMessages` + content formatters
   (DiscordService `:1932-2611, :3620-3705`).
-- `discord/PromptBuilder.ts` — `generateDescription` + prompt-assembly half of
+- `discord/PromptBuilder.ts` — `generateDescription` (`discord/ParticipantDossier.ts`) + prompt-assembly half of
   `buildAndGenerateReply` (`:260-1509`).
 - `discord/ImageRequestDetection.ts` — the regex heuristics (`:731-1013`); **export the
   regexes** so `tests/services/ImageDetection.test.ts` stops testing copy-pasted duplicates
@@ -241,7 +241,7 @@ auto-`deferReply`, guild-only guard, bot-permission check, a single cooldown sto
 three mechanisms: in-memory `shock.ts:5-6`, Mongo `beatup.ts:120-165`, none), and one error
 tail that logs + `editReply`s (fixes P1.11 and removes the 8 identical catch blocks). Add a
 `customId`-prefix button-handler registry to replace the inline role-picker/YouTube branches
-in `luposOnInteractionCreate` (`DiscordService.ts:3445-3553`).
+in `luposOnInteractionCreate` (`discord/InteractionDispatch.ts`).
 
 ### R3. Split `deathrollUtils.ts` (2,455 lines) into `deathroll/`
 
@@ -278,7 +278,7 @@ in `luposOnInteractionCreate` (`DiscordService.ts:3445-3553`).
 `tests/utilities/` (currently an empty dir), delete `src/utils/`. Split the 551-line
 `src/utilities.ts` grab-bag into `src/utilities/{strings,discord-format,net,console}.ts`.
 Delete pure pass-throughs (`capitalize`, `fetchWithTimeout`) in favor of direct library
-imports. Merge `GuildRoutes.buildAvatarUrl` (`:108-119`) with `utilities.getDiscordAvatarUrl`
+imports. Merge `buildAvatarUrl` (`src/routes/guild/MemberList.ts`) with `utilities.getDiscordAvatarUrl`
 (`:452`). Delete the 0-byte `src/api/services/VendingService/routes/PostSessionEnd.ts`.
 
 ### R6. One tiny job scheduler
@@ -404,7 +404,7 @@ censoring, and message-context logic. Biggest uncovered surfaces, in value order
 4. **`sendMessageInChunks`** — the final hop of every reply (chunk boundaries, attachment on
    last chunk, media-only path). → **Written.**
 5. Next wave (post-refactor, cheap once exported): image-detection regexes imported from
-   source instead of copy-pasted; `GuildRoutes.formatMembersData` + a regression pin for the
+   source instead of copy-pasted; `formatMembersData` (`src/routes/guild/MemberList.ts`) + a regression pin for the
    day-of-week fix; `MediaArchivalService.inferExtension`/`rewriteDocumentUrls`;
    `StatService` NaN guard (with the P1.33 fix); route-level supertest for the 503 guard,
    auth middleware, and param validation; deathroll `saveGameResult` atomicity against
