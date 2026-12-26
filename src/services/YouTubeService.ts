@@ -155,8 +155,9 @@ class YouTubeService {
       void tryToPost(
         message.reply("An error occurred while processing the queue!"),
       );
+      YouTubeService.closePanel();
       isQueueProcessing = false;
-      connection!.destroy();
+      connection?.destroy();
       connection = null;
     }
   }

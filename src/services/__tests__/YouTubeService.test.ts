@@ -15,6 +15,8 @@ const source = vi.hoisted(() => ({
   silent: false,
   /** The videos without sound, by address. */
   mute: new Set<string>(),
+  /** What reading about a video waits for first. */
+  loading: undefined as Promise<void> | undefined,
 }));
 
 vi.mock("@discordjs/voice", () => ({
@@ -34,15 +36,18 @@ vi.mock("play-dl", () => ({ default: { search } }));
 vi.mock("@distube/ytdl-core", () => ({
   default: Object.assign(() => ({}), {
     validateURL: () => true,
-    getInfo: async (url: string) => ({
-      formats: [
-        {
-          hasAudio: !source.silent && !source.mute.has(url),
-          audioBitrate: 128,
-          itag: 140,
-        },
-      ],
-    }),
+    getInfo: async (url: string) => {
+      await source.loading;
+      return {
+        formats: [
+          {
+            hasAudio: !source.silent && !source.mute.has(url),
+            audioBitrate: 128,
+            itag: 140,
+          },
+        ],
+      };
+    },
   }),
 }));
 vi.mock("prism-media", async () => {
@@ -155,6 +160,7 @@ beforeEach(() => {
   shown = [];
   source.silent = false;
   source.mute.clear();
+  source.loading = undefined;
   converted.length = 0;
   voice.player = fakePlayer();
   voice.connection = {
@@ -417,6 +423,23 @@ describe("a notice Discord does not take", () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(late.edit).not.toHaveBeenCalled();
     expect(shown[0].edit).toHaveBeenCalledTimes(2);
+  });
+
+  it("stands still when the song it announced cannot be loaded", async () => {
+    let fail = (_error: Error) => {};
+    source.loading = new Promise((_resolve, reject) => (fail = reject));
+    const opening = request("first");
+    await vi.advanceTimersByTimeAsync(0);
+    await request("second");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(shown[0].edit).toHaveBeenCalledOnce();
+    fail(new Error("Video unavailable"));
+    const first = await opening;
+    expect(first.reply).toHaveBeenCalledWith(
+      "An error occurred while processing the queue!",
+    );
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(shown[0].edit).toHaveBeenCalledOnce();
   });
 
   it("starts nothing when the jukebox was stopped meanwhile", async () => {
