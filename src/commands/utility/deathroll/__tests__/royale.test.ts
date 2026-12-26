@@ -4,13 +4,12 @@ import {
   applyRoyaleRoll,
   createRoyaleState,
   eliminateRoyalePlayer,
-  formatRoyaleGame,
-  formatRoyaleLobby,
   isEliminated,
   nextAliveAfter,
   startRoyale,
-} from "../royale.ts";
-import type { RoyalePlayer, RoyaleState } from "../royale.ts";
+} from "../royaleState.ts";
+import { formatRoyaleGame, formatRoyaleLobby } from "../royaleView.ts";
+import type { RoyalePlayer, RoyaleState } from "../royaleState.ts";
 
 const NOW = 1_800_000_000_000;
 

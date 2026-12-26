@@ -1,3 +1,4 @@
+import { isTimedOut } from "#root/services/discord/MemberFacts.ts";
 import { EmbedBuilder, SlashCommandBuilder } from "discord.js";
 import type {
   ChatInputCommandInteraction,
@@ -11,7 +12,6 @@ import {
   buildLeaderboardEmbed,
   clearGameTimeoutRecord,
   isGameTimeout,
-  isTimedOut,
   serverAvatarOf,
 } from "./commandUtils.ts";
 import {

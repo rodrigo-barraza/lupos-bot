@@ -14,7 +14,9 @@ vi.mock("#root/config.ts", () => ({
 vi.mock("#root/services/MongoService.ts", () => ({
   default: { getClient: () => localMongo },
 }));
-vi.mock("#root/services/DiscordService.ts", () => ({ processMessage }));
+vi.mock("#root/services/discord/IncomingMessages.ts", () => ({
+  processMessage,
+}));
 
 const {
   askFromInteraction,

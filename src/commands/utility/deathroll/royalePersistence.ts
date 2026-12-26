@@ -23,7 +23,7 @@ import {
 } from "../gold/gameSnapshots.ts";
 import { computeRoyalePot } from "../gold/goldMath.ts";
 import { settleGold } from "../gold/settlement.ts";
-import type { RoyalePlayer, RoyaleState } from "./royale.ts";
+import type { RoyalePlayer, RoyaleState } from "./royaleState.ts";
 import { ROYALE_HISTORY_COLLECTION } from "./types.ts";
 
 // ─── Snapshots ────────────────────────────────────────────────────────

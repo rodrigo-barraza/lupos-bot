@@ -5,6 +5,7 @@
  */
 
 import MongoService from "#root/services/MongoService.ts";
+import { isTimedOut } from "#root/services/discord/MemberFacts.ts";
 import { EMBED_DESCRIPTION_LIMIT, MONGO_DB_NAME } from "#root/constants.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 import { EmbedBuilder, Guild } from "discord.js";
@@ -379,11 +380,6 @@ export function clearGameTimeoutRecord(guildId: string, userId: string) {
     .catch((err: unknown) =>
       console.error("[gameTimeouts] Failed to clear record:", err),
     );
-}
-
-/** Whether the member is serving a timeout, whoever issued it. */
-export function isTimedOut(member: GuildMember, now = Date.now()): boolean {
-  return (member.communicationDisabledUntilTimestamp ?? 0) > now;
 }
 
 /**

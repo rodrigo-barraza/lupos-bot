@@ -4,7 +4,7 @@
 // Typing starts, whoever asked is marked as talking to him, and the
 // channel's history is fetched. How long that takes differs from message
 // to message, so a message takes its place in the queue first
-// (DiscordService.acceptAndQueueReply) and is prepared there: whoever asked
+// (IncomingMessages.acceptAndQueueReply) and is prepared there: whoever asked
 // first is answered first. The queue and whoever had the message accepted
 // wait on the same preparation, which always ends.
 // ============================================================

@@ -184,6 +184,13 @@ describe("GET /guild/visible-channels", () => {
 });
 
 describe("POST /guild/react", () => {
+  it("asks for what is missing when nothing is sent", async () => {
+    expect(await call("POST", "/guild/react")).toEqual({
+      status: 400,
+      body: { error: "channelId, messageId, and emoji are required" },
+    });
+  });
+
   function reactScene() {
     const scene = makeScene();
     const message = {
@@ -232,6 +239,31 @@ describe("POST /guild/react", () => {
     });
     expect(allowed).toEqual({ status: 200, body: { success: true } });
     expect(message.react).toHaveBeenCalledWith("👍");
+  });
+
+  it("takes one reaction each two seconds, and says how long is left", async () => {
+    const at = Date.now() + 5_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(at);
+    vi.spyOn(DiscordUtilityService, "syncReactionsToMongo").mockResolvedValue(
+      undefined,
+    );
+    reactScene();
+    const react = () =>
+      call("POST", "/guild/react", {
+        guildId: GUILD_ID,
+        channelId: CHANNEL_ID,
+        messageId: MESSAGE_ID,
+        emoji: "👍",
+        requesterUserId: REQUESTER_ID,
+      });
+    expect((await react()).status).toBe(200);
+    clock.mockReturnValue(at + 500);
+    expect(await react()).toEqual({
+      status: 429,
+      body: { error: "Rate limited", retryAfterMs: 1500 },
+    });
+    clock.mockReturnValue(at + 2000);
+    expect((await react()).status).toBe(200);
   });
 
   it("leaves the archive's copy to the write that outlasts a stall", async () => {

@@ -22,40 +22,25 @@ import type {
   GuildTextBasedChannel,
   Message,
 } from "discord.js";
-import { STOPPED, shuffleArray, tryTimeoutMember } from "../commandUtils.ts";
+import { STOPPED, tryTimeoutMember } from "../commandUtils.ts";
 import {
   postInChannel,
   replyPrivately,
   updateClicked,
 } from "../deathroll/posting.ts";
-import type { Stake } from "../gold/goldEscrow.ts";
 import { formatGold } from "../gold/goldMath.ts";
 import { userInfoFromMember } from "../gold/goldRepository.ts";
 import { ensureWolfWallet } from "../gold/luposAgentGold.ts";
 import {
-  HEIST_BIG_SCORE_PCT,
-  HEIST_COOLDOWN_MS,
   HEIST_BUYIN,
   HEIST_LOBBY_LIFETIME_MS,
   HEIST_MAX_CREW,
   HEIST_MIN_CREW,
   HEIST_MIN_HOARD,
-  HEIST_SMALL_SCORE_PCT,
-  LOCKPICK_THRESHOLD,
   MAULED_TIMEOUT_MS,
-  RIDDLE_MAX_GUESSES,
-  RIDDLE_TIME_MS,
-  SNEAK_MAX_DELAY_MS,
-  SNEAK_MIN_DELAY_MS,
-  STAGE_IDLE_MS,
-  computeHeistLoot,
   computeHeistOutcome,
-  judgeSneakClick,
-  matchesRiddleAnswer,
-  rollStageOrder,
 } from "./heistMath.ts";
-import type { HeistOutcome, HeistStageKind } from "./heistMath.ts";
-import { drawRiddle } from "./riddles.ts";
+import type { HeistOutcome } from "./heistMath.ts";
 import {
   getHeistCooldownRemaining,
   persistHeistSnapshot,
@@ -65,143 +50,21 @@ import {
   takeCrewStake,
 } from "./heistPersistence.ts";
 import type { HeistPayout } from "./heistPersistence.ts";
-import { playStage, stopWithMessage } from "./stage.ts";
-import type { StageOutcome } from "./stage.ts";
-
-// ─── State ────────────────────────────────────────────────────────────
-
-export interface HeistCrewMember extends Stake {
-  username: string;
-  displayName: string;
-}
-
-export type HeistPhase = "lobby" | "active" | "done";
-
-export interface HeistStageResult {
-  kind: HeistStageKind;
-  pointId: string;
-  success: boolean;
-  detail: string;
-}
-
-export interface HeistState {
-  guildId: string;
-  channelId: string;
-  hostId: string;
-  buyin: number;
-  phase: HeistPhase;
-  crew: HeistCrewMember[];
-  /** Members whose stake is being taken: their seat is already theirs. */
-  joining: Set<string>;
-  stageOrder: HeistStageKind[];
-  pointOrder: string[];
-  stageResults: HeistStageResult[];
-  createdAt: number;
-  startedAt: number | null;
-  currentMessageId: string | null;
-}
-
-export function createHeistState(options: {
-  guildId: string;
-  channelId: string;
-  host: HeistCrewMember;
-  buyin: number;
-  now: number;
-}): HeistState {
-  return {
-    guildId: options.guildId,
-    channelId: options.channelId,
-    hostId: options.host.userId,
-    buyin: options.buyin,
-    phase: "lobby",
-    crew: [options.host],
-    joining: new Set(),
-    stageOrder: [],
-    pointOrder: [],
-    stageResults: [],
-    createdAt: options.now,
-    startedAt: null,
-    currentMessageId: null,
-  };
-}
-
-/**
- * Locks the lobby: shuffled stage order and shuffled point rotation, so
- * the crew takes turns fronting the stages. Shuffles injectable.
- */
-export function startHeist(
-  state: HeistState,
-  now: number,
-  stageShuffle: () => HeistStageKind[] = rollStageOrder,
-  crewShuffle: (arr: string[]) => void = shuffleArray,
-) {
-  state.stageOrder = stageShuffle();
-  const order = state.crew.map((member: HeistCrewMember) => member.userId);
-  crewShuffle(order);
-  state.pointOrder = order;
-  state.phase = "active";
-  state.startedAt = now;
-}
-
-/** The crew member fronting the given stage (rotates through the crew). */
-export function pointForStage(state: HeistState, stageIndex: number) {
-  return state.pointOrder[stageIndex % state.pointOrder.length];
-}
-
-export function successCount(state: HeistState) {
-  return state.stageResults.filter((r: HeistStageResult) => r.success).length;
-}
-
-// ─── Rendering ────────────────────────────────────────────────────────
-
-const STAGE_LABELS: Record<HeistStageKind, string> = {
-  sneak: "The Sneak",
-  lock: "The Lock",
-  riddle: "The Riddle",
-};
-
-const STAGE_EMOJI: Record<HeistStageKind, string> = {
-  sneak: "🤫",
-  lock: "🔓",
-  riddle: "🧩",
-};
-
-export function formatHeistLobby(
-  state: HeistState,
-  hoardBalance: number,
-  expiresAtUnix: number,
-) {
-  const bigScore = computeHeistLoot(hoardBalance, HEIST_BIG_SCORE_PCT);
-  const smallScore = computeHeistLoot(hoardBalance, HEIST_SMALL_SCORE_PCT);
-  let content = `🏦 **HEIST THE HOARD** — the wolf sleeps on **${formatGold(hoardBalance)}**\n`;
-  content += `<@${state.hostId}> is assembling a crew! Buy-in: **${formatGold(state.buyin)}** each.\n\n`;
-  content += `**Crew (${state.crew.length}/${HEIST_MAX_CREW}):** ${state.crew.map((m: HeistCrewMember) => `<@${m.userId}>`).join(", ")}\n\n`;
-  content += `**The plan:** three stages, the crew takes turns on point.\n`;
-  content += `🏆 3/3 — steal **${formatGold(bigScore)}** (25% of the hoard), stakes back\n`;
-  content += `💰 2/3 — grab **${formatGold(smallScore)}** (10%), stakes back\n`;
-  content += `🚨 1/3 — busted: the wolf keeps your stakes\n`;
-  content += `🩸 0/3 — mauled: stakes gone and a minute in his jaws\n`;
-  content += `-# Lobby closes <t:${expiresAtUnix}:R> · ${HEIST_MIN_CREW}+ crew needed · one heist per server every ${HEIST_COOLDOWN_MS / 3600000}h`;
-  return content;
-}
-
-export function formatStageProgress(state: HeistState) {
-  return state.stageOrder
-    .map((kind: HeistStageKind, index: number) => {
-      const result = state.stageResults[index];
-      const icon = result ? (result.success ? "✅" : "❌") : "⏳";
-      return `${icon} ${STAGE_LABELS[kind]}`;
-    })
-    .join(" · ");
-}
-
-function stageHeader(state: HeistState, stageIndex: number) {
-  const kind = state.stageOrder[stageIndex];
-  return (
-    `🏦 **HEIST — Stage ${stageIndex + 1}/3: ${STAGE_LABELS[kind].toUpperCase()}** ${STAGE_EMOJI[kind]}\n` +
-    `${formatStageProgress(state)}\n\n`
-  );
-}
+import {
+  STAGE_LABELS,
+  createHeistState,
+  formatHeistLobby,
+  pointForStage,
+  startHeist,
+  successCount,
+} from "./heistState.ts";
+import type {
+  HeistCrewMember,
+  HeistPhase,
+  HeistStageResult,
+  HeistState,
+} from "./heistState.ts";
+import { STAGE_RUNNERS } from "./heistStages.ts";
 
 // ─── Live Registry ────────────────────────────────────────────────────
 
@@ -540,14 +403,6 @@ async function handleCancel(
   });
 }
 
-// ─── Stage Runners ────────────────────────────────────────────────────
-
-const STAGE_RUNNERS = {
-  sneak: runSneakStage,
-  lock: runLockStage,
-  riddle: runRiddleStage,
-};
-
 /** Locks the crew at once, then runs the stages and the finale. */
 async function runHeist(
   bi: ButtonInteraction,
@@ -584,238 +439,6 @@ async function runHeist(
     return;
   }
   await finishHeist(bi.guild!, channel, heistId, state);
-}
-
-function buildStageButton(
-  customId: string,
-  label: string,
-  style: ButtonStyle,
-  emoji: string,
-) {
-  return [
-    new ActionRowBuilder<ButtonBuilder>().addComponents(
-      new ButtonBuilder()
-        .setCustomId(customId)
-        .setLabel(label)
-        .setStyle(style)
-        .setEmoji(emoji),
-    ),
-  ];
-}
-
-/** Posts a stage, pinging only the crew member on point. */
-async function postStage(
-  channel: GuildTextBasedChannel,
-  heistId: string,
-  state: HeistState,
-  pointId: string,
-  content: string,
-  components?: ReturnType<typeof buildStageButton>,
-) {
-  const message = await channel.send({
-    content,
-    components,
-    allowedMentions: { users: [pointId] },
-  });
-  state.currentMessageId = message.id;
-  void persistHeistSnapshot(heistId, state);
-  return message;
-}
-
-async function runSneakStage(
-  channel: GuildTextBasedChannel,
-  heistId: string,
-  state: HeistState,
-  stageIndex: number,
-  pointId: string,
-): Promise<{ success: boolean; detail: string }> {
-  const customId = `heist_sneak_${heistId}`;
-  const message = await postStage(
-    channel,
-    heistId,
-    state,
-    pointId,
-    stageHeader(state, stageIndex) +
-      `🐺 The wolf stirs in his sleep...\n` +
-      `<@${pointId}>, you're on point. **Wait for his eye to close, then MOVE.** Click too early and he sees you.`,
-    buildStageButton(customId, "HOLD...", ButtonStyle.Secondary, "👁️"),
-  );
-
-  let goSignalAt: number | null = null;
-  const delay =
-    SNEAK_MIN_DELAY_MS +
-    Math.floor(Math.random() * (SNEAK_MAX_DELAY_MS - SNEAK_MIN_DELAY_MS));
-  const flipTimer = setTimeout(() => {
-    goSignalAt = Date.now();
-    message
-      .edit({
-        components: buildStageButton(
-          customId,
-          "GO! GO! GO!",
-          ButtonStyle.Success,
-          "💨",
-        ),
-      })
-      .catch(() => {});
-  }, delay);
-
-  const judge = (bi: ButtonInteraction): StageOutcome | null => {
-    if (bi.user.id !== pointId) {
-      void replyPrivately(
-        bi,
-        "🤫 You're not on point — don't blow this for the crew!",
-      );
-      return null;
-    }
-    const verdict = judgeSneakClick(Date.now(), goSignalAt ?? Infinity);
-    clearTimeout(flipTimer);
-    void bi.deferUpdate().catch(() => {});
-    if (verdict === "too_early") {
-      return {
-        success: false,
-        detail: "moved too early",
-        note: `👁️ <@${pointId}> moved while the eye was still open — **SPOTTED!**`,
-      };
-    }
-    return verdict === "success"
-      ? {
-          success: true,
-          detail: "slipped past",
-          note: `💨 <@${pointId}> slips past the sleeping wolf — **clean!**`,
-        }
-      : {
-          success: false,
-          detail: "froze too long",
-          note: `🐺 <@${pointId}> hesitated and the moment passed — **SPOTTED!**`,
-        };
-  };
-
-  return playStage({
-    message,
-    collector: message.createMessageComponentCollector({ time: STAGE_IDLE_MS }),
-    judge,
-    timeUp: {
-      success: false,
-      detail: "froze completely",
-      note: `🐺 <@${pointId}> never moved. Frozen in fear — **SPOTTED!**`,
-    },
-  }).finally(() => clearTimeout(flipTimer));
-}
-
-async function runLockStage(
-  channel: GuildTextBasedChannel,
-  heistId: string,
-  state: HeistState,
-  stageIndex: number,
-  pointId: string,
-): Promise<{ success: boolean; detail: string }> {
-  const message = await postStage(
-    channel,
-    heistId,
-    state,
-    pointId,
-    stageHeader(state, stageIndex) +
-      `🔓 The vault's lock glints in the dark.\n` +
-      `<@${pointId}>, you're on point: pick it! Roll **${LOCKPICK_THRESHOLD} or higher** (0-100).`,
-    buildStageButton(
-      `heist_lock_${heistId}`,
-      `Pick the lock (need ${LOCKPICK_THRESHOLD}+)`,
-      ButtonStyle.Primary,
-      "🔓",
-    ),
-  );
-
-  const judge = (bi: ButtonInteraction): StageOutcome | null => {
-    if (bi.user.id !== pointId) {
-      void replyPrivately(bi, "🔓 Not your lock — hands off!");
-      return null;
-    }
-    const roll = Math.floor(Math.random() * 101);
-    void bi.deferUpdate().catch(() => {});
-    return roll >= LOCKPICK_THRESHOLD
-      ? {
-          success: true,
-          detail: `rolled ${roll}`,
-          note: `🔓 <@${pointId}> rolls **${roll}** — the lock clicks open! **Clean!**`,
-        }
-      : {
-          success: false,
-          detail: `rolled ${roll}`,
-          note: `🔒 <@${pointId}> rolls **${roll}** — the pick snaps in the lock. **Jammed!**`,
-        };
-  };
-
-  return playStage({
-    message,
-    collector: message.createMessageComponentCollector({ time: STAGE_IDLE_MS }),
-    judge,
-    timeUp: {
-      success: false,
-      detail: "never tried",
-      note: `🔒 <@${pointId}> stared at the lock until the moment passed. **Jammed!**`,
-    },
-  });
-}
-
-async function runRiddleStage(
-  channel: GuildTextBasedChannel,
-  heistId: string,
-  state: HeistState,
-  stageIndex: number,
-  pointId: string,
-): Promise<{ success: boolean; detail: string }> {
-  const { riddle, answers } = drawRiddle();
-  const crewIds = new Set(state.crew.map((m: HeistCrewMember) => m.userId));
-  const expiresAtUnix = Math.floor((Date.now() + RIDDLE_TIME_MS) / 1000);
-  const message = await postStage(
-    channel,
-    heistId,
-    state,
-    pointId,
-    stageHeader(state, stageIndex) +
-      `🧩 A voice rumbles from the sleeping wolf — he riddles even in dreams:\n` +
-      `> *${riddle}*\n\n` +
-      `<@${pointId}> leads, but **anyone on the crew** may answer in chat. ` +
-      `${RIDDLE_MAX_GUESSES} guesses between you — expires <t:${expiresAtUnix}:R>.`,
-  );
-
-  let guesses = 0;
-  const judge = (guess: Message): StageOutcome | null => {
-    guesses++;
-    const guessNumber = guesses;
-    if (matchesRiddleAnswer(guess.content, answers)) {
-      void guess.react("✅").catch(() => {});
-      return {
-        success: true,
-        detail: `answered in ${guessNumber} guess${guessNumber !== 1 ? "es" : ""}`,
-        note: `🧩 <@${guess.author.id}> answers **${answers[0]}** — the dream-wolf nods. **Clean!**`,
-      };
-    }
-    void guess.react("❌").catch(() => {});
-    if (guessNumber < RIDDLE_MAX_GUESSES) return null;
-    return {
-      success: false,
-      detail: "out of guesses",
-      note: `🧩 Out of guesses! The answer was **${answers[0]}**. The wolf growls in his sleep — **ALARM!**`,
-    };
-  };
-
-  const collector = channel.createMessageCollector({
-    time: RIDDLE_TIME_MS,
-    filter: (m: Message) => crewIds.has(m.author.id) && !m.author.bot,
-  });
-  stopWithMessage(collector, message);
-
-  return playStage({
-    message,
-    collector,
-    judge,
-    timeUp: {
-      success: false,
-      detail: "time expired",
-      note: `🧩 Time's up! The answer was **${answers[0]}**. The wolf growls in his sleep — **ALARM!**`,
-    },
-  });
 }
 
 // ─── Finale ───────────────────────────────────────────────────────────

@@ -1,4 +1,4 @@
-export { default as ClockCrewConstants } from "./constants/ClockCrewConstants.ts";
+export { default as ClockCrewConstants } from "./constants/data/ClockCrewConstants.ts";
 export {
   default as MessageConstant,
   APRIL_FOOLS_MODE,

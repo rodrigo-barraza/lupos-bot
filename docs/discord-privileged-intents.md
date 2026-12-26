@@ -50,7 +50,7 @@ to "the later one works", which replies to "raid at 7 or 9?", both earlier
 links are quoted, oldest first, nested in its `<replying-to>`. The walk
 follows the chain through messages already in the window and then quotes
 up to `REPLY_CHAIN_DEPTH` (4) links beyond the parent, each from the
-window, the cache or one REST fetch (`ConversationExtractor.ts`
+window, the cache or one REST fetch (`ConversationTurns.ts`
 `earlierLinks`). Other messages in the window keep one level. Without
 Message Content the links arrive withheld like every other message, so
 this needs the intent back to read anything.

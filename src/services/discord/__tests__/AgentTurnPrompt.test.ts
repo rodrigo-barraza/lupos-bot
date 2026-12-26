@@ -23,9 +23,11 @@ vi.mock("#root/services/DiscordUtilityService.ts", () => ({
     getDisplayName: vi.fn().mockResolvedValue("Someone"),
   },
 }));
-vi.mock("#root/services/discord/ConversationExtractor.ts", () => ({
+vi.mock("#root/services/discord/MessageBodyParts.ts", () => ({
   displayNameOf: (message: { author?: { username?: string } }) =>
     message.author?.username,
+}));
+vi.mock("#root/services/discord/ConversationExtractor.ts", () => ({
   extractEmojisFromAllMessage: vi.fn().mockResolvedValue(new Map()),
   splitEmojiNameAndId: vi.fn(),
 }));
@@ -39,8 +41,8 @@ const ChannelSessionCache = (
   await import("#root/services/discord/ChannelSessionCache.ts")
 ).default;
 const DiscordState = (await import("../DiscordState.ts")).default;
-const { buildAndGenerateReply, pictureOf } =
-  await import("../PromptBuilder.ts");
+const { buildAndGenerateReply } = await import("../PromptBuilder.ts");
+const { pictureOf } = await import("../GeneratedReply.ts");
 const { aggregateAgentEvents } =
   await import("#root/services/AgentTurnEvents.ts");
 const { openSteerableTurn, resetTurnSteering } =

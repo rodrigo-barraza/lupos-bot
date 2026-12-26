@@ -1,544 +1,61 @@
 // ============================================================
 // PromptBuilder — AI prompt assembly for agent replies
 // ============================================================
-// Extracted from DiscordService (R1 decomposition). Owns the
-// participant-dossier builder (generateDescription) and the
-// prompt-assembly half of the reply flow (buildAndGenerateReply):
-// guild/channel/voice context, participant dossiers, emoji caption
-// lists, reference-image attachment, and the final
-// PrismService.generateAgentResponse call.
+// Puts a turn together, in order: where Lupos is and who is there
+// (PromptSections), whose likeness a drawing needs (PeopleToDraw), the
+// pictures (TurnReferences) and the context Prism assembles the prompt from
+// (AgentContext). AgentTurnReply asks the agent and reads its answer.
 // ============================================================
 
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import type { Attachment, Collection, Embed, Message, User } from "discord.js";
+import type { MongoClient } from "mongodb";
 
-import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
-import type {
-  Message,
-  Guild,
-  GuildMember,
-  User,
-  VoiceState,
-  TextChannel,
-  Collection as DiscordCollection,
-} from "discord.js";
-import { GetColorName } from "hex-color-to-color-name";
-
-import config from "#root/config.ts";
-
-import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
+import LogFormatter from "#root/formatters/LogFormatter.ts";
 import AIService from "#root/services/AIService.ts";
 import type { ChatMessage } from "#root/services/AIService.ts";
-import PrismService from "#root/services/PrismService.ts";
-import CensorService from "#root/services/CensorService.ts";
+import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
+import {
+  buildAgentContext,
+  serverLoreFor,
+} from "#root/services/discord/AgentContext.ts";
+import {
+  type PreparedTurn,
+  runReplyTurn,
+} from "#root/services/discord/AgentTurnReply.ts";
+import { extractEmojisFromAllMessage } from "#root/services/discord/ConversationExtractor.ts";
 import DiscordState from "#root/services/discord/DiscordState.ts";
-import type { AgentStatusTracker } from "#root/services/discord/AgentStatusTracker.ts";
-import type { AgentUsage } from "#root/types/prism.ts";
 import {
-  mightBeImageRequest,
-  findUntaggedNameMatches,
-  detectGroupReference,
-  hasSelfReferenceRegex,
-  isAdditiveEditRequest,
-  hasAdditiveSelfReference,
+  type GeneratedReply,
+  NO_REPLY,
+} from "#root/services/discord/GeneratedReply.ts";
+import {
   hasBotSelfPortraitRegex,
+  isAdditiveEditRequest,
+  mightBeImageRequest,
 } from "#root/services/discord/ImageIntent.ts";
+import type { PicturesByMessage } from "#root/services/discord/MessagePictures.ts";
 import {
-  type ImageRules,
-  type ImageRulesRecord,
-  imageRulesContext,
-  rulesForMessages,
-  rulesForUploads,
-  rulesFromToolResults,
-} from "#root/services/discord/ImageRules.ts";
-import {
-  displayNameOf,
-  extractEmojisFromAllMessage,
-  splitEmojiNameAndId,
-} from "#root/services/discord/ConversationExtractor.ts";
-import {
-  buildRespondToDirective,
-  conversationHasWithheldContent,
-  isPassReply,
-  isReactionOnlyReply,
-  withoutPassToken,
-  stripScaffoldingTags,
-} from "#root/services/discord/MessageEnvelope.ts";
-import ChannelSessionCache from "#root/services/discord/ChannelSessionCache.ts";
-import { withoutEmDashes } from "#root/services/discord/ChatVoice.ts";
-import type { ReplyMode } from "#root/services/discord/Addressee.ts";
-import type { SteerableTurn } from "#root/services/discord/TurnSteering.ts";
+  findPeopleToDraw,
+  wordsOf,
+} from "#root/services/discord/PeopleToDraw.ts";
 import PrepTimings from "#root/services/discord/PrepTimings.ts";
 import {
-  runAgentTurn,
-  type AgentResponse,
-} from "#root/services/discord/AgentTurn.ts";
+  describeAuthor,
+  describeEmojis,
+  describeOthers,
+  describePlace,
+  participantUserIdsOf,
+} from "#root/services/discord/PromptSections.ts";
+import { attachReferences } from "#root/services/discord/ReferenceImages.ts";
+import type {
+  ConversationPeople,
+  ReplyTurnInput,
+} from "#root/services/discord/ReplyTurnInput.ts";
 import {
-  appendVerbatimCodeResults,
-  audioOf,
-  carriesMedia,
-  extractDisplayMediaUrl,
-} from "#root/services/discord/TurnMedia.ts";
+  addSelfPortrait,
+  collectReferences,
+} from "#root/services/discord/TurnReferences.ts";
 import { prefetch } from "#root/utilities/PromiseMemo.ts";
-import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
-import { presenceVisible } from "#root/services/discord/PresenceVisibility.ts";
-import {
-  stillAvatarUrlOf,
-  type PicturesByMessage,
-} from "#root/services/discord/MessagePictures.ts";
-import {
-  addReference,
-  attachReferences,
-  lookUpReferences,
-  messageReferences,
-  referencesBlock,
-} from "#root/services/discord/ReferenceImages.ts";
-
-import utilities from "#root/utilities.ts";
-import LogFormatter from "#root/formatters/LogFormatter.ts";
-import { MessageConstant, APRIL_FOOLS_MODE } from "#root/constants.ts";
-
-/**
- * Format an epoch-milliseconds timestamp as an absolute date string
- * ("LLLL dd, yyyy 'at' hh:mm:ss a") plus a relative string ("3 days ago").
- * Pure formatting dedup of the repeated
- * fromMillis → format → toRelative triplet in generateDescription.
- */
-function formatAbsoluteAndRelative(ms: number) {
-  const dateTime = TemporalHelpers.fromMillis(ms);
-  return {
-    absolute: TemporalHelpers.format(dateTime, "LLLL dd, yyyy 'at' hh:mm:ss a"),
-    relative: TemporalHelpers.toRelative(dateTime),
-  };
-}
-
-/**
- * When a member's newest message was sent, or null when they have none.
- * `messages` runs oldest to newest; `exceptId` is a message not to count.
- */
-function lastMessageDates(
-  messages: Message[],
-  userId: string,
-  exceptId?: string,
-) {
-  const last = messages.findLast(
-    (message) => message.author.id === userId && message.id !== exceptId,
-  );
-  return last ? formatAbsoluteAndRelative(last.createdTimestamp) : null;
-}
-
-/**
- * Resolve a userId into memberMentionsCollection or userMentionsCollection.
- * Checks cache first, then falls back to guild API fetch.
- * Deduplicates logic previously repeated in name-match and group-reference blocks.
- */
-async function ensureMentionPopulated(
-  userId: string,
-  {
-    message,
-    memberMentionsCollection,
-    userMentionsCollection,
-    participantsMembersCollection,
-    participantsUsersCollection,
-    logPrefix = "",
-  }: {
-    message: import("discord.js").Message;
-    memberMentionsCollection: import("discord.js").Collection<
-      string,
-      import("discord.js").GuildMember
-    >;
-    userMentionsCollection: import("discord.js").Collection<
-      string,
-      import("discord.js").User
-    >;
-    participantsMembersCollection: import("discord.js").Collection<
-      string,
-      import("discord.js").GuildMember
-    >;
-    participantsUsersCollection: import("discord.js").Collection<
-      string,
-      import("discord.js").User
-    >;
-    logPrefix?: string;
-  },
-) {
-  if (memberMentionsCollection.has(userId)) return;
-  const member =
-    participantsMembersCollection.get(userId) ||
-    (message as Message).guild?.members?.cache?.get(userId);
-  const user = participantsUsersCollection.get(userId);
-  if (member) {
-    memberMentionsCollection.set(userId, member);
-  } else if (user) {
-    userMentionsCollection.set(userId, user);
-  } else if ((message as Message).guild) {
-    try {
-      const fetchedMember =
-        await DiscordUtilityService.retrieveMemberFromGuildById(
-          (message as Message).guild!,
-          userId,
-        );
-      if (fetchedMember) {
-        memberMentionsCollection.set(userId, fetchedMember);
-      }
-    } catch {
-      console.warn(
-        `${logPrefix} [DiscordService] Could not fetch member ${userId} from guild`,
-      );
-    }
-  }
-}
-
-// Canonical Lupos reference for self-portraits: a pinned still of the bot's
-// Discord profile avatar. Attaching it on self-portrait intent keeps him the
-// SAME recognizable wolf across renders instead of a fresh design each time
-// (reference-conditioned character consistency — Gemini image generation /
-// "Nano Banana": https://ai.google.dev/gemini-api/docs/image-generation).
-const CANONICAL_SELF_PORTRAIT_PATH = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "../../../images/lupos-canonical-reference.png",
-);
-let canonicalSelfPortraitDataUrl: string | null | undefined;
-
-function loadCanonicalSelfPortraitReference(): string | null {
-  if (canonicalSelfPortraitDataUrl !== undefined) {
-    return canonicalSelfPortraitDataUrl;
-  }
-  try {
-    const imageBuffer = fs.readFileSync(CANONICAL_SELF_PORTRAIT_PATH);
-    canonicalSelfPortraitDataUrl = `data:image/png;base64,${imageBuffer.toString("base64")}`;
-  } catch {
-    console.warn(
-      `⚠️ [PromptBuilder] Canonical self-portrait reference missing at ${CANONICAL_SELF_PORTRAIT_PATH} — falling back to the live avatar URL`,
-    );
-    canonicalSelfPortraitDataUrl = null;
-  }
-  return canonicalSelfPortraitDataUrl;
-}
-
-/**
- * Pull the generation prompt out of an agent response's generate_image tool
- * call. Prism's /agent JSON path emits `{ name, args }` entries while the
- * declared client type is OpenAI-style `{ function: { name, arguments } }`
- * (JSON-encoded args) — accept both. The last call wins: its picture is
- * the one posted. Returns null when no generate_image call with a usable
- * prompt exists.
- */
-export function extractGenerateImagePrompt(
-  toolCalls: unknown[] | undefined,
-): string | null {
-  for (const rawToolCall of toolCalls?.toReversed() ?? []) {
-    const toolCall = rawToolCall as {
-      name?: string;
-      args?: Record<string, unknown>;
-      function?: { name?: string; arguments?: string };
-    } | null;
-    if (!toolCall) continue;
-
-    // Prism /agent shape: { name, args }
-    if (toolCall.name === "generate_image") {
-      const promptArg = toolCall.args?.prompt;
-      if (typeof promptArg === "string" && promptArg.trim()) {
-        return promptArg.trim();
-      }
-    }
-
-    // OpenAI-style shape: { function: { name, arguments: "<json>" } }
-    if (toolCall.function?.name === "generate_image") {
-      try {
-        const parsedArgs = JSON.parse(toolCall.function.arguments || "{}") as {
-          prompt?: unknown;
-        };
-        if (typeof parsedArgs.prompt === "string" && parsedArgs.prompt.trim()) {
-          return parsedArgs.prompt.trim();
-        }
-      } catch {
-        /* malformed tool-call arguments — ignore */
-      }
-    }
-  }
-  return null;
-}
-
-/**
- * Full dossier for the PRIMARY participant (the message author) only.
- * Everyone else gets a one-line roster entry (buildParticipantRosterLine);
- * the agent deepens on demand via get_discord_user_profile.
- */
-export async function generateDescription(
-  systemPrompt: string,
-  message: Message,
-  participant: User | GuildMember, //is either user or member
-  messages: Message[],
-  participantsAvatarsCollection: DiscordCollection<string, string | null>,
-  member: GuildMember | undefined,
-  user: User | undefined,
-) {
-  if (!user) {
-    if (member) {
-      user = member.user;
-    } else if (participant) {
-      if ("user" in participant) {
-        user = participant.user;
-      } else {
-        user = participant as User;
-      }
-    }
-  }
-
-  if (!user) {
-    console.error("No user found for participant:", participant);
-    return systemPrompt;
-  }
-
-  const combinedNames = utilities.getCombinedNamesFromUserOrMember({
-    member,
-    user,
-  });
-  // The message being answered says nothing about when they last spoke.
-  const lastSent = lastMessageDates(messages, user.id, message.id);
-
-  systemPrompt += `\n\n# About me: ${combinedNames}`;
-  systemPrompt += `\n- PRIMARY TARGET: You're replying to me only (aware of others but ignore them)`;
-
-  // Avatar URL is a handle for image tools (describe_image on demand) —
-  // no pre-computed vision caption.
-  const avatarUrl = participantsAvatarsCollection.get(user.id);
-  if (avatarUrl) {
-    systemPrompt += `\n- Avatar URL: ${avatarUrl}`;
-  }
-
-  const totalMessages = messages.filter(
-    (message: Message) => message.author.id === user.id,
-  ).length;
-  if (totalMessages) {
-    systemPrompt += `\n- Total from the last ${messages.length} messages: ${totalMessages} messages`;
-  }
-
-  if (user?.id) {
-    systemPrompt += `\n- Discord user ID tag (use this to mention/tag them): <@${user.id}>`;
-  }
-  if (member?.nickname) {
-    systemPrompt += `\n- Nickname: ${member?.nickname}`;
-  } // Server-specific nickname
-  if (user?.globalName) {
-    systemPrompt += `\n- Name: ${user.globalName}`;
-  } // Discord nickname
-  if (user?.username) {
-    systemPrompt += `\n- Username: ${user.username}`;
-  } // Discord username
-
-  const presence = member?.presence;
-  if (presence?.status) {
-    systemPrompt += `\n- Status: ${presence.status}`; // online, idle, dnd, offline
-    if (presence.status === "online") {
-      if (presence.clientStatus) {
-        const platforms = Object.keys(presence.clientStatus);
-        systemPrompt += `\n- Active on: ${platforms.join(", ")}`;
-      }
-    }
-  }
-  if (presence?.activities && presence.activities.length > 0) {
-    const customStatus = presence.activities.find(
-      (a: import("discord.js").Activity) => a.type === 4,
-    );
-    if (customStatus?.state) {
-      systemPrompt += `\n- Custom status: "${customStatus.state}"`;
-    }
-
-    // Current activities (playing games, listening to music, etc.)
-    const activities = presence.activities
-      .filter((a: import("discord.js").Activity) => a.type !== 4)
-      .map((a: import("discord.js").Activity) => {
-        const types = [
-          "Playing",
-          "Streaming",
-          "Listening to",
-          "Watching",
-          "Custom",
-          "Competing",
-        ];
-        const state = a.state ? `: (${a.state})` : "";
-        return `${types[a.type]} ${a.name}${state}`;
-      });
-    if (activities.length > 0) {
-      systemPrompt += `\n- Activities: ${activities.join(", ")}`;
-    }
-  }
-
-  if (user?.accentColor) {
-    // User must be force-fetched to get this property
-    const toHex = (d: number) =>
-      "#" + d.toString(16).padStart(6, "0").toUpperCase();
-    const hexColor = toHex(user.accentColor);
-    const colorName = GetColorName ? GetColorName(hexColor) : hexColor;
-    systemPrompt += `\n- Profile color (their choice of color): ${colorName} (${hexColor})`;
-  }
-
-  {
-    const { absolute: accountCreatedAt, relative: accountCreatedAtRelative } =
-      formatAbsoluteAndRelative(user.createdTimestamp);
-    systemPrompt += `\n- Account creation date: ${accountCreatedAt} (${accountCreatedAtRelative})`;
-  }
-  if (lastSent) {
-    systemPrompt += `\n- Last message sent on: ${lastSent.absolute} (${lastSent.relative})`;
-  }
-
-  // is timed out
-  if (member?.communicationDisabledUntilTimestamp) {
-    const disabledDateTime = TemporalHelpers.fromMillis(
-      member.communicationDisabledUntilTimestamp,
-    );
-    if (member.communicationDisabledUntilTimestamp > Date.now()) {
-      systemPrompt += `\n- Timed out until: ${TemporalHelpers.toRelative(disabledDateTime)}`;
-    } else {
-      systemPrompt += `\n- Last timed out at: ${TemporalHelpers.toRelative(disabledDateTime)}`;
-    }
-  }
-  // when they joined the server
-  if (member && member.joinedTimestamp) {
-    const { absolute: serverJoinDateAt, relative: serverJoinDateRelative } =
-      formatAbsoluteAndRelative(member.joinedTimestamp);
-    systemPrompt += `\n- Join date: ${serverJoinDateAt} (${serverJoinDateRelative})`;
-  }
-  // is boosting the server
-  if (member?.premiumSinceTimestamp) {
-    const { absolute: boostDateAt, relative: boostDateRelative } =
-      formatAbsoluteAndRelative(member.premiumSinceTimestamp);
-    systemPrompt += `\n- Boosting since: ${boostDateAt} (${boostDateRelative})`;
-  }
-
-  // + Permissions
-  if (member?.permissions?.has("Administrator")) {
-    systemPrompt += `\n- Has administrator permissions`;
-  }
-  const modPerms = [
-    "ManageMessages",
-    "KickMembers",
-    "BanMembers",
-    "ManageRoles",
-  ];
-  const hasModPerms = modPerms.filter((perm: string) =>
-    member?.permissions?.has(perm as import("discord.js").PermissionResolvable),
-  );
-  if (hasModPerms.length > 0) {
-    systemPrompt += `\n- Moderation permissions: ${hasModPerms.join(", ")}`;
-  }
-  const channelPerms =
-    member && (message as Message).channel
-      ? member.permissionsIn((message as Message).channel as TextChannel)
-      : null;
-  if (channelPerms) {
-    if (!channelPerms.has("SendMessages")) {
-      systemPrompt += `\n- Cannot send messages in this channel`;
-    }
-    if (!channelPerms.has("ViewChannel")) {
-      systemPrompt += `\n- Cannot view this channel (but was mentioned)`;
-    }
-  }
-  // - Permissions
-
-  if (!member) {
-    systemPrompt += `\n- They have left the server and are no longer in the chat because they ran away.`;
-  } else {
-    // + Manageable
-    if (member.kickable) {
-      systemPrompt += `\n- You can kick or ban them from the server`;
-    } else {
-      systemPrompt += `\n- You cannot kick or ban them from the server. You do not have permission to do so.`;
-    }
-    if (member.manageable) {
-      systemPrompt += `\n- You can manage this user's roles`;
-    } else {
-      systemPrompt += `\n- You cannot manage this user's roles.`;
-    }
-    // - Manageable
-    // + Server Roles
-    if (member.roles?.cache.size > 1) {
-      systemPrompt += `\n- Roles: ${member.roles.cache
-        .filter((role: import("discord.js").Role) => role.name !== "@everyone")
-        .map((role: import("discord.js").Role) => role.name)
-        .join(", ")}`;
-      if (member.roles.highest) {
-        systemPrompt += `\n- Current highest role: ${member.roles.highest.name}`;
-      }
-    } else {
-      systemPrompt += `\n- Roles: No roles`;
-    }
-    // - Server Roles
-    if (member.displayHexColor) {
-      systemPrompt += `\n- Display name color (dependant on current highest role): ${GetColorName(member?.displayHexColor)} (${member.displayHexColor})`;
-    }
-  }
-
-  // is it a bot
-  if (user.bot) {
-    systemPrompt += `\n- They are a bot`;
-  }
-
-  // + Voice Channel Details
-  if (member?.voice?.channel) {
-    systemPrompt += `\n- In voice channel: ${member.voice.channel.name}`;
-    if (member.voice.deaf || member.voice.selfDeaf) {
-      systemPrompt += `\n- Deafened in voice`;
-    }
-    if (member.voice.mute || member.voice.selfMute) {
-      systemPrompt += `\n- Muted in voice`;
-    }
-    const voiceState = member.voice as VoiceState & {
-      cameraOn?: boolean;
-      streaming?: boolean;
-    };
-    if (voiceState.streaming) {
-      systemPrompt += `\n- Streaming in voice`;
-    }
-    if (voiceState.cameraOn) {
-      systemPrompt += `\n- Camera on in voice`;
-    }
-    if (voiceState.suppress) {
-      systemPrompt += `\n- Suppressed in voice`;
-    }
-    if (voiceState.requestToSpeakTimestamp) {
-      systemPrompt += `\n- Requested to speak in voice`;
-    }
-  }
-  // - Voice Channel Details
-
-  return systemPrompt;
-}
-
-/**
- * One-line roster entry for a non-primary participant. Replaces the full
- * per-participant dossier — the agent fetches presence, roles, permissions,
- * dates, and voice state on demand via get_discord_user_profile using the
- * numeric user ID from the <@id> tag.
- */
-function buildParticipantRosterLine(
-  user: User | undefined,
-  member: GuildMember | undefined,
-  fallbackId: string | undefined,
-  messages: Message[],
-): string | null {
-  const id = user?.id || member?.id || fallbackId;
-  if (!id) return null;
-  const combinedNames = utilities.getCombinedNamesFromUserOrMember({
-    member,
-    user,
-  });
-  let line = `- <@${id}> ${combinedNames}`;
-  const totalMessages = messages.filter(
-    (message: Message) => message.author.id === id,
-  ).length;
-  const lastSent = lastMessageDates(messages, id);
-  if (lastSent) {
-    line += ` — ${totalMessages} of the last ${messages.length} messages, last one ${lastSent.relative}`;
-  }
-  if (user?.bot) {
-    line += ` — bot`;
-  }
-  return line;
-}
 
 /**
  * Start the caption of the picture the trigger replies to, as soon as the
@@ -554,9 +71,9 @@ export function prefetchRepliedImageCaption({
   localMongo,
 }: {
   message: Message;
-  recentMessages: DiscordCollection<string, Message>;
+  recentMessages: Collection<string, Message>;
   extractedMessageIds: Set<string>;
-  localMongo: import("mongodb").MongoClient;
+  localMongo: MongoClient;
 }): void {
   prefetch(async () => {
     const referenceId = message.reference?.messageId;
@@ -565,7 +82,7 @@ export function prefetchRepliedImageCaption({
       recentMessages.get(referenceId) ??
       message.channel?.messages?.cache?.get(referenceId);
     const image = referenced?.attachments?.find(
-      (attachment: import("discord.js").Attachment) =>
+      (attachment: Attachment) =>
         !!attachment.contentType?.startsWith("image/"),
     );
     if (!image) return;
@@ -576,171 +93,227 @@ export function prefetchRepliedImageCaption({
 }
 
 /**
- * The picture a turn's reply carries: the last one made (an earlier one
- * is a draft he corrected), with the prompt and rules of the drawing it
- * came from. A drawing that failed after it lends it neither. Tools that
- * only name a picture (emoji kitchen, QR codes, charts, GIF conversions)
- * count when no picture came with the turn itself; the raw-image tools
- * stamp both, and it is posted once.
+ * The message this one replies to. Taken from the fetched history when it
+ * is there (the history fetch evicts recent messages from discord.js's
+ * cache, so the lookup would otherwise be a REST call).
  */
-export function pictureOf(
-  response: Pick<AgentResponse, "images" | "toolCalls" | "toolResults">,
-): Pick<GeneratedReply, "image" | "imageUrl" | "imagePrompt" | "imageRules"> {
-  const last = response.images?.at(-1);
-  // A streamed picture is a minio:// reference, resolved as it is posted.
-  const image = last?.data ? Buffer.from(last.data, "base64") : null;
-  const imageUrl = image ? null : last?.minioRef;
-  if (!last || (!image && !imageUrl)) {
-    return {
-      image: null,
-      imageUrl: extractDisplayMediaUrl(response.toolResults, "image"),
-      imagePrompt: null,
-      imageRules: null,
-    };
-  }
-  const drawings =
-    last.madeBy?.name === "generate_image"
-      ? [last.madeBy]
-      : (response.toolResults ?? []).filter(({ status }) => status !== "error");
-  return {
-    image,
-    imageUrl: imageUrl ?? null,
-    // The prompt names the attachment, so a later rebuild of the
-    // conversation can say what the picture shows.
-    imagePrompt:
-      extractGenerateImagePrompt(drawings) ??
-      extractGenerateImagePrompt(response.toolCalls),
-    imageRules: rulesFromToolResults(drawings),
-  };
+async function repliedToMessage(
+  message: Message,
+  recentMessages: Collection<string, Message>,
+): Promise<Message | null> {
+  if (!message.reference?.messageId) return null;
+  return (
+    recentMessages.get(message.reference.messageId) ??
+    (await DiscordUtilityService.retrieveMessageReferenceFromMessage(
+      message,
+    )) ??
+    null
+  );
 }
 
-/** What an answer took, as Prism's reply states it. */
-export interface TurnUsage {
-  model?: string;
-  provider?: string;
-  usage: AgentUsage | null;
-  estimatedCost: number | null;
+/**
+ * Is this a reply to one of the bot's own messages that carries media
+ * (i.e. a generated image the capture block will pick up)? If so,
+ * the replied-to image is what the user is talking about — the
+ * self-reference tier must NOT hijack the request by attaching the
+ * author's avatar (dative phrasings like "make me a bigger version"
+ * false-positive as self-references and used to swap the subject from
+ * the generated image to the user's profile picture).
+ */
+function isBotImage(repliedTo: Message | null, botId: string): boolean {
+  return (
+    repliedTo?.author?.id === botId &&
+    Boolean(
+      repliedTo.attachments?.some(
+        (attachment: Attachment) =>
+          attachment.contentType?.startsWith("image/") ||
+          attachment.contentType?.startsWith("video/"),
+      ) ||
+      repliedTo.embeds?.some(
+        (embed: Embed) => embed.image || embed.thumbnail || embed.video,
+      ),
+    )
+  );
 }
 
-/** Nothing to post. */
-const NO_REPLY = {
-  generatedText: null,
-  image: null,
-  audioRef: null,
-  videoUrl: null,
-  imageUrl: null,
-  imagePrompt: null,
-} satisfies GeneratedReply;
-
-/** What buildAndGenerateReply hands back to replyMessage. */
-export interface GeneratedReply {
-  generatedText: string | null;
-  image: unknown;
-  audioRef: string | null;
-  videoUrl: string | null;
-  imageUrl: string | null;
-  imagePrompt: string | null;
-  /** The in-world rules the posted picture keeps (ImageRules). */
-  imageRules?: ImageRules | null;
-  /** The ruled pictures' messages this turn's picture was drawn from. */
-  imageRuleParentIds?: string[];
-  /** The model, tokens and cost of the turn, for the reply's metrics. */
-  spent?: TurnUsage;
-  /**
-   * An ambient turn chose silence ([[pass]]), or whoever asked for what an
-   * addressed one came to has deleted it: post nothing. The channel session
-   * was not committed.
-   */
-  passed?: boolean;
-  /**
-   * An addressed turn whose whole answer is the reaction it sent: post no
-   * words, but make sure the reaction is there (ReactionOnlyReply).
-   */
-  reactionOnly?: boolean;
-}
-
-export async function buildAndGenerateReply({
-  conversation,
-  memberMentionsCollection,
-  messagesEmojisCollection,
-  messagesImagesCollection,
-  participantsAvatarsCollection,
-  participantsCollection,
-  participantsMembersCollection,
-  participantsUsersCollection,
-  queuedDatum,
-  userMentionsCollection,
-  localMongo,
-  statusTracker,
-  session,
-  replyMode = "mention",
-  steering,
-  timings = new PrepTimings(),
+/** Whether a drawing is asked for, and of whom. */
+async function readDrawing({
+  message,
+  messageText,
+  hasImageAttachments,
+  recentMessages,
+  repliedTo,
+  botId,
+  people,
 }: {
-  conversation: Record<string, unknown>[];
-  memberMentionsCollection: import("discord.js").Collection<
-    string,
-    import("discord.js").GuildMember
-  >;
-  messagesEmojisCollection: import("discord.js").Collection<string, unknown>;
-  messagesImagesCollection: import("discord.js").Collection<string, unknown>;
-  participantsAvatarsCollection: import("discord.js").Collection<
-    string,
-    string
-  >;
-  participantsCollection: import("discord.js").Collection<
-    string,
-    | import("discord.js").GuildMember
-    | import("discord.js").User
-    | { id: string }
-  >;
-  participantsMembersCollection: import("discord.js").Collection<
-    string,
-    import("discord.js").GuildMember
-  >;
-  participantsUsersCollection: import("discord.js").Collection<
-    string,
-    import("discord.js").User
-  >;
-  queuedDatum: {
-    message: import("discord.js").Message;
-    recentMessages: import("discord.js").Collection<
-      string,
-      import("discord.js").Message
-    >;
-    actionType?: string;
+  message: Message;
+  /** The message's words, in lower case. */
+  messageText: string;
+  hasImageAttachments: boolean;
+  recentMessages: Collection<string, Message>;
+  repliedTo: Message | null;
+  botId: string;
+  people: ConversationPeople;
+}): Promise<{
+  /** The people it is about who were not tagged, by user id. */
+  peopleToDraw: Set<string>;
+  isBotSelfPortraitRequest: boolean;
+}> {
+  const repliedToBotImage = isBotImage(repliedTo, botId);
+
+  // Additive edits on a bot-image reply ("add me to this", "PUT MORE
+  // CHATTERS IN") carry image intent without any draw-verb — without
+  // this term the gate misses them and group/self detection never runs,
+  // so the request reaches the model with zero avatar references.
+  const isLikelyImageRequest =
+    hasImageAttachments ||
+    mightBeImageRequest(messageText) ||
+    (repliedToBotImage && isAdditiveEditRequest(messageText));
+
+  const peopleToDraw = isLikelyImageRequest
+    ? await findPeopleToDraw({
+        message,
+        recentMessages,
+        botId,
+        people,
+        repliedToBotImage,
+      })
+    : new Set<string>();
+
+  // Detect the bot being asked to draw ITSELF ("draw yourself", "take a
+  // selfie") — the canonical reference gets attached after the
+  // others, so Lupos stays the same recognizable wolf across self-portraits.
+  // Deliberately NOT gated on isLikelyImageRequest: selfie phrasings
+  // ("take a selfie") carry image intent without a draw-verb, and the
+  // regex is itself image-specific. Skipped for replies to bot images for
+  // the reason isBotImage gives: the replied-to image is the subject.
+  const isBotSelfPortraitRequest =
+    !repliedToBotImage && hasBotSelfPortraitRegex(wordsOf(message));
+  return { peopleToDraw, isBotSelfPortraitRequest };
+}
+
+/** What the agent is sent, and what reading its answer needs of the prompt. */
+async function buildPrompt(
+  input: Omit<ReplyTurnInput, "replyMode" | "timings">,
+  bot: User,
+  emojisInMessagePromise: ReturnType<typeof extractEmojisFromAllMessage>,
+  endStage: (stage: string) => void,
+): Promise<
+  Pick<
+    PreparedTurn,
+    | "repliedTo"
+    | "conversation"
+    | "agentContext"
+    | "participantUserIds"
+    | "imageRuleRecords"
+  >
+> {
+  const { localMongo, session } = input;
+  const { message, recentMessages } = input.queuedDatum;
+  const serverContext = serverLoreFor(message, recentMessages);
+  let systemPrompt = await describeAuthor(
+    describePlace(message, bot),
+    message,
+    recentMessages,
+    input,
+  );
+
+  // Cheap heuristic: might the user be asking for image generation?
+  // This avoids two expensive AI calls (name extraction + group detection)
+  // on every message. The agent still decides autonomously — this just
+  // controls whether we pre-fetch avatars and detect group refs.
+  const messageText = wordsOf(message).toLowerCase();
+  const hasImageAttachments = !!message.attachments?.some((attachment) =>
+    attachment.contentType?.startsWith("image/"),
+  );
+  endStage("dossier");
+
+  const repliedTo = await repliedToMessage(message, recentMessages);
+  const { peopleToDraw, isBotSelfPortraitRequest } = await readDrawing({
+    message,
+    messageText,
+    hasImageAttachments,
+    recentMessages,
+    repliedTo,
+    botId: bot.id,
+    people: input,
+  });
+
+  systemPrompt += describeOthers(message, recentMessages, input);
+  systemPrompt += describeEmojis(input.messagesEmojisCollection);
+  const participantUserIds = participantUserIdsOf(message, input, session);
+
+  const { references, imageContext, imageRuleRecords } =
+    await collectReferences({
+      message,
+      botId: bot.id,
+      repliedTo,
+      recentMessages,
+      people: input,
+      peopleToDraw,
+      pictures: input.messagesImagesCollection as unknown as PicturesByMessage,
+      hasImageAttachments,
+      emojisInMessagePromise,
+      localMongo,
+      endStage,
+    });
+  const agentContext = await buildAgentContext({
+    message,
+    systemPrompt,
+    serverContext,
+    imageContext,
+    participantUserIds,
+    imageRuleRecords,
+    messageText,
+  });
+
+  if (isBotSelfPortraitRequest) addSelfPortrait(references, bot);
+  // No system prompt injected here — Prism's SystemPromptAssembler
+  // builds the complete prompt (persona + agentContext blocks). The
+  // agent and the generate_image tool read the references off the turn
+  // being answered.
+  const conversation = attachReferences(
+    [...(input.conversation || [])] as unknown as ChatMessage[],
+    references,
+    message.id,
+  );
+
+  return {
+    repliedTo,
+    conversation,
+    agentContext,
+    participantUserIds,
+    imageRuleRecords,
   };
-  userMentionsCollection: import("discord.js").Collection<
-    string,
-    import("discord.js").User
-  >;
-  localMongo: import("mongodb").MongoClient;
-  /** Live presence-status sink for /agent SSE events (optional). */
-  statusTracker?: AgentStatusTracker;
-  /** Piggyback-session context for prompt-prefix caching (optional). */
-  session?: {
-    channelId: string;
-    /** True when the conversation rides a frozen session prefix. */
-    piggyback: boolean;
-    /** Discord ids represented by this request's extracted slice. */
-    representedMessageIds: string[];
-    /** Participant ids accumulated across the whole session. */
-    cumulativeParticipantUserIds: string[];
-  };
-  /**
-   * How the trigger reached Lupos. "ambient" ⇒ nobody addressed him: the
-   * directive says so and a [[pass]] reply means stay silent.
-   */
-  replyMode?: ReplyMode;
-  /**
-   * The running-turn handle follow-ups fold into (TurnSteering): it reads
-   * the conversation id and `turn_input` acknowledgements off the stream
-   * and closes when the stream ends.
-   */
-  steering?: SteerableTurn | null;
-  /** Prep-stage timings; the ⏱️ [prep] line is logged right before /agent. */
-  timings?: PrepTimings;
-}): Promise<GeneratedReply> {
+}
+
+/** Logs why a turn failed: nothing is posted. */
+function nothingAfter(error: unknown): GeneratedReply {
+  // PrismService's AgentTurnAbortedError, matched by name so test
+  // mocks of PrismService (default export only) keep working.
+  if ((error as Error)?.name === "AgentTurnAbortedError") {
+    // Trigger deleted mid-turn — the Prism turn was stopped; nothing
+    // gets posted (replyMessage sees the cancellation).
+    console.log(
+      `🗑️ [DiscordService] ${(error as Error).message} — reply abandoned.`,
+    );
+    return NO_REPLY;
+  }
+  console.error(...LogFormatter.error("buildAndGenerateReply", error as Error));
+  // Silence for an ambient turn; whoever asked is told that it failed
+  // (replyMessage, whenever an answer comes back empty).
+  return NO_REPLY;
+}
+
+/**
+ * Builds the prompt of a turn and runs it: what to post, or why nothing
+ * is. Never throws; a turn that fails comes back empty.
+ */
+export async function buildAndGenerateReply({
+  replyMode = "mention",
+  timings = new PrepTimings(),
+  ...input
+}: ReplyTurnInput): Promise<GeneratedReply> {
   const promptStartedAt = performance.now();
   let stageStartedAt = promptStartedAt;
   /** Record the stage that ends now (it began where the last one ended). */
@@ -749,1026 +322,45 @@ export async function buildAndGenerateReply({
     timings.record(stage, now - stageStartedAt);
     stageStartedAt = now;
   };
-  // Build the system prompt
-  const { message, recentMessages } = queuedDatum;
-  const client = message.client;
-  const bot = client.user;
-  let systemPrompt: string;
-
-  let generatedText: string;
-  const serverContext: {
-    title?: string;
-    keywords?: string | string[];
-    description?: string;
-  }[] = [];
-  // Messages whose ruled pictures this turn draws on (replied-to, chain,
-  // re-uploaded files).
-  let imageRuleRecords: ImageRulesRecord[] = [];
+  const { message } = input.queuedDatum;
+  const bot = message.client.user;
   // The trigger's custom emojis ride as reference images. Started now,
-  // awaited where they are added below — the captions don't depend on
-  // anything in between.
+  // awaited where they are added (TurnReferences) — the captions don't
+  // depend on anything in between.
   const emojisInMessagePromise = extractEmojisFromAllMessage(
     message,
-    localMongo,
+    input.localMongo,
     { askedBy: message, shown: true },
   );
-  emojisInMessagePromise.catch(() => {}); // surfaces at its await below
+  emojisInMessagePromise.catch(() => {}); // surfaces at its await
   try {
-    if (
-      (message as Message).guildId === config.GUILD_ID_PRIMARY ||
-      (message as Message).guildId === config.GUILD_ID_TESTING
-    ) {
-      // Match recent messages and user names against custom context keywords
-      const customContextWhitemane = MessageConstant.customContextWhitemane;
-      const serverContextSet = new Set<{
-        title?: string;
-        keywords?: string | string[];
-        description?: string;
-      }>();
-
-      const contextWithPatterns = customContextWhitemane.map(
-        (context: { keywords: string | string[] }) => {
-          const keywords = Array.isArray(context.keywords)
-            ? context.keywords
-            : context.keywords.split(/[,\s]+/);
-          const patterns = keywords.map(
-            (keyword: string) =>
-              new RegExp(
-                `\\b${keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`,
-                "i",
-              ),
-          );
-          return { context, patterns };
-        },
-      );
-
-      // Search recent messages for custom context keyword matches
-      for (const recentMessage of recentMessages.values()) {
-        let searchText = `${(recentMessage as Message).cleanContent}`;
-
-        if ((recentMessage as Message).author) {
-          searchText += ` ${(recentMessage as Message).author?.globalName} ${(recentMessage as Message).author?.username} ${(recentMessage as Message).author?.displayName}`;
-        }
-
-        searchText = searchText.toLowerCase();
-
-        for (const { context, patterns } of contextWithPatterns) {
-          if (patterns.some((pattern: RegExp) => pattern.test(searchText))) {
-            serverContextSet.add(context);
-          }
-        }
-      }
-      serverContext.push(...serverContextSet);
-    }
-
-    systemPrompt = `# Discord client information`;
-    systemPrompt += `\n- Your name: ${utilities.getCombinedNamesFromUserOrMember({ user: bot })}`;
-    systemPrompt += `\n- Your discord user ID tag: <@${bot.id}>`;
-    systemPrompt += `\n- To mention, tag or reply to someone, you do it by mentioning their Discord user ID tag. For example, to mention me, you would type <@${bot.id}>.`;
-
-    const guild = (message as Message).guild;
-    if (guild) {
-      // Slim envelope: no bans fetch (a REST call per turn for one flavor
-      // line) and no voice-channel roster — the agent pulls live voice
-      // occupancy on demand via get_discord_voice_channel_members.
-      systemPrompt += `\n\n# Discord server information`;
-      systemPrompt += `\n- You are in the discord server called: ${guild.name}.`;
-      if (guild.description) {
-        systemPrompt += `\n- The server description is: ${guild.description}`;
-      }
-      systemPrompt += `\n- This server has ${guild.memberCount} members, ${guild.channels.cache.size} channels, and ${guild.premiumSubscriptionCount} nitro boosts.`;
-    }
-    if (message?.channel) {
-      const channel = message.channel as
-        | import("discord.js").TextChannel
-        | import("discord.js").ThreadChannel;
-      systemPrompt += `\n\n# Discord channel information`;
-      if (channel.name) {
-        systemPrompt += `\n- You are in the channel called: ${channel.name}`;
-      }
-      if ((channel as import("discord.js").TextChannel).topic) {
-        systemPrompt += `\n- The channel topic is: ${(channel as import("discord.js").TextChannel).topic}.`;
-      }
-    }
-
-    let participantMember: GuildMember | undefined;
-    let participantUser: User | undefined;
-
-    // Slim envelope: no batch avatar/banner pre-captioning — reference
-    // avatars reach the model as actual images, and the agent calls
-    // describe_image / get_discord_user_profile when it wants more.
-
-    // Process primary participant (message author) — full dossier
-    if (participantsCollection?.size) {
-      const primaryParticipant = participantsCollection.get(message.author?.id);
-      if (primaryParticipant && (primaryParticipant as { user?: User }).user) {
-        participantMember = participantsMembersCollection.get(
-          message.author?.id,
-        );
-        participantUser = participantsUsersCollection.get(message.author?.id);
-      }
-      systemPrompt = await generateDescription(
-        systemPrompt,
-        message,
-        message.author,
-        Array.from(recentMessages.values()),
-        participantsAvatarsCollection,
-        participantMember,
-        participantUser,
-      );
-    }
-
-    // Cheap heuristic: might the user be asking for image generation?
-    // This avoids two expensive AI calls (name extraction + group detection)
-    // on every message. The agent still decides autonomously — this just
-    // controls whether we pre-fetch avatars and detect group refs.
-    const messageText = (
-      message.cleanContent ||
-      (message as Message).content ||
-      ""
-    ).toLowerCase();
-    const hasImageAttachments = message.attachments?.some(
-      (a: import("discord.js").Attachment) =>
-        a.contentType?.startsWith("image/"),
-    );
-
-    endStage("dossier");
-
-    // Cache the message reference once — reused by the image-request gate
-    // below, the self-reference suppression, the replied-to image capture,
-    // and avatar filtering. Taken from the fetched history when it is
-    // there (the history fetch evicts recent messages from discord.js's
-    // cache, so the lookup would otherwise be a REST call).
-    const cachedMessageReference = message.reference?.messageId
-      ? (recentMessages.get(message.reference.messageId) ??
-        (await DiscordUtilityService.retrieveMessageReferenceFromMessage(
-          message,
-        )))
-      : null;
-
-    // Is this a reply to one of the bot's own messages that carries media
-    // (i.e. a generated image the capture block below will pick up)? If so,
-    // the replied-to image is what the user is talking about — the
-    // self-reference tier must NOT hijack the request by attaching the
-    // author's avatar (dative phrasings like "make me a bigger version"
-    // false-positive as self-references and used to swap the subject from
-    // the generated image to the user's profile picture).
-    const repliedToBotImage: boolean =
-      cachedMessageReference?.author?.id === bot.id &&
-      Boolean(
-        cachedMessageReference.attachments?.some(
-          (attachment: import("discord.js").Attachment) =>
-            attachment.contentType?.startsWith("image/") ||
-            attachment.contentType?.startsWith("video/"),
-        ) ||
-        cachedMessageReference.embeds?.some(
-          (embed: import("discord.js").Embed) =>
-            embed.image || embed.thumbnail || embed.video,
-        ),
-      );
-
-    // Additive edits on a bot-image reply ("add me to this", "PUT MORE
-    // CHATTERS IN") carry image intent without any draw-verb — without
-    // this term the gate misses them and group/self detection never runs,
-    // so the request reaches the model with zero avatar references.
-    const isLikelyImageRequest =
-      hasImageAttachments ||
-      mightBeImageRequest(messageText) ||
-      (repliedToBotImage && isAdditiveEditRequest(messageText));
-
-    // Detect untagged user names in image generation requests
-    // e.g. "draw Rodrigo as a samurai" without @Rodrigo
-    const untaggedMatchedUserIds = new Set<string>();
-    if (isLikelyImageRequest) {
-      // Build list of known participants (exclude bot, already-mentioned users, and message author)
-      // The author is excluded because "draw your X" shouldn't match the author's name.
-      // If the author wants to draw themselves, they should use "draw me" or @mention themselves.
-      const alreadyMentionedIds = new Set([
-        ...(memberMentionsCollection?.keys() || []),
-        ...(userMentionsCollection?.keys() || []),
-        bot.id,
-        message.author?.id,
-      ]);
-
-      const knownParticipants: {
-        id: string;
-        username: string;
-        displayName: string;
-      }[] = [];
-      const addedIds = new Set();
-      for (const [id, member] of participantsMembersCollection.entries()) {
-        if (alreadyMentionedIds.has(id)) continue;
-        addedIds.add(id);
-        knownParticipants.push({
-          id,
-          username: member.user?.username || "",
-          displayName:
-            member.displayName ||
-            member.user?.globalName ||
-            member.user?.username ||
-            "",
-        });
-      }
-      // Also check participantsUsersCollection for users not in members
-      for (const [id, user] of participantsUsersCollection.entries()) {
-        if (alreadyMentionedIds.has(id) || addedIds.has(id)) continue;
-        addedIds.add(id);
-        knownParticipants.push({
-          id,
-          username: user.username || "",
-          displayName: user.globalName || user.username || "",
-        });
-      }
-      // Also check the guild member cache (covers users from reactions, voice, other channels, etc.)
-      // Pre-filter: only include members whose name appears in the message (avoids sending thousands of names to AI)
-      if (guild?.members?.cache) {
-        const messageTextLower = (
-          message.cleanContent ||
-          (message as Message).content ||
-          ""
-        ).toLowerCase();
-        for (const [id, member] of guild.members.cache.entries()) {
-          if (
-            alreadyMentionedIds.has(id) ||
-            addedIds.has(id) ||
-            member.user?.bot
-          )
-            continue;
-          const username = (member.user?.username || "").toLowerCase();
-          const displayName = (
-            member.displayName ||
-            member.user?.globalName ||
-            ""
-          ).toLowerCase();
-          // Only include if the name (3+ chars) appears in the message text
-          const hasNameMatch =
-            (username.length >= 3 && messageTextLower.includes(username)) ||
-            (displayName.length >= 3 && messageTextLower.includes(displayName));
-          if (!hasNameMatch) continue;
-          addedIds.add(id);
-          knownParticipants.push({
-            id,
-            username: member.user?.username || "",
-            displayName:
-              member.displayName ||
-              member.user?.globalName ||
-              member.user?.username ||
-              "",
-          });
-        }
-      }
-
-      if (knownParticipants.length > 0) {
-        // Deterministic name matching — word-boundary check against the pre-filtered list.
-        // knownParticipants already only contains names that appear in the message text,
-        // so this is a refinement pass using word boundaries to avoid false positives.
-        const matchedIds = findUntaggedNameMatches(
-          message.cleanContent || (message as Message).content || "",
-          knownParticipants,
-        );
-
-        for (const matchedId of matchedIds) {
-          untaggedMatchedUserIds.add(matchedId);
-          // Add to memberMentionsCollection so they get full generateDescription treatment
-          await ensureMentionPopulated(matchedId, {
-            message,
-            memberMentionsCollection,
-            userMentionsCollection,
-            participantsMembersCollection,
-            participantsUsersCollection,
-            logPrefix: "🏷️",
-          });
-        }
-
-        if (untaggedMatchedUserIds.size > 0) {
-          console.log(
-            `🏷️ [DiscordService] Detected ${untaggedMatchedUserIds.size} untagged user(s) in draw request: ${[...untaggedMatchedUserIds].join(", ")}`,
-          );
-        }
-      }
-    }
-
-    // Detect GROUP references (e.g. "draw the top 5 people here", "draw everyone")
-    // Deterministic keyword/regex matching replaces the old AI classification call.
-    // This handles mixed cases like "draw @Rodrigo surrounded by everyone" correctly.
-    if (isLikelyImageRequest) {
-      // Only detect group refs when image generation is likely
-      const groupCount = detectGroupReference(
-        message.cleanContent || (message as Message).content || "",
-      );
-
-      if (groupCount > 0) {
-        console.log(
-          `👥 [DiscordService] Detected group reference requesting ${groupCount} people`,
-        );
-
-        // Rank participants by message count in recentMessages (exclude bot only)
-        const messageCounts = new Map();
-        for (const message of recentMessages.values()) {
-          const authorId = message.author?.id;
-          if (!authorId || authorId === bot.id) continue;
-          messageCounts.set(authorId, (messageCounts.get(authorId) || 0) + 1);
-        }
-
-        // Sort by message count (most active first), cap at groupCount
-        const cap =
-          groupCount === 99
-            ? Math.min(messageCounts.size, 10) // "everyone" capped at 10
-            : Math.min(groupCount, messageCounts.size);
-
-        const topUserIds = [...messageCounts.entries()]
-          .sort((a: [string, number], b: [string, number]) => b[1] - a[1])
-          .slice(0, cap)
-          .map(([id]: [string, number]) => id);
-
-        // Add the message author too (they said "us" / "the boys" — likely including themselves)
-        if (!topUserIds.includes(message.author.id)) {
-          topUserIds.unshift(message.author.id);
-          // Keep within cap
-          if (topUserIds.length > cap && cap > 0) topUserIds.pop();
-        }
-
-        for (const userId of topUserIds) {
-          untaggedMatchedUserIds.add(userId);
-          await ensureMentionPopulated(userId, {
-            message,
-            memberMentionsCollection,
-            userMentionsCollection,
-            participantsMembersCollection,
-            participantsUsersCollection,
-            logPrefix: "👥",
-          });
-        }
-
-        if (topUserIds.length > 0) {
-          console.log(
-            `👥 [DiscordService] Auto-populated ${topUserIds.length} participants for group reference: ${topUserIds.join(", ")}`,
-          );
-        }
-      }
-    }
-
-    // Detect self-referential requests in image generation messages.
-    // The author is excluded from knownParticipants name matching (line 700), and
-    // isn't in message.mentions when they only @mention the bot — so self-referential
-    // requests would produce zero attached reference images without this block.
-    //
-    // Regex fast-path only (zero latency, no API cost). Cases the regex
-    // can't cover — other languages, indirect refs, slang — are the
-    // agent's call now: it passes the author's avatar URL explicitly via
-    // generate_image's referenceImages parameter (the URL is in its
-    // participant context / get_discord_user_profile).
-    // When the message replies to a bot message that carries an image, the
-    // replied-to image is the subject — skip self-reference detection so
-    // "make me a bigger version" edits the generated image instead of
-    // attaching the author's avatar. EXCEPTION: additive phrasings ("add
-    // me to this", "put me in") want the author's likeness ADDED to that
-    // image, so their avatar rides along as an extra reference — safe now
-    // that references reach the image model labeled. @mention and
-    // name-match attachment above are deliberately left untouched ("draw
-    // me next to @Rodrigo" still resolves Rodrigo's avatar).
-    if (
-      isLikelyImageRequest &&
-      !untaggedMatchedUserIds.has(message.author.id)
-    ) {
-      const selfText =
-        message.cleanContent || (message as Message).content || "";
-
-      const selfReferenceHit = repliedToBotImage
-        ? hasAdditiveSelfReference(selfText)
-        : hasSelfReferenceRegex(selfText);
-      if (selfReferenceHit) {
-        untaggedMatchedUserIds.add(message.author.id);
-        console.log(
-          `🪞 [DiscordService] Self-referential detected (${repliedToBotImage ? "additive-edit" : "regex fast-path"}) — adding author ${message.author.id} to image references`,
-        );
-      }
-    }
-
-    // Detect the bot being asked to draw ITSELF ("draw yourself", "take a
-    // selfie") — the canonical reference gets attached in the image block
-    // below so Lupos stays the same recognizable wolf across self-portraits.
-    // Deliberately NOT gated on isLikelyImageRequest: selfie phrasings
-    // ("take a selfie") carry image intent without a draw-verb, and the
-    // regex is itself image-specific. Skipped for replies to bot images for
-    // the same reason as above: the replied-to image is the subject.
-    const isBotSelfPortraitRequest =
-      !repliedToBotImage &&
-      hasBotSelfPortraitRegex(
-        message.cleanContent || (message as Message).content || "",
-      );
-
-    // Non-primary participants get one roster line each instead of a full
-    // dossier — the agent deepens on demand via get_discord_user_profile.
-    // This also drops the per-mention guild member fetches the old dossier
-    // path needed.
-    const recentMessagesArray = Array.from(recentMessages.values());
-
-    // Mentioned members (in this server)
-    if (memberMentionsCollection?.size) {
-      // Skip the target user — they're already in "About me" above
-      const filteredMemberMentions = memberMentionsCollection.filter(
-        (member: GuildMember) => member.id !== message.author.id,
-      );
-      if (filteredMemberMentions.size > 0) {
-        systemPrompt += `\n\n# Mentioned members in this server (${filteredMemberMentions.size})`;
-        for (const member of filteredMemberMentions.values()) {
-          const rosterLine = buildParticipantRosterLine(
-            participantsUsersCollection.get(member.id) || member.user,
-            participantsMembersCollection.get(member.id) || member,
-            member.id,
-            recentMessagesArray,
-          );
-          if (rosterLine) systemPrompt += `\n${rosterLine}`;
-        }
-      }
-    }
-    // Mentioned users (not in this server)
-    if (userMentionsCollection?.size) {
-      systemPrompt += `\n\n# Mentioned users not in this server (${userMentionsCollection.size})`;
-      for (const user of userMentionsCollection.values()) {
-        const rosterLine = buildParticipantRosterLine(
-          participantsUsersCollection.get(user.id) || user,
-          participantsMembersCollection.get(user.id),
-          user.id,
-          recentMessagesArray,
-        );
-        if (rosterLine) systemPrompt += `\n${rosterLine}`;
-      }
-    }
-    // Secondary participants (size > 1 since it includes Lupos)
-    if (participantsCollection?.size > 1) {
-      // Skip users already listed in "About me" or "Mentioned members" to avoid duplication
-      const filteredParticipants = participantsCollection.filter(
-        (participant: GuildMember | User | Record<string, unknown>) => {
-          const pId =
-            (participant as { user?: { id: string }; id?: string }).user?.id ||
-            (participant as { user?: { id: string }; id?: string }).id;
-          if (!pId) return false;
-          if (pId === message.author.id) return false;
-          if (memberMentionsCollection?.has(pId)) return false;
-          if (userMentionsCollection?.has(pId)) return false;
-          return true;
-        },
-      );
-      if (filteredParticipants.size > 0) {
-        systemPrompt += `\n\n# Secondary participants (${filteredParticipants.size})`;
-        systemPrompt += `\nYou are aware of other participants in this conversation, but you are only replying to me.`;
-        for (const participant of filteredParticipants.values()) {
-          const pId =
-            (participant as { user?: { id: string }; id: string }).user?.id ||
-            (participant as { id: string }).id;
-          const rosterLine = buildParticipantRosterLine(
-            participantsUsersCollection.get(pId),
-            participantsMembersCollection.get(pId),
-            pId,
-            recentMessagesArray,
-          );
-          if (rosterLine) systemPrompt += `\n${rosterLine}`;
-        }
-      }
-    }
-
-    if (messagesEmojisCollection?.size) {
-      systemPrompt += `\n\n# A list of custom emoji names and their descriptions in this conversation (${messagesEmojisCollection.size})`;
-      systemPrompt += `\nTo use these emojis, type them exactly as listed. Good examples: <a:emoji_name:1065508812565528596> (animated), <:emoji_name:1065508812565528596>. Bad example: :emoji_name:`;
-
-      for (const [emoji, emojiObj] of messagesEmojisCollection.entries()) {
-        const emojiObject = emojiObj as { caption?: string };
-        const { caption } = emojiObject;
-        systemPrompt += `\n- ${emoji}${caption ? `: ${caption}` : ""}`;
-      }
-    }
-
-    // Server-specific context (customContextWhitemane matches) is now
-    // injected via agentContext.serverContext in the agent path below.
-
-    // Memory retrieval is now handled server-side by Prism's SystemPromptAssembler.
-    // We only need to collect participant user IDs so Prism can scope its memory search.
-    const guildId = (message as Message).guildId;
-    const participantUserIds: string[] = [];
-    if (guildId) {
-      if (message.author?.id) participantUserIds.push(message.author.id);
-      for (const [id] of memberMentionsCollection.entries()) {
-        if (!participantUserIds.includes(id)) participantUserIds.push(id);
-      }
-      for (const [id] of userMentionsCollection.entries()) {
-        if (!participantUserIds.includes(id)) participantUserIds.push(id);
-      }
-      // Add secondary participants
-      if (participantsCollection?.size) {
-        for (const participant of participantsCollection.values()) {
-          const pId =
-            (participant as { user?: { id: string }; id?: string }).user?.id ||
-            (participant as { user?: { id: string }; id?: string }).id;
-          if (pId && !participantUserIds.includes(pId)) {
-            participantUserIds.push(pId);
-          }
-        }
-      }
-      // Piggyback requests extract only the new slice — fold in everyone
-      // from the frozen session so Prism's memory search keeps its scope.
-      for (const pId of session?.cumulativeParticipantUserIds ?? []) {
-        if (!participantUserIds.includes(pId)) participantUserIds.push(pId);
-      }
-    }
-
-    // Trending data is now fetched and injected via agentContext
-    // in the agent path below — no longer appended to systemPrompt here.
-
-    const mentionsImageUrls: Record<string, unknown>[] = [];
-
-    // The message's own pictures, the one it replies to and the ones
-    // further up the chain; avatars and emojis join the list below.
-    const { references, sourceIds: ruledSourceIds } = await messageReferences({
-      message: message as Message,
-      repliedTo: cachedMessageReference as Message | null,
-      pictures: messagesImagesCollection as unknown as PicturesByMessage,
-      history: recentMessages,
-      botId: bot.id,
-    });
-
-    // A picture with in-world rules keeps them through every edit: found
-    // by the message that carried it, or by its exact file uploaded again.
-    try {
-      imageRuleRecords = [
-        ...(await rulesForMessages(localMongo, ruledSourceIds)),
-        ...(hasImageAttachments
-          ? await rulesForUploads(localMongo, message as Message)
-          : []),
-      ];
-    } catch (error: unknown) {
-      console.warn(
-        `⚠️ [PromptBuilder] Image rules lookup failed: ${(error as Error)?.message ?? error}`,
-      );
-    }
-
-    // Caption attached/replied images and describe them in the context
-    await lookUpReferences(references, localMongo, { askedBy: message });
-    const imageContext = referencesBlock(references);
-    endStage("refs");
-
-    // If it mentions a user with an avatar, use that avatar as the image
-    // Track which user IDs have already had their avatar added to prevent
-    // duplicates across tagged mentions and untagged name-match paths.
-    const avatarUserIdsAdded = new Set();
-    if (message.mentions && message.mentions.users.size > 0) {
-      const repliedUserId = cachedMessageReference?.author?.id;
-
-      for (const [id, user] of message.mentions.users) {
-        // Not the bot, nor the replied-to user (if this is a reply)
-        if (id === bot.id || id === repliedUserId) continue;
-        const url = stillAvatarUrlOf(user, message.mentions.members?.get(id));
-        if (url) mentionsImageUrls.push({ userId: id, url });
-      }
-
-      if (mentionsImageUrls.length > 0) {
-        // Attach avatar images as base64 references for generate_image
-        // (no text injection — avatar URLs are already per-participant in the system prompt)
-        for (const mentionImg of mentionsImageUrls) {
-          if (avatarUserIdsAdded.has(mentionImg.userId)) continue;
-          avatarUserIdsAdded.add(mentionImg.userId);
-          const userDisplayName = await DiscordUtilityService.getDisplayName(
-            message,
-            mentionImg.userId as string,
-          );
-          addReference(references, {
-            url: mentionImg.url as string,
-            label: `${userDisplayName}'s avatar/profile picture`,
-          });
-        }
-      }
-    }
-    // Handle avatars for untagged matched users (detected by name, not @tag)
-    if (untaggedMatchedUserIds.size > 0) {
-      // Agent-era: always resolve avatar images
-      const repliedUserId = cachedMessageReference?.author?.id;
-
-      for (const matchedId of untaggedMatchedUserIds) {
-        // Skip if already handled by @mention block above
-        if (avatarUserIdsAdded.has(matchedId)) continue;
-        if (
-          mentionsImageUrls.some(
-            (m: Record<string, unknown>) => m.userId === matchedId,
-          )
-        )
-          continue;
-        // Skip bot and replied-to user
-        if (matchedId === bot.id || matchedId === repliedUserId) continue;
-
-        // Try to get the member from the guild for their avatar
-        let matchedMember = participantsMembersCollection.get(matchedId);
-        if (!matchedMember && guild) {
-          // For self-referential requests, (message as Message).member is the most reliable source
-          if (matchedId === message.author?.id && (message as Message).member) {
-            matchedMember = (message as Message).member || undefined;
-          } else {
-            matchedMember =
-              (await DiscordUtilityService.retrieveMemberFromGuildById(
-                guild as Guild,
-                matchedId,
-              )) || undefined;
-          }
-        }
-        const matchedUser =
-          participantsUsersCollection.get(matchedId) ||
-          (matchedId === message.author?.id ? message.author : null);
-        const pictured = matchedMember?.user ?? matchedUser;
-        const avatarUrl = pictured && stillAvatarUrlOf(pictured, matchedMember);
-        if (avatarUrl) {
-          mentionsImageUrls.push({ userId: matchedId, url: avatarUrl });
-        }
-      }
-      // Attach untagged user avatars as base64 references for generate_image
-      // (no text injection — avatar URLs are already per-participant in the system prompt)
-      const uncaptionedUrls = mentionsImageUrls.filter(
-        (m: Record<string, unknown>) =>
-          !avatarUserIdsAdded.has(m.userId as string),
-      );
-      for (const mentionImg of uncaptionedUrls) {
-        if (avatarUserIdsAdded.has(mentionImg.userId)) continue;
-        avatarUserIdsAdded.add(mentionImg.userId);
-        const userDisplayName = await DiscordUtilityService.getDisplayName(
-          message,
-          mentionImg.userId as string,
-        );
-        addReference(references, {
-          url: mentionImg.url as string,
-          label: `${userDisplayName}'s avatar/profile picture`,
-        });
-      }
-    }
-
-    endStage("avatars");
-
-    // If emotion emojis are present, add them to the composition
-    const emojisInMessage = await emojisInMessagePromise;
-    endStage("emoji");
-    if (emojisInMessage && emojisInMessage.size > 0) {
-      for (const [emoji, emojiObj] of emojisInMessage.entries()) {
-        const emojiObject = emojiObj as {
-          url: string;
-          caption?: string;
-          name?: string;
-        };
-        if (emojiObject && emojiObject.url) {
-          const emojiData = await splitEmojiNameAndId(emoji);
-          const emojiName = emojiData
-            ? emojiData.name
-            : emojiObject.name || emoji;
-          addReference(references, {
-            url: emojiObject.url,
-            label: `Emoji: ${emojiName}`,
-            caption: emojiObject.caption,
-          });
-        }
-      }
-    }
-
-    // ── Build agentContext for Prism ─────────────────────────────
-    // Prism's SystemPromptAssembler handles personality, tool policy,
-    // guidelines, and somatic state via AgentPersonaRegistry and
-    // SomaticStateService. Lupos only passes platform-specific runtime:
-    //   - platformContext: Discord server/channel/participant info, image captions
-    //   - Top-level: platform identifier, guild/channel IDs, participant IDs
-    const messageGuildId = (message as Message).guildId || null;
-    const messageChannelId = (message as Message).channelId || null;
-
-    // ── Platform Context (Discord-specific runtime data) ──────────
-    const platformContext: Record<string, unknown> = {};
-    if (systemPrompt) {
-      platformContext.description = systemPrompt;
-    }
-    if (serverContext?.length) {
-      let serverContextText =
-        "\n\n# Relevant information for this conversation";
-      for (const contextItem of serverContext) {
-        serverContextText += `\n\n# ${contextItem.title}`;
-        serverContextText += `\n- Keywords: ${contextItem.keywords}`;
-        serverContextText += `\n- Description: ${contextItem.description}`;
-      }
-      platformContext.serverContext = serverContextText;
-    }
-    if (imageContext) platformContext.imageContext = `\n${imageContext}`;
-    if (messageGuildId) {
-      let idsBlock = `# Discord IDs\n- Guild ID: ${messageGuildId}`;
-      if (messageChannelId) idsBlock += `\n- Channel ID: ${messageChannelId}`;
-      const presenceFields = presenceVisible(message.client)
-        ? "presence, activities, "
-        : "";
-      idsBlock += `\n- Participant context above is intentionally slim. For anyone's full profile (${presenceFields}roles, permissions, join/boost dates, voice state, timeout status) call get_discord_user_profile with this Guild ID and their numeric user ID (the digits inside their <@...> tag).`;
-      platformContext.ids = idsBlock;
-    }
-
-    const agentContext: Record<string, unknown> = {
-      platform: "discord",
-      guildId: messageGuildId,
-      channelId: messageChannelId,
-      // Who Lupos is answering — Prism forwards it to tools-service as
-      // x-discord-user-id, which scopes what his tools may reach for
-      // this person (contract §1/§2).
-      requesterUserId: message.author.id,
-      participantUserIds:
-        participantUserIds.length > 0 ? participantUserIds : null,
-      aprilFoolsMode: APRIL_FOOLS_MODE,
-      platformContext,
-    };
-    const turnImageRules = imageRulesContext(imageRuleRecords, messageText);
-    if (turnImageRules) agentContext.imageRules = turnImageRules;
-
-    // Clock Crew context — if this is the Clock Crew guild, build the
-    // clocks list for injection into the persona. The persona identity
-    // is handled by AgentPersonaRegistry based on guildId.
-    if ((message as Message).guildId === config.GUILD_ID_CLOCK_CREW) {
-      try {
-        const { ClockCrewConstants } = await import("#root/constants.ts");
-        const clockWithoutProfiles = ClockCrewConstants.clocks_without_profiles;
-        const clocksWithProfiles = ClockCrewConstants.clocks_with_profiles;
-        const allClocks = [...clockWithoutProfiles, ...clocksWithProfiles];
-
-        if (allClocks.length) {
-          let clockCtx = `\n# List of Clocks`;
-          for (const clock of allClocks) {
-            clockCtx += `\n- ${clock.name}`;
-            if (clock.description) {
-              clockCtx += `\n  - Description: ${clock.description}`;
-            }
-          }
-          agentContext.clockCrewContext = clockCtx;
-        }
-      } catch (clockErr: unknown) {
-        console.warn(
-          `⏰ [DiscordService] Clock Crew context failed: ${(clockErr as Error).message}`,
-        );
-      }
-    }
-
-    // ── Build agent conversation ─────────────────────────────────
-    // No system prompt injected here — Prism's SystemPromptAssembler
-    // builds the complete prompt (persona + agentContext blocks).
-    let agentConversation = [
-      ...(conversation || []),
-    ] as unknown as ChatMessage[];
-
-    // Bot self-portrait: attach the canonical Lupos reference last, so it
-    // rides along as a reference without displacing the request's own
-    // attachments. The persona's image-prompt rules tell Lupos to stay
-    // faithful to it and fold his current somatic state into the prompt.
-    if (isBotSelfPortraitRequest) {
-      const canonicalReference =
-        loadCanonicalSelfPortraitReference() || stillAvatarUrlOf(bot);
-      if (canonicalReference) {
-        addReference(references, {
-          url: canonicalReference,
-          label:
-            "Lupos's canonical appearance (reference — keep him consistent)",
-        });
-        console.log(
-          `🐺 [DiscordService] Bot self-portrait detected — attaching canonical Lupos reference`,
-        );
-      }
-    }
-
-    // The agent and the generate_image tool read them off that turn.
-    agentConversation = attachReferences(
-      agentConversation,
-      references,
-      (message as Message).id,
+    const prompt = await buildPrompt(
+      input,
+      bot,
+      emojisInMessagePromise,
+      endStage,
     );
 
     // Check if message was deleted before starting expensive agent call
-    if (DiscordState.isMessageCancelled((message as Message).id)) {
+    if (DiscordState.isMessageCancelled(message.id)) {
       console.log(
-        `🗑️ [DiscordService] Message ${(message as Message).id} was deleted before agent call, aborting.`,
+        `🗑️ [DiscordService] Message ${message.id} was deleted before agent call, aborting.`,
       );
       return NO_REPLY;
     }
 
-    // ── Single agent call — Prism handles personality + tools ─────
-    const agentModel =
-      config.LANGUAGE_MODEL_TYPE === "GOOGLE"
-        ? config.GOOGLE_LANGUAGE_MODEL_FAST
-        : config.LANGUAGE_MODEL_TYPE === "OPENAI"
-          ? config.FAST_LANGUAGE_MODEL_OPENAI
-          : config.LANGUAGE_MODEL_TYPE === "LOCAL"
-            ? config.FAST_LANGUAGE_MODEL_LOCAL
-            : config.ANTHROPIC_LANGUAGE_MODEL_FAST;
-
-    // The respond-to directive is the ONLY per-request marker of which
-    // message to answer. It rides as an ephemeral tail turn — never
-    // committed to the session — so frozen envelopes stay byte-stable
-    // and the provider prompt cache survives across triggers.
-    // Without the MessageContent intent most envelopes are blank: the
-    // directive says what a content-withheld envelope is, and — when the
-    // message he answers replies to one — that he can't see it and how
-    // they can show it to him.
-    const isAmbientTurn = replyMode === "ambient";
-    const repliedToWithheld =
-      !isAmbientTurn &&
-      cachedMessageReference &&
-      isMessageContentWithheld(cachedMessageReference)
-        ? { author: displayNameOf(cachedMessageReference) }
-        : undefined;
-    const respondToTurn = (followUpIds: string[]): ChatMessage => ({
-      role: "system",
-      content: buildRespondToDirective({
-        id: (message as Message).id,
-        followUpIds,
-        author: displayNameOf(message as Message) || message.author?.username,
-        authorId: message.author?.id,
-        ...(isAmbientTurn && { addressed: false }),
-        contentWithheld: conversationHasWithheldContent(agentConversation),
-        repliedToWithheld,
-      }),
+    return await runReplyTurn({
+      ...prompt,
+      message,
+      bot,
+      replyMode,
+      session: input.session,
+      steering: input.steering,
+      statusTracker: input.statusTracker,
+      timings,
+      promptStartedAt,
     });
-
-    timings.record("prompt", performance.now() - promptStartedAt);
-    console.log(timings.line((message as Message).id));
-
-    const agentResponse = await runAgentTurn({
-      triggerId: (message as Message).id,
-      conversation: agentConversation,
-      directive: respondToTurn,
-      steering,
-      onEvent:
-        statusTracker && ((event) => void statusTracker.handleEvent(event)),
-      ask: (run) =>
-        PrismService.generateAgentResponse({
-          ...run,
-          type: config.LANGUAGE_MODEL_TYPE || "",
-          model: agentModel || "",
-          agentContext,
-          maxTokens: 16_384, // Lupos text is ~1 sentence, but tool-call JSON (generate_audio compositions) can be 3-5K tokens
-          // No temperature: agent turns leave sampling to Prism. Budget
-          // (maxIterations / maxCostDollars) comes from resolveAgentTurnBudget,
-          // the reasoning effort (thinkingLevel) from resolveAgentThinkingLevel.
-          thinkingEnabled: true,
-          username: message.author?.username || "unknown",
-          // One cache routing key per channel: its turns share the frozen
-          // session prefix but are a new Prism conversation each.
-          ...(messageChannelId && {
-            promptCacheKey: `lupos:${messageChannelId}`,
-          }),
-          ...AIService._getTraceParams(),
-        }),
-    });
-
-    if (!agentResponse) {
-      console.log(
-        `🗑️ [DiscordService] All ${(message as Message).id} came to was for follow-ups that are deleted: posting nothing.`,
-      );
-      return { ...NO_REPLY, passed: true };
-    }
-    if (agentResponse.interrupted) {
-      console.warn(
-        `⚠️ [DiscordService] The turn for ${(message as Message).id} broke off — posting only what it had finished.`,
-      );
-      // Nobody is waiting for an ambient turn's leftovers.
-      if (isAmbientTurn) return NO_REPLY;
-    }
-    const spent: TurnUsage = {
-      model: agentResponse.model,
-      provider: agentResponse.provider,
-      usage: agentResponse.usage,
-      estimatedCost: agentResponse.estimatedCost,
-    };
-    generatedText = agentResponse.text || "";
-
-    // Drop any envelope scaffolding the model mimicked from its context
-    // (<attached-reference-images>, <discord-message>, …) BEFORE the
-    // session commit — a frozen assistant turn carrying scaffolding
-    // teaches future turns that it's a valid reply shape. Scrubbed-empty
-    // text with media still posts as a media-only reply downstream.
-    generatedText = stripScaffoldingTags(generatedText);
-    // …and reads like a regular's: no em-dash tells (ChatVoice).
-    generatedText = withoutEmDashes(generatedText);
-
-    // An unaddressed (ambient) turn that chose silence: nothing is posted
-    // and nothing is committed to the channel session — the next trigger
-    // slices from the old watermark as if this turn never ran.
-    // An addressed turn answered with a reaction and nothing else ("GJ
-    // lupos" gets a look, not a sentence): same as a pass, nothing is
-    // committed, and replyMessage confirms the reaction landed.
-    if (
-      !isAmbientTurn &&
-      isReactionOnlyReply(generatedText) &&
-      !carriesMedia(agentResponse)
-    ) {
-      console.log(
-        `🫡 [DiscordService] Answered ${(message as Message).id} with a reaction alone.`,
-      );
-      return { ...NO_REPLY, passed: true, reactionOnly: true, spent };
-    }
-    // A pass token beside media or code is stripped from what is posted,
-    // so the frozen session would not match the channel: rebaseline.
-    const strippedPass =
-      !isAmbientTurn && /\[\[pass\]\]/i.test(generatedText ?? "");
-    if (!isAmbientTurn) generatedText = withoutPassToken(generatedText);
-
-    if (isAmbientTurn && isPassReply(generatedText)) {
-      console.log(
-        `🤐 [DiscordService] Stayed silent on unaddressed message ${(message as Message).id} (${generatedText.trim().slice(0, 40)}).`,
-      );
-      return { ...NO_REPLY, passed: true };
-    }
-
-    // Freeze this request for the channel's piggyback session: the exact
-    // conversation as sent (minus the ephemeral respond-to tail) plus the
-    // RAW agent text — the Discord-posted copy gets chunked/uploaded and
-    // would re-serialize differently on rebuild, busting the prefix.
-    // Follow-ups folded into this turn and answered by it are frozen
-    // after the conversation and before the reply, as Discord shows them,
-    // so the next trigger doesn't re-read them as unanswered news.
-    // A message a fold quoted changed while the turn ran: the frozen
-    // copy would be stale, so the next request rebaselines instead.
-    // Verbatim code appended to the post after this point (a banner, a
-    // diff) would be missing from the frozen copy: rebaseline instead.
-    // So is what a turn that broke off had said.
-    const appendsVerbatim =
-      appendVerbatimCodeResults(
-        generatedText ?? "",
-        agentResponse.toolResults,
-      ) !== (generatedText ?? "");
-    if (
-      session &&
-      (steering?.quoteChanged ||
-        strippedPass ||
-        appendsVerbatim ||
-        agentResponse.interrupted)
-    ) {
-      ChannelSessionCache.invalidate(session.channelId);
-    } else if (session) {
-      const answeredFolds = steering?.answeredFoldTurns() ?? [];
-      ChannelSessionCache.commit({
-        channelId: session.channelId,
-        piggyback: session.piggyback,
-        sentConversation: [
-          ...agentConversation,
-          ...answeredFolds.map((fold) => fold.turn),
-        ],
-        envelopeMessageIds: [
-          ...session.representedMessageIds,
-          ...answeredFolds.map((fold) => fold.id),
-        ],
-        // A fold quotes what it points at in full: an edit or delete of
-        // that message must retire the frozen copy too.
-        quotedMessageIds: answeredFolds.flatMap((fold) =>
-          fold.quotedId ? [fold.quotedId] : [],
-        ),
-        triggerMessageId: (message as Message).id,
-        assistantText: generatedText || null,
-        assistantName: (bot?.username || "Lupos").replace(/\s+/g, ""),
-        participantUserIds,
-        // The session lives as long as the model that served this turn
-        // keeps the prefix cached (Prism's promptCache).
-        cacheExpiresAtMs: agentResponse.promptCache
-          ? Date.parse(agentResponse.promptCache.expiresAt)
-          : null,
-      });
-    }
-
-    // Sanitize the response
-    generatedText = utilities.fixBareMentions(generatedText);
-    generatedText = utilities.removeMentions(generatedText);
-    generatedText = CensorService.removeFlaggedWords(generatedText);
-
-    // Verbatim code outputs (display.kind === "code", e.g. ASCII banners,
-    // hashes, diffs): guarantee a byte-perfect copy on Discord. Prism's
-    // server-side {{tool_output}} substitution usually inlines it into the
-    // reply text already — only append a fenced block when the reply
-    // doesn't carry the exact payload. Appended AFTER sanitization so the
-    // sanitizers can never mangle the verbatim text.
-    generatedText = appendVerbatimCodeResults(
-      generatedText,
-      agentResponse.toolResults,
-    );
-
-    return {
-      ...pictureOf(agentResponse),
-      audioRef: audioOf(agentResponse),
-      videoUrl: extractDisplayMediaUrl(agentResponse.toolResults, "video"),
-      generatedText,
-      spent,
-      imageRuleParentIds: [
-        ...new Set(imageRuleRecords.map((record) => record.messageId)),
-      ],
-    };
   } catch (error: unknown) {
-    // PrismService's AgentTurnAbortedError, matched by name so test
-    // mocks of PrismService (default export only) keep working.
-    if ((error as Error)?.name === "AgentTurnAbortedError") {
-      // Trigger deleted mid-turn — the Prism turn was stopped; nothing
-      // gets posted (replyMessage sees the cancellation).
-      console.log(
-        `🗑️ [DiscordService] ${(error as Error).message} — reply abandoned.`,
-      );
-      return NO_REPLY;
-    }
-    console.error(
-      ...LogFormatter.error("buildAndGenerateReply", error as Error),
-    );
-    // Silence for an ambient turn; whoever asked is told that it failed
-    // (replyMessage, whenever an answer comes back empty).
-    return NO_REPLY;
+    return nothingAfter(error);
   }
 }

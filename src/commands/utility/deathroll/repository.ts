@@ -9,13 +9,9 @@ import {
   applyTimeDecayRD,
   computePlayerProfile,
   getSeasonMMR,
+  computeLossStatsUpdate,
+  computeWinStatsUpdate,
   mmrMultiplier,
-  calculateKFactor,
-  gravityGainScale,
-  gravityLossScale,
-  MIN_MMR,
-  MIN_RD,
-  RD_DECREASE_PER_GAME,
   PLACEMENT_GAMES,
   UNRANKED_DISPLAY,
 } from "./mmr.ts";
@@ -146,6 +142,36 @@ interface AggregatedPlayerDoc {
   createdAt: number;
 }
 
+/** A game as one of its two players saw it, before `$unwind`. */
+function playerRecord(role: "winner" | "loser") {
+  return {
+    userId: `$${role}Id`,
+    username: `$${role}Name`,
+    result: role === "winner" ? "win" : "loss",
+    multiplier: { $ifNull: ["$timeoutMultiplier", 1] },
+    endedAt: "$endedAt",
+    startedAt: "$startedAt",
+  };
+}
+
+/** Accumulators over the unwound records of one result, win or loss. */
+function sumOverResult(result: "win" | "loss") {
+  const isResult = { $eq: ["$players.result", result] };
+  return {
+    games: { $sum: { $cond: [isResult, 1, 0] } },
+    multipliers: { $sum: { $cond: [isResult, "$players.multiplier", 0] } },
+    multiplierGames: {
+      $sum: {
+        $cond: [
+          { $and: [isResult, { $gt: ["$players.multiplier", 1] }] },
+          1,
+          0,
+        ],
+      },
+    },
+  };
+}
+
 /**
  * Aggregates all players' stats from DeathRollGameHistory for leaderboard.
  * Each game doc is split into a winner and loser record, then grouped per player.
@@ -153,87 +179,26 @@ interface AggregatedPlayerDoc {
 export async function aggregateAllPlayerStats(guildId: string) {
   const { gamesCollection } = getDeathrollCollections();
   const season = config.DEATHROLL_SEASON;
+  const wins = sumOverResult("win");
+  const losses = sumOverResult("loss");
   const results = (await gamesCollection
     .aggregate([
       { $match: { guildId, season } },
       {
         $project: {
-          players: [
-            {
-              userId: "$winnerId",
-              username: "$winnerName",
-              result: "win",
-              multiplier: { $ifNull: ["$timeoutMultiplier", 1] },
-              endedAt: "$endedAt",
-              startedAt: "$startedAt",
-            },
-            {
-              userId: "$loserId",
-              username: "$loserName",
-              result: "loss",
-              multiplier: { $ifNull: ["$timeoutMultiplier", 1] },
-              endedAt: "$endedAt",
-              startedAt: "$startedAt",
-            },
-          ],
+          players: [playerRecord("winner"), playerRecord("loser")],
         },
       },
       { $unwind: "$players" },
       {
         $group: {
           _id: "$players.userId",
-          wins: {
-            $sum: { $cond: [{ $eq: ["$players.result", "win"] }, 1, 0] },
-          },
-          losses: {
-            $sum: { $cond: [{ $eq: ["$players.result", "loss"] }, 1, 0] },
-          },
-          mmrWins: {
-            $sum: {
-              $cond: [
-                { $eq: ["$players.result", "win"] },
-                "$players.multiplier",
-                0,
-              ],
-            },
-          },
-          mmrLosses: {
-            $sum: {
-              $cond: [
-                { $eq: ["$players.result", "loss"] },
-                "$players.multiplier",
-                0,
-              ],
-            },
-          },
-          multiplierWins: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $eq: ["$players.result", "win"] },
-                    { $gt: ["$players.multiplier", 1] },
-                  ],
-                },
-                1,
-                0,
-              ],
-            },
-          },
-          multiplierLosses: {
-            $sum: {
-              $cond: [
-                {
-                  $and: [
-                    { $eq: ["$players.result", "loss"] },
-                    { $gt: ["$players.multiplier", 1] },
-                  ],
-                },
-                1,
-                0,
-              ],
-            },
-          },
+          wins: wins.games,
+          losses: losses.games,
+          mmrWins: wins.multipliers,
+          mmrLosses: losses.multipliers,
+          multiplierWins: wins.multiplierGames,
+          multiplierLosses: losses.multiplierGames,
           lastPlayedAt: { $max: "$players.endedAt" },
           createdAt: { $min: "$players.startedAt" },
         },
@@ -287,49 +252,79 @@ export async function fetchSinglePlayerStats(guildId: string, userId: string) {
   }
 }
 
+/** What a player brings into a game, their rating decayed to now. */
+interface PlayerStanding {
+  history: Awaited<ReturnType<typeof aggregatePlayerStats>>;
+  userStats: Partial<UserStats> | null;
+  mmr: number;
+  rd: number;
+  /** The moment `rd` was decayed to. */
+  readAt: number;
+}
+
+/** Both players' standings, read side by side. */
+async function readStandings(
+  guildId: string,
+  firstId: string,
+  secondId: string,
+): Promise<[PlayerStanding, PlayerStanding]> {
+  const { statsCollection } = getDeathrollCollections();
+  const readUserStats = (userId: string) =>
+    statsCollection.findOne({
+      userId,
+      guildId,
+    }) as unknown as Promise<Partial<UserStats> | null>;
+  const [firstHistory, secondHistory, firstUserStats, secondUserStats] =
+    await Promise.all([
+      aggregatePlayerStats(guildId, firstId),
+      aggregatePlayerStats(guildId, secondId),
+      readUserStats(firstId),
+      readUserStats(secondId),
+    ]);
+  const readAt = Date.now();
+  const standing = (
+    history: PlayerStanding["history"],
+    userStats: PlayerStanding["userStats"],
+  ) => {
+    const { mmr, rd } = getSeasonMMR(userStats);
+    return {
+      history,
+      userStats,
+      mmr,
+      rd: applyTimeDecayRD(rd, userStats?.lastPlayedAt, readAt),
+      readAt,
+    };
+  };
+  return [
+    standing(firstHistory, firstUserStats),
+    standing(secondHistory, secondUserStats),
+  ];
+}
+
+function profileOf({ history, userStats, mmr, rd }: PlayerStanding) {
+  return computePlayerProfile({
+    ...(history || {}),
+    mmr,
+    rd,
+    currentStreak: userStats?.currentStreak || 0,
+    bestStreak: userStats?.bestStreak || 0,
+  });
+}
+
 export async function fetchMidGameStats(
   guildId: string,
   initiatorId: string,
   opponentId: string,
 ) {
   try {
-    const { statsCollection } = getDeathrollCollections();
-    const [
-      initiatorHistory,
-      opponentHistory,
-      initiatorUserStats,
-      opponentUserStats,
-    ] = await Promise.all([
-      aggregatePlayerStats(guildId, initiatorId),
-      aggregatePlayerStats(guildId, opponentId),
-      statsCollection.findOne({
-        userId: initiatorId,
-        guildId,
-      }) as unknown as Promise<Partial<UserStats> | null>,
-      statsCollection.findOne({
-        userId: opponentId,
-        guildId,
-      }) as unknown as Promise<Partial<UserStats> | null>,
-    ]);
-
-    const initiatorMMR = getSeasonMMR(initiatorUserStats);
-    const opponentMMR = getSeasonMMR(opponentUserStats);
-
+    const [initiator, opponent] = await readStandings(
+      guildId,
+      initiatorId,
+      opponentId,
+    );
     return {
-      initiator: computePlayerProfile({
-        ...(initiatorHistory || {}),
-        mmr: initiatorMMR.mmr,
-        rd: applyTimeDecayRD(initiatorMMR.rd, initiatorUserStats?.lastPlayedAt),
-        currentStreak: initiatorUserStats?.currentStreak || 0,
-        bestStreak: initiatorUserStats?.bestStreak || 0,
-      }),
-      opponent: computePlayerProfile({
-        ...(opponentHistory || {}),
-        mmr: opponentMMR.mmr,
-        rd: applyTimeDecayRD(opponentMMR.rd, opponentUserStats?.lastPlayedAt),
-        currentStreak: opponentUserStats?.currentStreak || 0,
-        bestStreak: opponentUserStats?.bestStreak || 0,
-      }),
+      initiator: profileOf(initiator),
+      opponent: profileOf(opponent),
     };
   } catch (error: unknown) {
     console.error("Error fetching mid-game deathroll stats:", error);
@@ -366,6 +361,41 @@ export async function fetchHeadToHead(
   }
 }
 
+/**
+ * The profile a player will have once this game is counted, which is not
+ * saved yet when it is shown.
+ */
+function predictProfile(
+  { history, userStats, readAt }: PlayerStanding,
+  result: "win" | "loss",
+  multiplier: number,
+) {
+  const won = result === "win";
+  const computeStats = won ? computeWinStatsUpdate : computeLossStatsUpdate;
+  return computePlayerProfile({
+    ...(history || {}),
+    ...(won
+      ? { wins: (history?.wins || 0) + 1 }
+      : { losses: (history?.losses || 0) + 1 }),
+    totalGames: (history?.totalGames || 0) + 1,
+    ...computeStats(userStats, multiplier, readAt),
+  });
+}
+
+function describeRank(profile: PlayerProfile) {
+  const { emoji, title } = profile.isPlacement
+    ? UNRANKED_DISPLAY
+    : profile.rank;
+  return `${emoji} ${title}`;
+}
+
+/** `change`: the difference as it is shown, with its sign and its arrow. */
+function describeMmr(profile: PlayerProfile, change: string) {
+  if (!profile.isPlacement) return ` (${profile.mmr} MMR, ${change})`;
+  const gamesLeft = PLACEMENT_GAMES - profile.totalGames;
+  return ` (${gamesLeft} game${gamesLeft !== 1 ? "s" : ""} until ranked)`;
+}
+
 export async function buildEndGameData(
   guildId: string,
   game: GameState,
@@ -373,83 +403,14 @@ export async function buildEndGameData(
   loserId: string,
 ) {
   try {
-    const { statsCollection } = getDeathrollCollections();
-    const [winnerHistory, loserHistory, winnerUserStats, loserUserStats] =
-      await Promise.all([
-        aggregatePlayerStats(guildId, winnerId),
-        aggregatePlayerStats(guildId, loserId),
-        statsCollection.findOne({
-          userId: winnerId,
-          guildId,
-        }) as unknown as Promise<Partial<UserStats> | null>,
-        statsCollection.findOne({
-          userId: loserId,
-          guildId,
-        }) as unknown as Promise<Partial<UserStats> | null>,
-      ]);
-
+    const [winner, loser] = await readStandings(guildId, winnerId, loserId);
     const multiplier = game.timeoutMultiplier || 1;
 
-    // Get stored MMR/RD (season-aware) and apply time decay
-    const winnerSeason = getSeasonMMR(winnerUserStats);
-    const loserSeason = getSeasonMMR(loserUserStats);
-    const winnerRD = applyTimeDecayRD(
-      winnerSeason.rd,
-      winnerUserStats?.lastPlayedAt,
-    );
-    const loserRD = applyTimeDecayRD(
-      loserSeason.rd,
-      loserUserStats?.lastPlayedAt,
-    );
+    const winnerPre = profileOf(winner);
+    const loserPre = profileOf(loser);
+    const winnerPost = predictProfile(winner, "win", multiplier);
+    const loserPost = predictProfile(loser, "loss", multiplier);
 
-    const winnerPre = computePlayerProfile({
-      ...(winnerHistory || {}),
-      mmr: winnerSeason.mmr,
-      rd: winnerRD,
-      currentStreak: winnerUserStats?.currentStreak || 0,
-      bestStreak: winnerUserStats?.bestStreak || 0,
-    });
-    const loserPre = computePlayerProfile({
-      ...(loserHistory || {}),
-      mmr: loserSeason.mmr,
-      rd: loserRD,
-      currentStreak: loserUserStats?.currentStreak || 0,
-      bestStreak: loserUserStats?.bestStreak || 0,
-    });
-
-    // Predict post-game MMR (this game hasn't been saved yet)
-    const winnerK = calculateKFactor(winnerRD);
-    const loserK = calculateKFactor(loserRD);
-    const mmrMult = mmrMultiplier(multiplier);
-    const winnerPostMmr = Math.round(
-      winnerSeason.mmr + winnerK * mmrMult * gravityGainScale(winnerSeason.mmr),
-    );
-    const loserPostMmr = Math.max(
-      MIN_MMR,
-      Math.round(
-        loserSeason.mmr - loserK * mmrMult * gravityLossScale(loserSeason.mmr),
-      ),
-    );
-    const winnerPostRD = Math.max(MIN_RD, winnerRD - RD_DECREASE_PER_GAME);
-    const loserPostRD = Math.max(MIN_RD, loserRD - RD_DECREASE_PER_GAME);
-
-    const winnerPost = computePlayerProfile({
-      ...(winnerHistory || {}),
-      wins: (winnerHistory?.wins || 0) + 1,
-      totalGames: (winnerHistory?.totalGames || 0) + 1,
-      mmr: winnerPostMmr,
-      rd: winnerPostRD,
-    });
-    const loserPost = computePlayerProfile({
-      ...(loserHistory || {}),
-      losses: (loserHistory?.losses || 0) + 1,
-      totalGames: (loserHistory?.totalGames || 0) + 1,
-      mmr: loserPostMmr,
-      rd: loserPostRD,
-    });
-
-    const winnerCurrentStreak = Math.max(0, winnerPre.currentStreak) + 1;
-    const loserCurrentStreak = Math.min(0, loserPre.currentStreak) - 1;
     const winnerMmrDiff = winnerPost.mmr - winnerPre.mmr;
     const loserMmrDiff = loserPost.mmr - loserPre.mmr;
     const multiplierLabel = multiplier > 1 ? ` [${multiplier}x]` : "";
@@ -457,20 +418,18 @@ export async function buildEndGameData(
     return {
       winner: { wins: winnerPost.wins, losses: winnerPost.losses },
       loser: { wins: loserPost.wins, losses: loserPost.losses },
-      winnerRank: winnerPost.isPlacement
-        ? `${UNRANKED_DISPLAY.emoji} ${UNRANKED_DISPLAY.title}`
-        : `${winnerPost.rank.emoji} ${winnerPost.rank.title}`,
-      loserRank: loserPost.isPlacement
-        ? `${UNRANKED_DISPLAY.emoji} ${UNRANKED_DISPLAY.title}`
-        : `${loserPost.rank.emoji} ${loserPost.rank.title}`,
-      winnerMmrChange: winnerPost.isPlacement
-        ? ` (${PLACEMENT_GAMES - winnerPost.totalGames} game${PLACEMENT_GAMES - winnerPost.totalGames !== 1 ? "s" : ""} until ranked)`
-        : ` (${winnerPost.mmr} MMR, +${winnerMmrDiff}${multiplierLabel} ↑)`,
-      loserMmrChange: loserPost.isPlacement
-        ? ` (${PLACEMENT_GAMES - loserPost.totalGames} game${PLACEMENT_GAMES - loserPost.totalGames !== 1 ? "s" : ""} until ranked)`
-        : ` (${loserPost.mmr} MMR, ${loserMmrDiff}${multiplierLabel} ↓)`,
-      winnerStreak: winnerCurrentStreak,
-      loserStreak: loserCurrentStreak,
+      winnerRank: describeRank(winnerPost),
+      loserRank: describeRank(loserPost),
+      winnerMmrChange: describeMmr(
+        winnerPost,
+        `+${winnerMmrDiff}${multiplierLabel} ↑`,
+      ),
+      loserMmrChange: describeMmr(
+        loserPost,
+        `${loserMmrDiff}${multiplierLabel} ↓`,
+      ),
+      winnerStreak: winnerPost.currentStreak,
+      loserStreak: loserPost.currentStreak,
       winnerGold: computeDeathrollWinGold(multiplier),
       winnerPot: game.wager > 0 ? computeWagerPot(game.wager, 2) : 0,
     };

@@ -7,16 +7,10 @@
  * timeout sting) and resets the number for the survivors. Last player
  * standing wins the pot; the final loser eats the classic 5min timeout.
  *
- * The pure state machine (createRoyaleState / startRoyale /
- * applyRoyaleRoll / eliminateRoyalePlayer) has no I/O and is unit-tested.
+ * The rules are a pure state machine of their own (royaleState).
  */
 
-import {
-  ActionRowBuilder,
-  ButtonBuilder,
-  ButtonStyle,
-  PermissionFlagsBits,
-} from "discord.js";
+import { PermissionFlagsBits } from "discord.js";
 import type {
   ButtonInteraction,
   ChatInputCommandInteraction,
@@ -25,10 +19,9 @@ import type {
   GuildMember,
   Message,
 } from "discord.js";
-import { STOPPED, shuffleArray, tryTimeoutMember } from "../commandUtils.ts";
-import type { Stake } from "../gold/goldEscrow.ts";
+import { STOPPED, tryTimeoutMember } from "../commandUtils.ts";
 import { fetchWallet, userInfoFromMember } from "../gold/goldRepository.ts";
-import { HOUSE_RAKE, computeRoyalePot, formatGold } from "../gold/goldMath.ts";
+import { computeRoyalePot, formatGold } from "../gold/goldMath.ts";
 import { BASE_TIMEOUT, BASE_TIMEOUT_MINUTES } from "./mmr.ts";
 import {
   postGameMessage,
@@ -44,13 +37,31 @@ import {
   settleRoyale,
   takeEntry,
 } from "./royalePersistence.ts";
-import type { GameRoll } from "./types.ts";
+import {
+  MIN_ROYALE_PLAYERS,
+  DEFAULT_ROYALE_PLAYERS,
+  applyRoyaleRoll,
+  createRoyaleState,
+  eliminateRoyalePlayer,
+  isEliminated,
+  startRoyale,
+} from "./royaleState.ts";
+import type {
+  RoyaleElimination,
+  RoyalePlayer,
+  RoyaleRollEvent,
+  RoyaleState,
+} from "./royaleState.ts";
+import {
+  buildRoyaleLobbyRow,
+  buildRoyaleRollRow,
+  formatRoyaleGame,
+  formatRoyaleLobby,
+  playerMention,
+} from "./royaleView.ts";
 
 // ─── Constants ────────────────────────────────────────────────────────
 
-export const MIN_ROYALE_PLAYERS = 2;
-export const MAX_ROYALE_PLAYERS = 10;
-export const DEFAULT_ROYALE_PLAYERS = 8;
 /** How long the lobby stays open before expiring. */
 const LOBBY_LIFETIME_MS = 3 * 60 * 1000;
 /** How long a player gets to roll before forfeiting. */
@@ -58,291 +69,6 @@ const TURN_IDLE_MS = 2 * 60 * 1000;
 /** Timeout sting for a mid-game elimination (the final loser gets the
  * full 1v1 BASE_TIMEOUT instead). */
 const ELIMINATION_TIMEOUT_MS = 60 * 1000;
-/** Max rolls shown in the live message (content must stay under 2000). */
-const ROLL_HISTORY_TAIL = 10;
-
-// ─── State ────────────────────────────────────────────────────────────
-
-export interface RoyalePlayer extends Stake {
-  username: string;
-  displayName: string;
-}
-
-export interface RoyaleElimination {
-  userId: string;
-  forfeit: boolean;
-}
-
-export type RoyalePhase = "lobby" | "active" | "done";
-
-export interface RoyaleState {
-  guildId: string;
-  channelId: string;
-  hostId: string;
-  startingNumber: number;
-  wager: number;
-  maxPlayers: number;
-  phase: RoyalePhase;
-  players: RoyalePlayer[];
-  /** Members whose wager is being taken: their seat is already theirs. */
-  joining: Set<string>;
-  turnOrder: string[];
-  eliminated: RoyaleElimination[];
-  currentTurn: string | null;
-  currentNumber: number;
-  rolls: GameRoll[];
-  round: number;
-  createdAt: number;
-  startedAt: number | null;
-  currentMessageId: string | null;
-}
-
-export type RoyaleRollEvent =
-  | { type: "advance"; nextPlayerId: string }
-  | {
-      type: "eliminated";
-      userId: string;
-      forfeit: boolean;
-      nextPlayerId: string;
-    }
-  | {
-      type: "winner";
-      winnerId: string;
-      finalLoserId: string;
-      finalForfeit: boolean;
-    };
-
-// ─── Pure State Machine ───────────────────────────────────────────────
-
-export function createRoyaleState(options: {
-  guildId: string;
-  channelId: string;
-  host: RoyalePlayer;
-  startingNumber: number;
-  wager: number;
-  maxPlayers: number;
-  now: number;
-}): RoyaleState {
-  return {
-    guildId: options.guildId,
-    channelId: options.channelId,
-    hostId: options.host.userId,
-    startingNumber: options.startingNumber,
-    wager: options.wager,
-    maxPlayers: options.maxPlayers,
-    phase: "lobby",
-    players: [options.host],
-    joining: new Set(),
-    turnOrder: [],
-    eliminated: [],
-    currentTurn: null,
-    currentNumber: options.startingNumber,
-    rolls: [],
-    round: 1,
-    createdAt: options.now,
-    startedAt: null,
-    currentMessageId: null,
-  };
-}
-
-export function isEliminated(state: RoyaleState, userId: string) {
-  return state.eliminated.some((e: RoyaleElimination) => e.userId === userId);
-}
-
-/** Alive players in turn order. */
-export function aliveInOrder(state: RoyaleState) {
-  return state.turnOrder.filter(
-    (userId: string) => !isEliminated(state, userId),
-  );
-}
-
-/**
- * The next alive player after `userId` in cyclic turn order. `userId`
- * itself may already be eliminated (it's still in turnOrder).
- */
-export function nextAliveAfter(state: RoyaleState, userId: string) {
-  const order = state.turnOrder;
-  const start = order.indexOf(userId);
-  for (let step = 1; step <= order.length; step++) {
-    const candidate = order[(start + step) % order.length];
-    if (!isEliminated(state, candidate)) return candidate;
-  }
-  return null;
-}
-
-/**
- * Locks the lobby and begins the game: shuffled turn order, first turn.
- * `shuffle` is injectable for deterministic tests.
- */
-export function startRoyale(
-  state: RoyaleState,
-  now: number,
-  shuffle: (array: string[]) => void = shuffleArray,
-) {
-  const order = state.players.map((p: RoyalePlayer) => p.userId);
-  shuffle(order);
-  state.turnOrder = order;
-  state.phase = "active";
-  state.currentNumber = state.startingNumber;
-  state.currentTurn = order[0];
-  state.startedAt = now;
-}
-
-/**
- * Applies the current player's roll: 0 eliminates them (and resets the
- * number for the survivors), anything else becomes the next max.
- */
-export function applyRoyaleRoll(
-  state: RoyaleState,
-  roll: number,
-): RoyaleRollEvent {
-  const roller = state.currentTurn as string;
-  state.rolls.push({
-    userId: roller,
-    username: state.players.find((p: RoyalePlayer) => p.userId === roller)
-      ?.username,
-    roll,
-    maxNumber: state.currentNumber,
-  });
-
-  if (roll === 0) {
-    return eliminateRoyalePlayer(state, roller, false);
-  }
-
-  state.currentNumber = roll;
-  const next = nextAliveAfter(state, roller) as string;
-  state.currentTurn = next;
-  return { type: "advance", nextPlayerId: next };
-}
-
-/**
- * Eliminates a player (rolled 0, or forfeited on turn timeout). With one
- * survivor left the game is over; otherwise the number resets and play
- * continues with the next alive player.
- */
-export function eliminateRoyalePlayer(
-  state: RoyaleState,
-  userId: string,
-  forfeit: boolean,
-): RoyaleRollEvent {
-  state.eliminated.push({ userId, forfeit });
-
-  const alive = aliveInOrder(state);
-  if (alive.length <= 1) {
-    state.phase = "done";
-    state.currentTurn = null;
-    return {
-      type: "winner",
-      winnerId: alive[0],
-      finalLoserId: userId,
-      finalForfeit: forfeit,
-    };
-  }
-
-  state.round++;
-  state.currentNumber = state.startingNumber;
-  state.currentTurn = nextAliveAfter(state, userId);
-  return {
-    type: "eliminated",
-    userId,
-    forfeit,
-    nextPlayerId: state.currentTurn as string,
-  };
-}
-
-// ─── Rendering ────────────────────────────────────────────────────────
-
-function playerMention(userId: string) {
-  return `<@${userId}>`;
-}
-
-export function formatRoyaleLobby(state: RoyaleState, expiresAtUnix: number) {
-  const pot = computeRoyalePot(state.wager, state.players.length);
-  let content = `⚔️ **DEATHROLL ROYALE** — starting number **${state.startingNumber}**`;
-  if (state.wager > 0) content += ` · entry ${formatGold(state.wager)}`;
-  content += `\n`;
-  content += `${playerMention(state.hostId)} is hosting a battle royale!\n\n`;
-  content += `**Players (${state.players.length}/${state.maxPlayers}):** ${state.players.map((p: RoyalePlayer) => playerMention(p.userId)).join(", ")}\n`;
-  content += `**Current pot:** ${formatGold(pot)}${state.wager > 0 ? ` (wagers, after ${Math.round(HOUSE_RAKE * 100)}% house rake)` : ` (house bonus)`}\n\n`;
-  content += `Roll in turns — hit **0** and you're eliminated (1min timeout). `;
-  content += `Last one standing takes the pot; the final loser gets timed out for ${BASE_TIMEOUT_MINUTES} minutes!\n`;
-  content += `-# Lobby closes <t:${expiresAtUnix}:R> · at least ${MIN_ROYALE_PLAYERS} players needed · ${state.maxPlayers} auto-starts`;
-  return content;
-}
-
-export function formatRoyaleGame(
-  state: RoyaleState,
-  banner: string | null = null,
-) {
-  const alive = aliveInOrder(state);
-  let content = `⚔️ **DEATHROLL ROYALE** — Round ${state.round}`;
-  if (state.wager > 0)
-    content += ` · pot ${formatGold(computeRoyalePot(state.wager, state.players.length))}`;
-  content += `\n`;
-  content += `**Alive (${alive.length}):** ${alive.map(playerMention).join(" → ")}\n`;
-  if (state.eliminated.length > 0) {
-    content += `💀 **Out:** ${state.eliminated.map((e: RoyaleElimination) => playerMention(e.userId)).join(", ")}\n`;
-  }
-
-  if (banner) content += `\n${banner}\n`;
-
-  const tail = state.rolls.slice(-ROLL_HISTORY_TAIL);
-  const skipped = state.rolls.length - tail.length;
-  content += `\n**Roll History:**\n`;
-  if (skipped > 0)
-    content += `-# …${skipped} earlier roll${skipped !== 1 ? "s" : ""}\n`;
-  for (let i = 0; i < tail.length; i++) {
-    const roll = tail[i];
-    const clutch = roll.roll === 1 ? " ⚡ **CLUTCH!**" : "";
-    const death = roll.roll === 0 ? " 💀" : "";
-    content += `-# ${skipped + i + 1}. ${playerMention(roll.userId)} rolled **${roll.roll}** (from 0-${roll.maxNumber})${clutch}${death}\n`;
-  }
-
-  content += `\nCurrent number: **${state.currentNumber}**\n`;
-  content += `${playerMention(state.currentTurn as string)}, it's your turn!`;
-  return content;
-}
-
-export function buildRoyaleLobbyRow(gameId: string, wager: number) {
-  const joinButton = new ButtonBuilder()
-    .setCustomId(`droyale_join_${gameId}`)
-    .setLabel(wager > 0 ? `Join (${wager}g entry)` : "Join")
-    .setStyle(ButtonStyle.Danger)
-    .setEmoji("⚔️");
-  const leaveButton = new ButtonBuilder()
-    .setCustomId(`droyale_leave_${gameId}`)
-    .setLabel("Leave")
-    .setStyle(ButtonStyle.Secondary);
-  const startButton = new ButtonBuilder()
-    .setCustomId(`droyale_start_${gameId}`)
-    .setLabel("Start")
-    .setStyle(ButtonStyle.Success)
-    .setEmoji("🎲");
-  const cancelButton = new ButtonBuilder()
-    .setCustomId(`droyale_cancel_${gameId}`)
-    .setLabel("Cancel")
-    .setStyle(ButtonStyle.Secondary)
-    .setEmoji("❌");
-
-  return [
-    new ActionRowBuilder<ButtonBuilder>().addComponents(
-      joinButton,
-      leaveButton,
-      startButton,
-      cancelButton,
-    ),
-  ];
-}
-
-export function buildRoyaleRollRow(gameId: string, maxNumber: number) {
-  const rollButton = new ButtonBuilder()
-    .setCustomId(`droyale_roll_${gameId}`)
-    .setLabel(`Roll (0-${maxNumber})`)
-    .setStyle(ButtonStyle.Primary)
-    .setEmoji("🎲");
-  return [new ActionRowBuilder<ButtonBuilder>().addComponents(rollButton)];
-}
-
 // ─── Live Game Registry ───────────────────────────────────────────────
 
 const activeRoyales = new Map<string, RoyaleState>();

@@ -124,12 +124,7 @@ async function timeOutUser(
   try {
     member = await guild.members.fetch(userId);
     console.log(
-      ...LogFormatter.memberTimedOut(
-        functionName,
-        member,
-        guild,
-        TIMEOUT_MS / 1000,
-      ),
+      ...LogFormatter.memberTimedOut(functionName, member, guild, TIMEOUT_MS),
     );
     await member.disableCommunicationUntil(until, "Permanent timeout job");
     renewAt.set(userId, Date.now() + RENEW_AFTER_MS);

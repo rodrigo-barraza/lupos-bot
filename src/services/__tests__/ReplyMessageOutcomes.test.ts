@@ -95,9 +95,9 @@ vi.mock("../../formatters/LogFormatter", () => ({
 }));
 vi.mock("../discord/ConversationExtractor", () => ({
   extractContentFromMessages: vi.fn(),
-  displayNameOf: vi.fn(),
   prefetchMessageCaptions: vi.fn(),
 }));
+vi.mock("../discord/MessageBodyParts", () => ({ displayNameOf: vi.fn() }));
 vi.mock("../discord/PromptBuilder", () => ({
   buildAndGenerateReply: vi.fn(),
   prefetchRepliedImageCaption: vi.fn(),
@@ -115,7 +115,7 @@ vi.mock("../discord/DeletedThreadWatch", () => ({ default: {} }));
 
 const botSettings: Record<string, string[]> = {};
 
-const { processMessage } = await import("../DiscordService.ts");
+const { processMessage } = await import("../discord/IncomingMessages.ts");
 const DiscordState = (await import("../discord/DiscordState.ts")).default;
 const DiscordUtilityService = (await import("../DiscordUtilityService.ts"))
   .default;

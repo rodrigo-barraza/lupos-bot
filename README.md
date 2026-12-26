@@ -34,8 +34,11 @@ lupos-bot/
 │   ├── event-driven/       # Reaction-triggered event handlers
 │   └── scheduled/          # Cron jobs (birthdays, roles, server icon, random tags, timeouts)
 ├── routes/                 # Express REST routes (guild API)
+│   └── guild/              # The guild API's handlers, one module per subject
 ├── scripts/                # Migration, backfill and clean-up scripts
-├── services/               # Core business logic (23 services)
+├── services/               # Core business logic
+│   ├── discord/            # One module per part of a turn, an event or a scrape
+│   ├── youtube/            # Jukebox panel, voice recording, audio mixing
 │   └── WebHookService/     # Webhook event handlers
 ├── tests/                  # Vitest test suites
 ├── utils/                  # Shared utility helpers
@@ -47,8 +50,8 @@ lupos-bot/
 
 | Service | Purpose |
 |---|---|
-| `DiscordService` | Primary Discord event handler and bot lifecycle (~156KB) |
-| `DiscordUtilityService` | Discord helper utilities — channel stats, member ops (~90KB) |
+| `DiscordService` | Starts the bot and hands each Discord event to its module in `services/discord/` |
+| `DiscordUtilityService` | Discord helper utilities — channel stats, member ops; scraping, extraction and reports live in `services/discord/` |
 | `AIService` | AI proxy — text, image, vision, TTS, STT via Prism |
 | `PrismService` | HTTP client for the Prism AI gateway |
 | `MongoService` | MongoDB connection wrapper |

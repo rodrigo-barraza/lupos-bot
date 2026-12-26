@@ -94,6 +94,37 @@ describe("/beatup", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect((await hit(alice)).content).toContain("more hits are required");
   });
+
+  it("refuses whom nobody can beat up", async () => {
+    const refusalFor = async (target: FakeMember | null) =>
+      (await runCommand(beatup.execute, alice, { users: { target } })).content;
+
+    expect(await refusalFor(alice)).toContain("can't beat yourself up");
+    guild.ownerId = dave.id;
+    expect(await refusalFor(dave)).toContain("the server owner");
+    expect(collection("BeatUpGameVotes").documents).toEqual([]);
+  });
+
+  it("lets nobody vote twice within the hour", async () => {
+    await hit(alice);
+    expect((await hit(alice)).content).toContain("vote again in **1.0** hour");
+  });
+
+  it("leaves the beaten alone for an hour", async () => {
+    await hit(alice);
+    await hit(bob);
+    const { content } = await hit(carol);
+    expect(content).toContain(
+      `<@${alice.id}>'s attack!\n<@${bob.id}>'s attack!`,
+    );
+    expect(content).toContain(`<@${carol.id}> used **`);
+    expect(collection("BeatUpGameVotes").documents).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect((await hit(guild.join("15"))).content).toContain(
+      "was recently beaten up",
+    );
+  });
 });
 
 describe("/shock", () => {

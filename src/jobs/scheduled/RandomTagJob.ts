@@ -1,11 +1,17 @@
 import { randomUUID } from "node:crypto";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
+import { fastModel } from "#root/services/FastModel.ts";
 import PrismService from "#root/services/PrismService.ts";
-import { MessageConstant } from "#root/constants.ts";
 import config from "#root/config.ts";
 import utilities from "#root/utilities.ts";
-import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
-import type { Client, GuildMember, Message } from "discord.js";
+import {
+  buildTaskDescription,
+  buildUserMessage,
+  describeChat,
+  describePeople,
+} from "#root/jobs/scheduled/RandomTagRequest.ts";
+import type { SelectedMember } from "#root/jobs/scheduled/RandomTagRequest.ts";
+import type { Client, Guild, GuildMember } from "discord.js";
 
 const { consoleLog } = utilities;
 
@@ -22,25 +28,79 @@ interface RandomTagJobConfig {
   channelId: string;
 }
 
-interface SelectedMember {
-  member: GuildMember;
-  displayName: string;
-  username: string;
-  id: string;
+// The categories whose text channels are scanned for active users
+const CATEGORY_IDS = [
+  "610921893071028408",
+  "610924121311674415",
+  "609652454375555082",
+];
+
+/** Whoever wrote among the last 100 messages of those channels, by id. */
+async function findActiveAuthors(
+  guild: Guild,
+): Promise<Map<string, GuildMember>> {
+  const activeAuthors = new Map<string, GuildMember>(); // userId -> member
+
+  for (const [, ch] of guild.channels.cache) {
+    if (ch.type !== 0) continue; // GuildText = 0
+    if (!ch.parentId || !CATEGORY_IDS.includes(ch.parentId)) continue;
+
+    try {
+      const msgs = await ch.messages.fetch({ limit: 100 });
+      for (const [, message] of msgs) {
+        if (message.author.bot) continue;
+        if (!activeAuthors.has(message.author.id) && message.member) {
+          activeAuthors.set(message.author.id, message.member);
+        }
+      }
+    } catch {
+      // Channel may be inaccessible — skip silently
+    }
+  }
+
+  return activeAuthors;
 }
 
-interface CustomContext {
-  title: string;
-  keywords: string;
-  description: string;
+/** Pick 3 random active members (or fewer if pool is small) */
+function pickTargets(membersArray: GuildMember[]): SelectedMember[] {
+  const TARGET_COUNT = Math.min(3, membersArray.length);
+  const selectedMembers: SelectedMember[] = [];
+  const usedIndices = new Set<number>();
+
+  while (selectedMembers.length < TARGET_COUNT) {
+    const index = Math.floor(Math.random() * membersArray.length);
+    if (usedIndices.has(index)) continue;
+    usedIndices.add(index);
+    const member = membersArray[index];
+    selectedMembers.push({
+      member: member,
+      displayName:
+        member.displayName || member.user.globalName || member.user.username,
+      username: member.user.username,
+      id: member.user.id,
+    });
+  }
+
+  return selectedMembers;
+}
+
+/** Ensure the message actually contains all mentions */
+function withEveryTag(text: string, selectedMembers: SelectedMember[]) {
+  let finalMessage = text.trim();
+  for (const person of selectedMembers) {
+    if (!finalMessage.includes(`<@${person.id}>`)) {
+      finalMessage = `<@${person.id}> ${finalMessage}`;
+    }
+  }
+  return finalMessage;
 }
 
 /**
  * RandomTagJob — April Fools scheduled job.
  *
- * Every 30 seconds, Lupos picks a random member from a specific guild/channel,
- * reads the recent conversation, generates a contextual message tagging them,
- * and sends it unprompted. Maximum chaos energy.
+ * Every 10 to 60 minutes, Lupos picks up to three active members of a guild,
+ * reads the recent conversation of a channel, generates a contextual message
+ * tagging them, and sends it there unprompted. Maximum chaos energy.
  */
 
 async function randomTag({ client, guildId, channelId }: RandomTagJobConfig) {
@@ -60,31 +120,7 @@ async function randomTag({ client, guildId, channelId }: RandomTagJobConfig) {
       return;
     }
 
-    // Scan all text channels under the target categories for active users
-    const CATEGORY_IDS = [
-      "610921893071028408",
-      "610924121311674415",
-      "609652454375555082",
-    ];
-    const activeAuthors = new Map<string, GuildMember>(); // userId -> member
-
-    for (const [, ch] of guild.channels.cache) {
-      if (ch.type !== 0) continue; // GuildText = 0
-      if (!ch.parentId || !CATEGORY_IDS.includes(ch.parentId)) continue;
-
-      try {
-        const msgs = await ch.messages.fetch({ limit: 100 });
-        for (const [, message] of msgs) {
-          if (message.author.bot) continue;
-          if (!activeAuthors.has(message.author.id) && message.member) {
-            activeAuthors.set(message.author.id, message.member);
-          }
-        }
-      } catch {
-        // Channel may be inaccessible — skip silently
-      }
-    }
-
+    const activeAuthors = await findActiveAuthors(guild);
     if (activeAuthors.size === 0) {
       consoleLog(
         "!",
@@ -93,26 +129,7 @@ async function randomTag({ client, guildId, channelId }: RandomTagJobConfig) {
       return;
     }
 
-    // Pick 3 random active members (or fewer if pool is small)
-    const membersArray = Array.from(activeAuthors.values());
-    const TARGET_COUNT = Math.min(3, membersArray.length);
-    const selectedMembers: SelectedMember[] = [];
-    const usedIndices = new Set<number>();
-
-    while (selectedMembers.length < TARGET_COUNT) {
-      const index = Math.floor(Math.random() * membersArray.length);
-      if (usedIndices.has(index)) continue;
-      usedIndices.add(index);
-      const member = membersArray[index];
-      selectedMembers.push({
-        member: member,
-        displayName:
-          member.displayName || member.user.globalName || member.user.username,
-        username: member.user.username,
-        id: member.user.id,
-      });
-    }
-
+    const selectedMembers = pickTargets(Array.from(activeAuthors.values()));
     const namesStr = selectedMembers
       .map((s: SelectedMember) => s.displayName)
       .join(", ");
@@ -140,99 +157,8 @@ async function randomTag({ client, guildId, channelId }: RandomTagJobConfig) {
       }
     }
 
-    // Build a simplified conversation context from recent messages
-    let conversationContext = "";
-    if (recentMessages && recentMessages.size > 0) {
-      const messagesArray: Message[] = Array.from(
-        recentMessages.values(),
-      ).reverse() as Message[];
-      for (const message of messagesArray.slice(-15)) {
-        const author =
-          message.member?.displayName ||
-          message.author?.globalName ||
-          message.author?.username ||
-          "Unknown";
-        if (message.content) {
-          conversationContext += `${author}: ${message.content}\n`;
-        }
-      }
-    }
-
-    // Gather custom context and memories for each tagged person
-    let peopleContext = "";
-    for (const person of selectedMembers) {
-      // Custom context from MessageConstants
-      const usernameLower = person.username.toLowerCase();
-      const displayNameLower = person.displayName.toLowerCase();
-      const matchedContext = MessageConstant.customContextWhitemane?.find(
-        (context: CustomContext) => {
-          const keywords = context.keywords
-            .split(",")
-            .map((k: string) => k.trim().toLowerCase());
-          return (
-            keywords.includes(usernameLower) ||
-            keywords.includes(displayNameLower)
-          );
-        },
-      );
-      if (matchedContext) {
-        peopleContext += `\n### KNOWN INFO ABOUT ${person.displayName.toUpperCase()}:\n${matchedContext.description}`;
-      }
-
-      // Memories from Prism
-      try {
-        const memoryResult = await PrismService.searchMemories({
-          guildId,
-          userIds: [person.id],
-          queryText: person.displayName,
-          limit: 3,
-        });
-        if (memoryResult?.memories && memoryResult.memories.length > 0) {
-          peopleContext += `\n### YOUR MEMORIES ABOUT ${person.displayName.toUpperCase()}:`;
-          for (const memory of memoryResult.memories) {
-            const createdDate = new Date(memory.createdAt);
-            const timeAgo = TemporalHelpers.toRelative(
-              TemporalHelpers.fromJSDate(createdDate),
-            );
-            peopleContext += `\n- ${memory.content} (remembered ${timeAgo})`;
-          }
-        }
-      } catch (memoryErr: unknown) {
-        consoleLog(
-          "!",
-          `[RandomTagJob] Memory retrieval for ${person.displayName} failed: ${(memoryErr as Error).message}`,
-        );
-      }
-    }
-
-    // Build tag strings
-    const tagsList = selectedMembers
-      .map((s: SelectedMember) => `<@${s.id}>`)
-      .join(" ");
-    const namesList = selectedMembers
-      .map((s: SelectedMember) => `${s.displayName} (<@${s.id}>)`)
-      .join(", ");
-
-    // Build the job-specific task description. The LUPOS persona
-    // (personality, capabilities, guild flavor) is assembled
-    // server-side by Prism's AgentPersonaRegistry — we only send
-    // the runtime task context.
-    const taskDescription = `# SPECIAL TASK: INITIATE GROUP CONVERSATION
-You are NOT replying to someone — YOU are starting the conversation.
-You are tagging MULTIPLE people and pulling ALL of them into whatever is being discussed.
-The people you are tagging are: ${namesList}
-
-## RULES:
-- You MUST tag ALL of them in your message: ${tagsList}
-- STAY ON TOPIC with the ongoing conversation. Read the recent chat context carefully and make your message RELEVANT to what people are currently discussing.
-- Pull ALL tagged people INTO the current topic — pit them against each other, ask them to weigh in, start a debate, or drag them all into it together
-- Address them as a GROUP but also call out individuals by name for maximum engagement
-- If there IS an active conversation, your message MUST relate to it. Do NOT change the subject randomly.
-- If there is NO recent conversation, THEN you can be random and chaotic
-- Keep it to TWO to THREE sentences max
-- Be in-character: sassy, high, cat-cosplaying wolf energy
-- If you have memories or known info about them, USE IT to make the tags personal and specific
-- DO NOT explain why you're tagging them — just do it like it's the most natural thing in the world`;
+    const conversationContext = describeChat(recentMessages);
+    const peopleContext = await describePeople(guildId, selectedMembers);
 
     const agentContext: Record<string, unknown> = {
       platform: "discord",
@@ -240,15 +166,16 @@ The people you are tagging are: ${namesList}
       channelId,
       participantUserIds: selectedMembers.map((s: SelectedMember) => s.id),
       platformContext: {
-        description: taskDescription,
+        description: buildTaskDescription(selectedMembers),
         ids: `# Discord IDs\n- Guild ID: ${guildId}\n- Channel ID: ${channelId}`,
       },
     };
 
-    // Memory/context strings travel in the user message
-    let userMessage = `Generate a message tagging ${namesList}. You're initiating a group conversation. Be chaotic and in-character. Make sure you involve all of them.`;
-    userMessage += `\n\n## PEOPLE CONTEXT:${peopleContext || "\nNo specific info available."}`;
-    userMessage += `\n\n${conversationContext ? `## RECENT CHAT CONTEXT (STAY ON THIS TOPIC):\n${conversationContext}` : "## No recent messages — just vibe and be chaotic."}`;
+    const userMessage = buildUserMessage(
+      selectedMembers,
+      peopleContext,
+      conversationContext,
+    );
 
     // Start typing indicator while generating — mirrored into the outer
     // catch so a throwing generation can't leak an eternal typing loop.
@@ -256,19 +183,10 @@ The people you are tagging are: ${namesList}
       await DiscordUtilityService.startTypingInterval(channel);
     const typingInterval = activeTypingInterval;
 
-    const agentModel =
-      config.LANGUAGE_MODEL_TYPE === "GOOGLE"
-        ? config.GOOGLE_LANGUAGE_MODEL_FAST
-        : config.LANGUAGE_MODEL_TYPE === "OPENAI"
-          ? config.FAST_LANGUAGE_MODEL_OPENAI
-          : config.LANGUAGE_MODEL_TYPE === "LOCAL"
-            ? config.FAST_LANGUAGE_MODEL_LOCAL
-            : config.ANTHROPIC_LANGUAGE_MODEL_FAST;
-
     const agentResponse = await PrismService.generateAgentResponse({
       messages: [{ role: "user", content: userMessage }],
       type: config.LANGUAGE_MODEL_TYPE || "",
-      model: agentModel || "",
+      model: fastModel() || "",
       agentContext,
       maxTokens: 1024,
       // Its own: a member's turn may be running beside it.
@@ -283,13 +201,7 @@ The people you are tagging are: ${namesList}
       return;
     }
 
-    // Ensure the message actually contains all mentions
-    let finalMessage = generatedText.trim();
-    for (const person of selectedMembers) {
-      if (!finalMessage.includes(`<@${person.id}>`)) {
-        finalMessage = `<@${person.id}> ${finalMessage}`;
-      }
-    }
+    const finalMessage = withEveryTag(generatedText, selectedMembers);
 
     // Send the message to the channel
     await channel.send(finalMessage);

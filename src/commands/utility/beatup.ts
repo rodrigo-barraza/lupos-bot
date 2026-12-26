@@ -4,7 +4,9 @@ import type {
   SlashCommandUserOption,
   GuildMember,
 } from "discord.js";
-import { getMongoDb, isTimedOut, tryTimeoutMember } from "./commandUtils.ts";
+import type { Collection } from "mongodb";
+import { isTimedOut } from "#root/services/discord/MemberFacts.ts";
+import { getMongoDb, tryTimeoutMember } from "./commandUtils.ts";
 import type { BeatupVote } from "#root/types/index.ts";
 import { fetchWallet, userInfoFromMember } from "./gold/goldRepository.ts";
 import { BEATUP_VICTIM_DROP_GOLD, formatGold } from "./gold/goldMath.ts";
@@ -16,6 +18,8 @@ import {
 
 // How many votes needed to trigger timeout
 const VOTES_REQUIRED = 3;
+// How long a voter waits to vote again, a victim is left alone and a vote counts
+const COOLDOWN_MS = 1 * 60 * 60 * 1000;
 
 const multiHitMoves = {
   // 1-10 hits
@@ -116,6 +120,178 @@ async function lootVictim(
     : "";
 }
 
+/** Why this member can never be voted against, or null when they can. */
+function whyUntouchable(
+  interaction: ChatInputCommandInteraction,
+  target: GuildMember,
+  now: number,
+): string | null {
+  if (target.user.bot) return "❌ You can't beat up a bot!";
+  if (target.user.id === interaction.guild!.ownerId) {
+    return "❌ You can't beat up the server owner!";
+  }
+  if (target.user.id === interaction.user.id) {
+    return "❌ You can't beat yourself up! (Well, not like this anyway)";
+  }
+  if (!target.moderatable) {
+    return "❌ I don't have permission to timeout this user!";
+  }
+  // Refused before the vote is counted, so it costs nobody their cooldown.
+  if (isTimedOut(target, now)) {
+    return `❌ **${target.user.username}** is already timed out!`;
+  }
+  return null;
+}
+
+/** One vote being cast, with where the votes and the cooldowns are kept. */
+interface Ballot {
+  interaction: ChatInputCommandInteraction;
+  target: GuildMember;
+  now: number;
+  votesCollection: Collection;
+  cooldownsCollection: Collection;
+}
+
+function hoursLeft(since: number, now: number) {
+  return ((COOLDOWN_MS - (now - since)) / 1000 / 60 / 60).toFixed(1);
+}
+
+/** Why the voter or the target has to be left alone for now, or null. */
+async function whyTooSoon(ballot: Ballot): Promise<string | null> {
+  const { interaction, target, now, cooldownsCollection } = ballot;
+  const voterCooldown = await cooldownsCollection.findOne({
+    userId: interaction.user.id,
+    guildId: interaction.guildId,
+    type: "voter",
+  });
+  if (voterCooldown && now - voterCooldown.lastVoteTime < COOLDOWN_MS) {
+    return `⏰ You can vote again in **${hoursLeft(voterCooldown.lastVoteTime, now)}** hour(s)!`;
+  }
+
+  // The target was recently timed out: there's no will to fight!
+  const targetCooldown = await cooldownsCollection.findOne({
+    userId: target.user.id,
+    guildId: interaction.guildId,
+    type: "target",
+  });
+  if (targetCooldown && now - targetCooldown.lastTimeoutTime < COOLDOWN_MS) {
+    return `🛡️ **${target.user.username}** was recently beaten up! They're safe for another **${hoursLeft(targetCooldown.lastTimeoutTime, now)}** hour(s).`;
+  }
+  return null;
+}
+
+/** The votes against the target that still count. */
+async function readVotes(ballot: Ballot): Promise<BeatupVote[]> {
+  const voteDoc = await ballot.votesCollection.findOne({
+    targetId: ballot.target.user.id,
+    guildId: ballot.interaction.guildId,
+  });
+  if (!voteDoc) return [];
+  return (voteDoc.votes as BeatupVote[]).filter(
+    (vote: BeatupVote) => ballot.now - vote.timestamp < COOLDOWN_MS,
+  );
+}
+
+/** Writes the votes down and starts the voter's cooldown. */
+async function saveVotes(ballot: Ballot, votes: BeatupVote[]) {
+  const { interaction, target, now } = ballot;
+  await ballot.votesCollection.updateOne(
+    {
+      targetId: target.user.id,
+      guildId: interaction.guildId,
+    },
+    {
+      $set: {
+        targetUsername: target.user.username,
+        votes,
+        updatedAt: now,
+      },
+    },
+    { upsert: true },
+  );
+  await ballot.cooldownsCollection.updateOne(
+    {
+      userId: interaction.user.id,
+      guildId: interaction.guildId,
+      type: "voter",
+    },
+    {
+      $set: {
+        username: interaction.user.username,
+        lastVoteTime: now,
+      },
+    },
+    { upsert: true },
+  );
+}
+
+/** Starts the beaten target's cooldown and clears the votes against them. */
+async function closeVote(ballot: Ballot) {
+  const { interaction, target, now } = ballot;
+  await ballot.cooldownsCollection.updateOne(
+    {
+      userId: target.user.id,
+      guildId: interaction.guildId,
+      type: "target",
+    },
+    {
+      $set: {
+        username: target.user.username,
+        lastTimeoutTime: now,
+      },
+    },
+    { upsert: true },
+  );
+  await ballot.votesCollection.deleteOne({
+    targetId: target.user.id,
+    guildId: interaction.guildId,
+  });
+}
+
+type Move = ReturnType<typeof getRandomMove>;
+
+/** The vote that settles it: the target is timed out, then looted. */
+async function knockOut(ballot: Ballot, votes: BeatupVote[], move: Move) {
+  const { interaction, target } = ballot;
+  // Timeout for 1 minute (60000 milliseconds)
+  const timeoutResult = await tryTimeoutMember(
+    target,
+    60000,
+    `Beat up by ${votes.length} users via /beatup command`,
+  );
+  if (!timeoutResult.ok) {
+    return timeoutResult.error === "missing permissions"
+      ? "❌ I don't have permission to timeout this member!"
+      : "❌ An error occurred while processing the vote.";
+  }
+  await closeVote(ballot);
+
+  let battleMessage = "";
+  // The previous voters' attacks, without specific moves
+  if (votes.length > 1) {
+    const previousAttacks = votes
+      .slice(0, -1)
+      .map((vote: BeatupVote) => `<@${vote.voterId}>'s attack!`)
+      .join("\n");
+    battleMessage += previousAttacks + "\n";
+  }
+  // The last voter's specific move
+  battleMessage += `<@${interaction.user.id}> used **${move.name}** ${move.emoji}**!**\n`;
+  battleMessage += `Enemy ${target.user} has been ganged up on!\n`;
+  battleMessage += `It can't move for the next **1** minute!`;
+  return battleMessage + (await lootVictim(interaction, target, votes));
+}
+
+function describeHit(ballot: Ballot, votes: BeatupVote[], move: Move) {
+  const { interaction, target } = ballot;
+  const votesNeeded = VOTES_REQUIRED - votes.length;
+  return (
+    `${interaction.user} used **${move.name}** ${move.emoji}**!**\n` +
+    `Enemy ${target.user} is being ganged up on**!**\n` +
+    `**${votesNeeded}** more ${votesNeeded === 1 ? "hit is" : "hits are"} required to knock enemy ${target.user} out**!**`
+  );
+}
+
 export default {
   data: new SlashCommandBuilder()
     .setName("beatup")
@@ -136,227 +312,48 @@ export default {
       "target",
     ) as GuildMember | null;
     const now = Date.now();
-    const cooldownAmount = 1 * 60 * 60 * 1000; // 1 hours
 
-    // Validate target
     if (!target) {
       return interaction.reply({
         content: "❌ That user is not in this server!",
       });
     }
-
-    if (target.user.bot) {
-      return interaction.reply({
-        content: "❌ You can't beat up a bot!",
-      });
-    }
-
-    if (target.user.id === interaction.guild!.ownerId) {
-      return interaction.reply({
-        content: "❌ You can't beat up the server owner!",
-      });
-    }
-
-    if (target.user.id === voterId) {
-      return interaction.reply({
-        content: "❌ You can't beat yourself up! (Well, not like this anyway)",
-      });
-    }
-
-    if (!target.moderatable) {
-      return interaction.reply({
-        content: "❌ I don't have permission to timeout this user!",
-      });
-    }
-
-    // Refused before the vote is counted, so it costs nobody their cooldown.
-    if (isTimedOut(target, now)) {
-      return interaction.reply({
-        content: `❌ **${target.user.username}** is already timed out!`,
-      });
-    }
+    const untouchable = whyUntouchable(interaction, target, now);
+    if (untouchable) return interaction.reply({ content: untouchable });
 
     await interaction.deferReply();
 
     const db = getMongoDb();
-    const beatupVotesCollection = db.collection("BeatUpGameVotes");
-    const beatupCooldownsCollection = db.collection("BeatUpGameCooldowns");
+    const ballot: Ballot = {
+      interaction,
+      target,
+      now,
+      votesCollection: db.collection("BeatUpGameVotes"),
+      cooldownsCollection: db.collection("BeatUpGameCooldowns"),
+    };
+    const tooSoon = await whyTooSoon(ballot);
+    if (tooSoon) return interaction.editReply({ content: tooSoon });
 
-    // Check if voter is on cooldown
-    const voterCooldown = await beatupCooldownsCollection.findOne({
-      userId: voterId,
-      guildId: interaction.guildId,
-      type: "voter",
-    });
-
-    if (voterCooldown && now - voterCooldown.lastVoteTime < cooldownAmount) {
-      const timeLeft = (
-        (cooldownAmount - (now - voterCooldown.lastVoteTime)) /
-        1000 /
-        60 /
-        60
-      ).toFixed(1);
-      return interaction.editReply({
-        content: `⏰ You can vote again in **${timeLeft}** hour(s)!`,
-      });
-    }
-
-    // Check if target is on cooldown (was recently timed out)
-    const targetCooldown = await beatupCooldownsCollection.findOne({
-      userId: target.user.id,
-      guildId: interaction.guildId,
-      type: "target",
-    });
-
-    if (
-      targetCooldown &&
-      now - targetCooldown.lastTimeoutTime < cooldownAmount
-    ) {
-      const timeLeft = (
-        (cooldownAmount - (now - targetCooldown.lastTimeoutTime)) /
-        1000 /
-        60 /
-        60
-      ).toFixed(1);
-      return interaction.editReply({
-        // There's no will to fight!
-        content: `🛡️ **${target.user.username}** was recently beaten up! They're safe for another **${timeLeft}** hour(s).`,
-      });
-    }
-
-    // Get current votes for target
-    const voteDoc = await beatupVotesCollection.findOne({
-      targetId: target.user.id,
-      guildId: interaction.guildId,
-    });
-
-    let currentVotes: BeatupVote[] = [];
-    if (voteDoc) {
-      // Filter out expired votes (older than 24 hours)
-      currentVotes = (voteDoc.votes as BeatupVote[]).filter(
-        (vote: BeatupVote) => now - vote.timestamp < cooldownAmount,
-      );
-    }
-
-    // Check if user already voted
-    if (currentVotes.some((vote: BeatupVote) => vote.voterId === voterId)) {
+    const votes = await readVotes(ballot);
+    if (votes.some((vote: BeatupVote) => vote.voterId === voterId)) {
       return interaction.editReply({
         content: `❌ You've already voted to beat up **${target.user.username}**!`,
       });
     }
 
-    // Get random move
     const move = getRandomMove();
-
-    // Add new vote
-    currentVotes.push({
+    votes.push({
       voterId: voterId,
       voterUsername: interaction.user.username,
       timestamp: now,
     });
+    await saveVotes(ballot, votes);
 
-    // Update votes in database
-    await beatupVotesCollection.updateOne(
-      {
-        targetId: target.user.id,
-        guildId: interaction.guildId,
-      },
-      {
-        $set: {
-          targetUsername: target.user.username,
-          votes: currentVotes,
-          updatedAt: now,
-        },
-      },
-      { upsert: true },
-    );
-
-    // Update voter cooldown
-    await beatupCooldownsCollection.updateOne(
-      {
-        userId: voterId,
-        guildId: interaction.guildId,
-        type: "voter",
-      },
-      {
-        $set: {
-          username: interaction.user.username,
-          lastVoteTime: now,
-        },
-      },
-      { upsert: true },
-    );
-
-    const votesNeeded = VOTES_REQUIRED - currentVotes.length;
-
-    // Check if we have enough votes
-    if (currentVotes.length >= VOTES_REQUIRED) {
-      // Timeout for 1 minute (60000 milliseconds)
-      const timeoutResult = await tryTimeoutMember(
-        target,
-        60000,
-        `Beat up by ${currentVotes.length} users via /beatup command`,
-      );
-
-      if (!timeoutResult.ok) {
-        return interaction.editReply({
-          content:
-            timeoutResult.error === "missing permissions"
-              ? "❌ I don't have permission to timeout this member!"
-              : "❌ An error occurred while processing the vote.",
-        });
-      }
-
-      // Record target cooldown
-      await beatupCooldownsCollection.updateOne(
-        {
-          userId: target.user.id,
-          guildId: interaction.guildId,
-          type: "target",
-        },
-        {
-          $set: {
-            username: target.user.username,
-            lastTimeoutTime: now,
-          },
-        },
-        { upsert: true },
-      );
-
-      // Clear votes for this target
-      await beatupVotesCollection.deleteOne({
-        targetId: target.user.id,
-        guildId: interaction.guildId,
-      });
-
-      // Format battle message
-      let battleMessage = "";
-
-      // Show all previous voters' attacks (without specific moves)
-      if (currentVotes.length > 1) {
-        const previousAttacks = currentVotes
-          .slice(0, -1)
-          .map((vote: BeatupVote) => `<@${vote.voterId}>'s attack!`)
-          .join("\n");
-        battleMessage += previousAttacks + "\n";
-      }
-
-      // Show the last voter's specific move
-      battleMessage += `<@${voterId}> used **${move.name}** ${move.emoji}**!**\n`;
-      battleMessage += `Enemy ${target.user} has been ganged up on!\n`;
-      battleMessage += `It can't move for the next **1** minute!`;
-
-      battleMessage += await lootVictim(interaction, target, currentVotes);
-
-      await interaction.editReply({ content: battleMessage });
-    } else {
-      // Not enough votes yet
-      await interaction.editReply({
-        content:
-          `${interaction.user} used **${move.name}** ${move.emoji}**!**\n` +
-          `Enemy ${target.user} is being ganged up on**!**\n` +
-          `**${votesNeeded}** more ${votesNeeded === 1 ? "hit is" : "hits are"} required to knock enemy ${target.user} out**!**`,
-      });
-    }
+    await interaction.editReply({
+      content:
+        votes.length >= VOTES_REQUIRED
+          ? await knockOut(ballot, votes, move)
+          : describeHit(ballot, votes, move),
+    });
   },
 };
