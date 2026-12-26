@@ -155,8 +155,9 @@ function addDecoys(
 }
 
 /**
- * Seven other people who wrote in the same period; null when the public
- * channels do not hold that many.
+ * Seven other people who wrote in the period, filled up from the newest
+ * messages of the public channels whatever their date; null when these
+ * searches find fewer.
  */
 export async function pickDecoys(
   search: RoundSearch,

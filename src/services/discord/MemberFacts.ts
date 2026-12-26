@@ -47,3 +47,8 @@ export function moderationPermissionsOf(
     member?.permissions?.has(permission),
   );
 }
+
+/** Whether the member is serving a timeout, whoever issued it. */
+export function isTimedOut(member: GuildMember, now = Date.now()): boolean {
+  return (member.communicationDisabledUntilTimestamp ?? 0) > now;
+}

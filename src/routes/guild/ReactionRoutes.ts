@@ -11,7 +11,10 @@ import DiscordWrapper from "#root/wrappers/DiscordWrapper.ts";
 import config from "#root/config.ts";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 import { reactorsOf } from "#root/services/discord/HighlightCard.ts";
-import { ActionError } from "#root/services/discord/AgentActionGuards.ts";
+import {
+  ActionError,
+  CooldownWindow,
+} from "#root/services/discord/AgentActionGuards.ts";
 import { checkReactScope } from "#root/services/DiscordActionService.ts";
 
 // ─── POST /guild/react ──────────────────────────────────────────
@@ -28,7 +31,8 @@ import { checkReactScope } from "#root/services/DiscordActionService.ts";
 //   409 { alreadyReacted: true }
 //   429 { error: "Rate limited" }
 
-const _reactCooldowns = new Map<string, number>(); // guildId → last timestamp
+/** One reaction each two seconds in a guild, by its id. */
+const reactCooldown = new CooldownWindow(2000);
 
 export const react = asyncHandler(async (req: Request, res: Response) => {
   try {
@@ -58,16 +62,13 @@ export const react = asyncHandler(async (req: Request, res: Response) => {
       throw scopeError;
     }
 
-    // ── Rate limit: 1 reaction per 2s per guild ─────────────────
-    const now = Date.now();
-    const lastReact = _reactCooldowns.get(guildId) || 0;
-    if (now - lastReact < 2000) {
+    // The claim stands even when the reaction fails: each try asks Discord.
+    if (reactCooldown.tryClaim(guildId) === null) {
       return res.status(429).json({
         error: "Rate limited",
-        retryAfterMs: 2000 - (now - lastReact),
+        retryAfterMs: reactCooldown.remainingMs(guildId),
       });
     }
-    _reactCooldowns.set(guildId, now);
 
     const client = DiscordWrapper.getClient("lupos");
     const guild = client.guilds.cache.get(guildId);

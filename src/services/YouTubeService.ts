@@ -36,6 +36,18 @@ let updateInterval: ReturnType<typeof setInterval> | null = null; // Add this to
 let volumeLevel = 5;
 let currentMessage: Message | null = null; // Track the current message being processed
 
+/** Post a notice; the songs play on whether or not Discord takes it. */
+async function tryToPost<Posted>(
+  posting: Promise<Posted>,
+): Promise<Posted | null> {
+  try {
+    return await posting;
+  } catch (error: unknown) {
+    console.error("Failed to post a jukebox notice:", error);
+    return null;
+  }
+}
+
 class YouTubeService {
   static async processQueue(client: Client, message: Message) {
     if (queue.length === 0) {
@@ -68,7 +80,7 @@ class YouTubeService {
       if (
         !info.formats.some((format: ytdlTypes.videoFormat) => format.hasAudio)
       ) {
-        await message.reply("No audio format found for this video!");
+        await tryToPost(message.reply("No audio format found for this video!"));
         await YouTubeService.processQueue(client, message);
         return;
       }
@@ -115,8 +127,10 @@ class YouTubeService {
       // Add error handler
       player.on("error", async (error: AudioPlayerError) => {
         console.error("Player error:", error);
-        await (message.channel as TextChannel).send(
-          "An error occurred while streaming the song, now skipping to the next song...",
+        await tryToPost(
+          (message.channel as TextChannel).send(
+            "An error occurred while streaming the song, now skipping to the next song...",
+          ),
         );
         YouTubeService.stopUpdateInterval();
         await YouTubeService.processQueue(client, message);
@@ -135,13 +149,15 @@ class YouTubeService {
         volumeLevel,
       });
 
-      nowPlayingMessage = await (message.channel as TextChannel).send({
-        embeds: [embed],
-      });
-      YouTubeService.startUpdateInterval();
+      nowPlayingMessage = await tryToPost(
+        (message.channel as TextChannel).send({ embeds: [embed] }),
+      );
+      if (nowPlayingMessage) YouTubeService.startUpdateInterval();
     } catch (error: unknown) {
       console.error("Error processing queue:", error);
-      message.reply("An error occurred while processing the queue!");
+      void tryToPost(
+        message.reply("An error occurred while processing the queue!"),
+      );
       isQueueProcessing = false;
       connection!.destroy();
       connection = null;
@@ -200,7 +216,7 @@ class YouTubeService {
         );
 
         // grab existing message embed and resend it with updated fields
-        const existingEmbedData = nowPlayingMessage!.embeds[0].data;
+        const existingEmbedData = nowPlayingMessage?.embeds[0].data;
         const updatedEmbed: APIEmbed = {
           ...existingEmbedData,
           fields: [
@@ -395,7 +411,7 @@ class YouTubeService {
       message.reply(`Volume set to ${volumeLevel}%`);
 
       // Create a completely new embed object
-      const existingEmbedData = nowPlayingMessage!.embeds[0].data;
+      const existingEmbedData = nowPlayingMessage?.embeds[0].data;
       const updatedEmbed: APIEmbed = {
         ...existingEmbedData,
         fields: [

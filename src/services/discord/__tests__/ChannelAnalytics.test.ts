@@ -135,10 +135,10 @@ describe("the history of a channel", () => {
     expect(
       general.messages.fetch.mock.calls.map(([options]) => options),
     ).toEqual([
-      { limit: 100, before: undefined },
-      { limit: 100, before: messages[99].id },
+      { limit: 100, cache: true },
+      { limit: 100, cache: true, before: messages[99].id },
       // A batch that came up short is asked to be filled first.
-      { limit: 70, before: messages[129].id },
+      { limit: 70, cache: true, before: messages[129].id },
     ]);
     const logged = "  [CH 1/1] [FETCH]";
     expect(lines).toContain(`${logged} Batch 1: 100 messages (100 new)`);
@@ -179,6 +179,21 @@ describe("the history of a channel", () => {
       "  [CH 1/1] [FETCH] All messages in this batch are duplicates, stopping",
     );
     expect(lines).toContain("[SUMMARY] Total messages (36 months): 100");
+  });
+
+  it("is left when Discord answers with the same short page again", async () => {
+    const page = Array.from({ length: 30 }, () => said("alice", 1));
+    const general = channel("general", page);
+    general.messages.fetch.mockImplementation(async () => {
+      // Asked without end, the report would never let the test finish.
+      if (general.messages.fetch.mock.calls.length > 5) {
+        throw new Error("asked for the same page over and over");
+      }
+      return new Collection(page.map((message) => [message.id, message]));
+    });
+    const lines = await report([general]);
+    expect(general.messages.fetch).toHaveBeenCalledTimes(2);
+    expect(lines).toContain("[SUMMARY] Total messages (36 months): 30");
   });
 });
 

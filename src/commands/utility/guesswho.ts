@@ -1,3 +1,4 @@
+import { getDiscordMessageUrl } from "#root/utilities/discord-format.ts";
 import { SlashCommandBuilder } from "discord.js";
 import type {
   ChatInputCommandInteraction,
@@ -124,7 +125,11 @@ export default {
     }
 
     // Create message link
-    const messageLink = `https://discord.com/channels/${message.guildId}/${message.channelId}/${message.id}`;
+    const messageLink = getDiscordMessageUrl(
+      message.guildId,
+      message.channelId,
+      message.id,
+    );
 
     const decoyUsers = await pickDecoys(
       search,

@@ -20,6 +20,7 @@ import { GetColorName } from "hex-color-to-color-name";
 
 import {
   describeActivities,
+  isTimedOut,
   moderationPermissionsOf,
 } from "#root/services/discord/MemberFacts.ts";
 import utilities from "#root/utilities.ts";
@@ -159,7 +160,7 @@ function membershipLines(member: GuildMember | undefined): string {
     const disabledDateTime = TemporalHelpers.fromMillis(
       member.communicationDisabledUntilTimestamp,
     );
-    if (member.communicationDisabledUntilTimestamp > Date.now()) {
+    if (isTimedOut(member)) {
       lines += `\n- Timed out until: ${TemporalHelpers.toRelative(disabledDateTime)}`;
     } else {
       lines += `\n- Last timed out at: ${TemporalHelpers.toRelative(disabledDateTime)}`;

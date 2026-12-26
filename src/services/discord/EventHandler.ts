@@ -1,7 +1,7 @@
 /**
  * Run an event handler, awaiting it and containing any error so a rejection
  * in one handler can never become an unhandled promise rejection that kills
- * the process. Used by all onEvent* registration wrappers below.
+ * the process. Used by the onEvent* wrappers in EventListeners.ts.
  */
 export async function runEventHandler(
   eventName: string,

@@ -11,7 +11,11 @@ const voice = vi.hoisted(() => ({
 }));
 const converted = vi.hoisted(() => [] as [string, string][]);
 const search = vi.hoisted(() => vi.fn());
-const source = vi.hoisted(() => ({ silent: false }));
+const source = vi.hoisted(() => ({
+  silent: false,
+  /** The videos without sound, by address. */
+  mute: new Set<string>(),
+}));
 
 vi.mock("@discordjs/voice", () => ({
   joinVoiceChannel: () => voice.connection,
@@ -30,8 +34,14 @@ vi.mock("play-dl", () => ({ default: { search } }));
 vi.mock("@distube/ytdl-core", () => ({
   default: Object.assign(() => ({}), {
     validateURL: () => true,
-    getInfo: async () => ({
-      formats: [{ hasAudio: !source.silent, audioBitrate: 128, itag: 140 }],
+    getInfo: async (url: string) => ({
+      formats: [
+        {
+          hasAudio: !source.silent && !source.mute.has(url),
+          audioBitrate: 128,
+          itag: 140,
+        },
+      ],
     }),
   }),
 }));
@@ -144,6 +154,7 @@ beforeEach(() => {
   }
   shown = [];
   source.silent = false;
+  source.mute.clear();
   converted.length = 0;
   voice.player = fakePlayer();
   voice.connection = {
@@ -297,6 +308,61 @@ describe("a video without sound", () => {
     expect(
       (voice.player as ReturnType<typeof fakePlayer>).play,
     ).toHaveBeenCalledOnce();
+  });
+});
+
+describe("a notice Discord does not take", () => {
+  const request = async (title: string, message = fakeMessage("")) => {
+    search.mockResolvedValueOnce([video(title)]);
+    message.content = `!play ${title}`;
+    await YouTubeService.searchAndPlay(client, message as never);
+    return message;
+  };
+  const player = () => voice.player as ReturnType<typeof fakePlayer>;
+  /** What the player runs when a song ends, or breaks off. */
+  const listener = (event: string) =>
+    player().on.mock.calls.findLast(([name]) => name === event)![1];
+  const connected = () =>
+    expect(
+      (voice.connection as { destroy: () => void }).destroy,
+    ).not.toHaveBeenCalled();
+
+  it("does not stop the songs behind a video without sound", async () => {
+    source.mute.add("https://youtu.be/mute");
+    const first = await request("first");
+    await request("mute");
+    await request("last");
+    first.reply.mockRejectedValue(new Error("Missing Access"));
+    await listener("idle")();
+    expect(first.reply).toHaveBeenCalledWith(
+      "No audio format found for this video!",
+    );
+    expect(player().play).toHaveBeenCalledTimes(2);
+    connected();
+  });
+
+  it("does not stop the song behind one that broke off", async () => {
+    const first = await request("first");
+    await request("last");
+    first.channel.send.mockRejectedValueOnce(new Error("Missing Access"));
+    await listener("error")(new Error("stream closed"));
+    expect(player().play).toHaveBeenCalledTimes(2);
+    connected();
+  });
+
+  it("does not stop the song whose panel it was", async () => {
+    const message = fakeMessage("");
+    message.channel.send.mockRejectedValueOnce(new Error("Missing Access"));
+    await request("first", message);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(player().play).toHaveBeenCalledOnce();
+    connected();
+    // The next request posts a panel again.
+    const next = await request("second");
+    expect(next.reply).toHaveBeenCalledWith(
+      "Added to queue: **second** (1:00) - Position #1",
+    );
+    expect(shown).toHaveLength(1);
   });
 });
 

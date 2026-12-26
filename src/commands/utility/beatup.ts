@@ -5,7 +5,8 @@ import type {
   GuildMember,
 } from "discord.js";
 import type { Collection } from "mongodb";
-import { getMongoDb, isTimedOut, tryTimeoutMember } from "./commandUtils.ts";
+import { isTimedOut } from "#root/services/discord/MemberFacts.ts";
+import { getMongoDb, tryTimeoutMember } from "./commandUtils.ts";
 import type { BeatupVote } from "#root/types/index.ts";
 import { fetchWallet, userInfoFromMember } from "./gold/goldRepository.ts";
 import { BEATUP_VICTIM_DROP_GOLD, formatGold } from "./gold/goldMath.ts";

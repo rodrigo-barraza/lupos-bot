@@ -308,5 +308,5 @@ export async function startRecording(
         );
       }
     }
-  }, 5000); // 30 seconds
+  }, 5000);
 }

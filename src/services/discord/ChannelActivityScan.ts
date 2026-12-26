@@ -5,8 +5,8 @@
 // back to the start of the period, with its progress on the console.
 // ============================================================
 
-import { Collection } from "discord.js";
 import type { Client, Message, TextChannel } from "discord.js";
+import { fetchMessages } from "#root/services/discord/ChannelMessages.ts";
 import { errorMessage, errorStack } from "#root/services/discord/errors.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 
@@ -52,55 +52,6 @@ interface ChannelHistory {
   fetchCount: number;
   consecutiveDuplicates: number;
   previousOldestId: string | null;
-}
-
-async function fetchMessagesWithOptionalLastId(
-  client: Client,
-  channelId: string,
-  maxMessages: number = 10,
-  lastId?: string,
-) {
-  const channel = client.channels.cache.find((ch) => ch.id === channelId) as
-    | TextChannel
-    | undefined;
-
-  if (channel) {
-    let allMessages = new Collection<string, Message>();
-
-    // Initial fetch
-    let messages = await channel.messages.fetch({
-      limit: Math.min(100, maxMessages),
-      before: lastId,
-    });
-    allMessages = allMessages.concat(messages);
-
-    // Continue fetching if we need more messages
-    while (allMessages.size < maxMessages && messages.size !== 0) {
-      lastId = messages.last()?.id;
-      if (!lastId) break;
-
-      const additionalMessagesNeeded = maxMessages - allMessages.size;
-      messages = await channel.messages.fetch({
-        limit: Math.min(100, additionalMessagesNeeded),
-        before: lastId,
-      });
-
-      allMessages = allMessages.concat(messages);
-    }
-    // If we fetched more than needed, trim the collection
-    if (allMessages.size > maxMessages) {
-      const trimmedCollection = new Collection<string, Message>();
-      let count = 0;
-      for (const [id, message] of allMessages) {
-        if (count >= maxMessages) break;
-        trimmedCollection.set(id, message);
-        count++;
-      }
-      return trimmedCollection;
-    }
-
-    return allMessages;
-  }
 }
 
 /** Whether Discord keeps answering with a batch that ends the same. */
@@ -163,12 +114,10 @@ async function readBatch(
 
   console.log(`  ${logPrefix} [FETCH] Fetching batch ${history.fetchCount}...`);
 
-  const messages = await fetchMessagesWithOptionalLastId(
-    run.client,
-    channel.id,
-    100,
-    history.lastMessageId ? history.lastMessageId : undefined,
-  );
+  const messages = await fetchMessages(run.client, channel.id, {
+    limit: 100,
+    before: history.lastMessageId ?? undefined,
+  });
 
   const messagesArray: Message[] = messages
     ? Array.from(messages.values())

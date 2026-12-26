@@ -40,9 +40,19 @@ vi.mock("#root/config.ts", () => ({
 vi.mock("#root/services/MongoService.ts", () => ({
   default: { getDb: () => mongo, getClient: () => mongo },
 }));
-vi.mock("#root/services/DiscordUtilityService.ts", () => ({
-  default: { fetchAndSaveAllServerMessages, backfillMediaArchive },
-}));
+vi.mock("#root/services/DiscordUtilityService.ts", async (importOriginal) => {
+  const { default: original } =
+    await importOriginal<
+      typeof import("#root/services/DiscordUtilityService.ts")
+    >();
+  return {
+    default: {
+      ...original,
+      fetchAndSaveAllServerMessages,
+      backfillMediaArchive,
+    },
+  };
+});
 vi.mock("#root/services/DmCampaignService.ts", () => ({ default: {} }));
 vi.mock("#root/services/PrismService.ts", () => ({ default: {} }));
 

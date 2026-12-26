@@ -4,8 +4,10 @@
 
 import type { Request, Response } from "express";
 import { asyncHandler } from "@rodrigo-barraza/utilities-library/express";
-import type { Client, Guild, GuildMember, Presence, User } from "discord.js";
+import type { Client, GuildMember, Presence, User } from "discord.js";
 
+import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
+import { fetchMember } from "#root/services/discord/AgentActionGuards.ts";
 import DiscordWrapper from "#root/wrappers/DiscordWrapper.ts";
 import config from "#root/config.ts";
 import {
@@ -14,6 +16,7 @@ import {
 } from "#root/services/discord/ChannelVisibility.ts";
 import {
   describeActivities,
+  isTimedOut,
   moderationPermissionsOf,
 } from "#root/services/discord/MemberFacts.ts";
 import {
@@ -42,33 +45,6 @@ async function describeVoiceState(
     cameraOn: voice.selfVideo || false,
     suppress: voice.suppress || false,
   };
-}
-
-/** The member, from memory or Discord; null when not in the server. */
-async function findMember(
-  guild: Guild,
-  userId: string,
-): Promise<GuildMember | null> {
-  const member = guild.members.cache.get(userId) || null;
-  if (member) return member;
-  try {
-    return await guild.members.fetch(userId);
-  } catch {
-    // member not in guild or failed to fetch
-    return null;
-  }
-}
-
-/** The account, from memory or Discord; null when there is none. */
-async function findUser(client: Client, userId: string): Promise<User | null> {
-  const user = client.users.cache.get(userId) || null;
-  if (user) return user;
-  try {
-    return await client.users.fetch(userId);
-  } catch {
-    // user failed to fetch
-    return null;
-  }
 }
 
 /** What the member may do, and what the bot may do to them. */
@@ -158,9 +134,8 @@ function describeDates(user: User, member: GuildMember | null) {
  * fetching profiles on demand.
  */
 function timedOutUntil(member: GuildMember | null): string | null {
-  return member?.communicationDisabledUntilTimestamp &&
-    member.communicationDisabledUntilTimestamp > Date.now()
-    ? new Date(member.communicationDisabledUntilTimestamp).toISOString()
+  return member && isTimedOut(member)
+    ? new Date(member.communicationDisabledUntilTimestamp!).toISOString()
     : null;
 }
 
@@ -180,8 +155,11 @@ export const userProfile = asyncHandler(async (req: Request, res: Response) => {
       return res.status(404).json({ error: "Guild not found" });
     }
 
-    const member = await findMember(guild, userId);
-    const user = await findUser(client, userId);
+    const member = await fetchMember(guild, userId);
+    const user = await DiscordUtilityService.getUserFromClientAndId(
+      client,
+      userId,
+    );
     if (!user) {
       return res.status(404).json({ error: "User not found" });
     }

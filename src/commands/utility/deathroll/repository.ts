@@ -9,13 +9,9 @@ import {
   applyTimeDecayRD,
   computePlayerProfile,
   getSeasonMMR,
+  computeLossStatsUpdate,
+  computeWinStatsUpdate,
   mmrMultiplier,
-  calculateKFactor,
-  gravityGainScale,
-  gravityLossScale,
-  MIN_MMR,
-  MIN_RD,
-  RD_DECREASE_PER_GAME,
   PLACEMENT_GAMES,
   UNRANKED_DISPLAY,
 } from "./mmr.ts";
@@ -262,6 +258,8 @@ interface PlayerStanding {
   userStats: Partial<UserStats> | null;
   mmr: number;
   rd: number;
+  /** The moment `rd` was decayed to. */
+  readAt: number;
 }
 
 /** Both players' standings, read side by side. */
@@ -283,6 +281,7 @@ async function readStandings(
       readUserStats(firstId),
       readUserStats(secondId),
     ]);
+  const readAt = Date.now();
   const standing = (
     history: PlayerStanding["history"],
     userStats: PlayerStanding["userStats"],
@@ -292,7 +291,8 @@ async function readStandings(
       history,
       userStats,
       mmr,
-      rd: applyTimeDecayRD(rd, userStats?.lastPlayedAt),
+      rd: applyTimeDecayRD(rd, userStats?.lastPlayedAt, readAt),
+      readAt,
     };
   };
   return [
@@ -366,26 +366,19 @@ export async function fetchHeadToHead(
  * saved yet when it is shown.
  */
 function predictProfile(
-  { history, mmr, rd }: PlayerStanding,
+  { history, userStats, readAt }: PlayerStanding,
   result: "win" | "loss",
   multiplier: number,
 ) {
-  const k = calculateKFactor(rd);
-  const mmrMult = mmrMultiplier(multiplier);
   const won = result === "win";
+  const computeStats = won ? computeWinStatsUpdate : computeLossStatsUpdate;
   return computePlayerProfile({
     ...(history || {}),
     ...(won
       ? { wins: (history?.wins || 0) + 1 }
       : { losses: (history?.losses || 0) + 1 }),
     totalGames: (history?.totalGames || 0) + 1,
-    mmr: won
-      ? Math.round(mmr + k * mmrMult * gravityGainScale(mmr))
-      : Math.max(
-          MIN_MMR,
-          Math.round(mmr - k * mmrMult * gravityLossScale(mmr)),
-        ),
-    rd: Math.max(MIN_RD, rd - RD_DECREASE_PER_GAME),
+    ...computeStats(userStats, multiplier, readAt),
   });
 }
 
@@ -435,8 +428,8 @@ export async function buildEndGameData(
         loserPost,
         `${loserMmrDiff}${multiplierLabel} ↓`,
       ),
-      winnerStreak: Math.max(0, winnerPre.currentStreak) + 1,
-      loserStreak: Math.min(0, loserPre.currentStreak) - 1,
+      winnerStreak: winnerPost.currentStreak,
+      loserStreak: loserPost.currentStreak,
       winnerGold: computeDeathrollWinGold(multiplier),
       winnerPot: game.wager > 0 ? computeWagerPot(game.wager, 2) : 0,
     };

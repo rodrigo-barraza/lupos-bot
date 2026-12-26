@@ -18,7 +18,8 @@ import type {
   GuildMember,
   Message,
 } from "discord.js";
-import { STOPPED, isTimedOut, tryTimeoutMember } from "../commandUtils.ts";
+import { isTimedOut } from "#root/services/discord/MemberFacts.ts";
+import { STOPPED, tryTimeoutMember } from "../commandUtils.ts";
 import {
   BASE_TIMEOUT,
   BASE_TIMEOUT_MINUTES,

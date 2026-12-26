@@ -1,3 +1,4 @@
+import { isTimedOut } from "#root/services/discord/MemberFacts.ts";
 import { SlashCommandBuilder, PermissionFlagsBits } from "discord.js";
 import type {
   ChatInputCommandInteraction,
@@ -275,10 +276,7 @@ function findShockable(
     if (!member || message.author.bot || message.author.id === ownerId) {
       continue;
     }
-    const isTimedOut =
-      member.communicationDisabledUntil &&
-      member.communicationDisabledUntil.getTime() > now;
-    if (!isTimedOut && member.moderatable) {
+    if (!isTimedOut(member, now) && member.moderatable) {
       shockable.set(message.author.id, member);
     }
   }

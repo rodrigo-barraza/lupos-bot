@@ -355,7 +355,7 @@ function describeMessage(theMessage: Message): string[] {
   }
   if (theMessage.guild && theMessage.channel && theMessage.id) {
     logParts.push(
-      `\n    Message URL: https://discord.com/channels/${theMessage.guild.id}/${theMessage.channel.id}/${theMessage.id}`,
+      `\n    Message URL: ${utilities.getDiscordMessageUrl(theMessage.guild.id, theMessage.channel.id, theMessage.id)}`,
     );
   }
   return logParts;
