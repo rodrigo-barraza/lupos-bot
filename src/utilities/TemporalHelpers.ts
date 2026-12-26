@@ -39,7 +39,7 @@ function longDate(zdt: Temporal.ZonedDateTime): string {
   });
 }
 
-/** "03:04:05 PM" */
+/** "3:04:05 PM" */
 function clockTime(zdt: Temporal.ZonedDateTime): string {
   return zdt.toLocaleString("en-US", {
     hour: "2-digit",

@@ -544,6 +544,18 @@ describe("the background jobs", () => {
     }
   });
 
+  it("a backfill asked for with nothing takes the defaults", async () => {
+    backfillMediaArchive.mockResolvedValue({ processed: 0 });
+    const response = await fetch(`${baseUrl}/guild/backfill-media`, {
+      method: "POST",
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      channelId: "all",
+      forceRetry: false,
+    });
+  });
+
   it.each([
     [{ channelIds: [] }, 400],
     [{ channelIds: [7] }, 400],

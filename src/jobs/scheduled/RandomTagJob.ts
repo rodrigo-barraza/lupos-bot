@@ -107,9 +107,9 @@ function withEveryTag(text: string, selectedMembers: SelectedMember[]) {
 /**
  * RandomTagJob — April Fools scheduled job.
  *
- * Every 30 seconds, Lupos picks a random member from a specific guild/channel,
- * reads the recent conversation, generates a contextual message tagging them,
- * and sends it unprompted. Maximum chaos energy.
+ * Every 10 to 60 minutes, Lupos picks up to three active members of a guild,
+ * reads the recent conversation of a channel, generates a contextual message
+ * tagging them, and sends it there unprompted. Maximum chaos energy.
  */
 
 async function randomTag({ client, guildId, channelId }: RandomTagJobConfig) {

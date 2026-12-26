@@ -52,7 +52,6 @@ export interface GlobalFormatterParams {
   duration?: number;
   generatedTextResponse?: string;
   prompt?: string;
-  totalTime?: number;
   // Specific
   roleId?: string;
   userId?: string;

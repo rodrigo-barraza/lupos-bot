@@ -188,8 +188,9 @@ export function rescrapeStatus(req: Request, res: Response) {
 export const startMediaBackfill = asyncHandler(
   async (req: Request, res: Response) => {
     try {
-      const guildId = req.body.guildId || config.GUILD_ID_PRIMARY || "";
-      const { channelId, forceRetry = false } = req.body;
+      const body = req.body ?? {};
+      const guildId = body.guildId || config.GUILD_ID_PRIMARY || "";
+      const { channelId, forceRetry = false } = body;
 
       const client = DiscordWrapper.getClient("lupos");
       const MongoService = (await import("#root/services/MongoService.ts"))

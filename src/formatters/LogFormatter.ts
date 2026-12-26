@@ -205,7 +205,7 @@ const LogFormatter = {
       logName: `${styles.yellowBackground}MEMBER TIMEOUT${styles.reset}`,
       member,
       guild,
-      totalTime: duration,
+      duration,
     });
   },
   memberTimeOutError(

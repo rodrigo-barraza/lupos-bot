@@ -65,6 +65,16 @@ afterEach(() => {
 });
 
 describe("globalFormatter: who and where", () => {
+  it("says how long a member is timed out", () => {
+    const [line] = LogFormatter.memberTimedOut(
+      "timeOutUsers",
+      { user: { id: "10", username: "ann" } } as GuildMember,
+      { id: "1", name: "Den" } as Guild,
+      60_000,
+    );
+    expect(line).toContain("Duration: 60000 ms");
+  });
+
   it("is the time alone when it is told nothing", () => {
     expect(LogFormatter.globalFormatter({})).toEqual([TIME]);
   });

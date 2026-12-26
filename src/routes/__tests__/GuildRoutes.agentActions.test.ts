@@ -184,6 +184,13 @@ describe("GET /guild/visible-channels", () => {
 });
 
 describe("POST /guild/react", () => {
+  it("asks for what is missing when nothing is sent", async () => {
+    expect(await call("POST", "/guild/react")).toEqual({
+      status: 400,
+      body: { error: "channelId, messageId, and emoji are required" },
+    });
+  });
+
   function reactScene() {
     const scene = makeScene();
     const message = {

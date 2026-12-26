@@ -32,7 +32,7 @@ const _reactCooldowns = new Map<string, number>(); // guildId → last timestamp
 
 export const react = asyncHandler(async (req: Request, res: Response) => {
   try {
-    const { channelId, messageId, emoji } = req.body;
+    const { channelId, messageId, emoji } = req.body ?? {};
 
     if (!channelId || !messageId || !emoji) {
       return res
