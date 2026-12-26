@@ -20,7 +20,7 @@ import { checkReactScope } from "#root/services/DiscordActionService.ts";
 // ─── POST /guild/react ──────────────────────────────────────────
 // Adds an emoji reaction to a message via the Lupos bot account.
 // Body: { guildId?, channelId, messageId, emoji, requesterUserId?, scopeGuildId? }
-// emoji is either a Unicode string ("👍") or "name:id" for custom.
+// emoji is either the Unicode character itself or "name:id" for custom.
 // scopeGuildId (the conversation's guild, from tools-service) confines
 // the target channel to that guild; requesterUserId must be able to see
 // the channel.
