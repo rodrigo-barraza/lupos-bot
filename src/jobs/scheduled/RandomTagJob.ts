@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
+import { fastModel } from "#root/services/FastModel.ts";
 import PrismService from "#root/services/PrismService.ts";
 import config from "#root/config.ts";
 import utilities from "#root/utilities.ts";
@@ -81,16 +82,6 @@ function pickTargets(membersArray: GuildMember[]): SelectedMember[] {
   }
 
   return selectedMembers;
-}
-
-function fastModel() {
-  return config.LANGUAGE_MODEL_TYPE === "GOOGLE"
-    ? config.GOOGLE_LANGUAGE_MODEL_FAST
-    : config.LANGUAGE_MODEL_TYPE === "OPENAI"
-      ? config.FAST_LANGUAGE_MODEL_OPENAI
-      : config.LANGUAGE_MODEL_TYPE === "LOCAL"
-        ? config.FAST_LANGUAGE_MODEL_LOCAL
-        : config.ANTHROPIC_LANGUAGE_MODEL_FAST;
 }
 
 /** Ensure the message actually contains all mentions */

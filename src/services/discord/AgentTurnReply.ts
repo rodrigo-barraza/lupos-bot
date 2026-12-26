@@ -11,6 +11,7 @@ import config from "#root/config.ts";
 import AIService from "#root/services/AIService.ts";
 import type { ChatMessage } from "#root/services/AIService.ts";
 import CensorService from "#root/services/CensorService.ts";
+import { fastModel } from "#root/services/FastModel.ts";
 import PrismService from "#root/services/PrismService.ts";
 import {
   type AgentResponse,
@@ -64,17 +65,6 @@ export interface PreparedTurn extends TurnHandles {
 
 const isAmbient = ({ replyMode }: PreparedTurn) => replyMode === "ambient";
 
-/** The fast model of the configured provider. */
-function agentModel(): string | undefined {
-  return config.LANGUAGE_MODEL_TYPE === "GOOGLE"
-    ? config.GOOGLE_LANGUAGE_MODEL_FAST
-    : config.LANGUAGE_MODEL_TYPE === "OPENAI"
-      ? config.FAST_LANGUAGE_MODEL_OPENAI
-      : config.LANGUAGE_MODEL_TYPE === "LOCAL"
-        ? config.FAST_LANGUAGE_MODEL_LOCAL
-        : config.ANTHROPIC_LANGUAGE_MODEL_FAST;
-}
-
 /**
  * The respond-to directive is the ONLY per-request marker of which
  * message to answer. It rides as an ephemeral tail turn — never
@@ -112,7 +102,7 @@ function respondToDirective(
 async function askAgent(turn: PreparedTurn): Promise<AgentResponse | null> {
   const { message, conversation, agentContext, timings } = turn;
   const { steering, statusTracker } = turn;
-  const model = agentModel();
+  const model = fastModel();
   const directive = respondToDirective(turn);
 
   timings.record("prompt", performance.now() - turn.promptStartedAt);

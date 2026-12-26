@@ -65,6 +65,23 @@ function failJob(id: string, error: string) {
   }
 }
 
+/** Answers with the job `?jobId=` names, or with every job of the type. */
+function statusOfJobs(type: string) {
+  return (req: Request, res: Response) => {
+    const { jobId } = req.query;
+    if (!jobId) {
+      const jobs = [..._jobStatus.values()].filter((job) => job.type === type);
+      return res.json({ jobs });
+    }
+    const job = _jobStatus.get(jobId as string);
+    if (!job)
+      return res
+        .status(404)
+        .json({ error: "Job not found (may have expired)" });
+    res.json(job);
+  };
+}
+
 // ─── POST /guild/rescrape ───────────────────────────────────────
 // Triggers a targeted rescrape of specific channels to refresh
 // embed data and other message fields in MongoDB.
@@ -164,20 +181,7 @@ export const startRescrape = asyncHandler(
 );
 
 // ─── GET /guild/rescrape/status ─────────────────────────────────
-export function rescrapeStatus(req: Request, res: Response) {
-  const { jobId } = req.query;
-  if (!jobId) {
-    // Return all rescrape jobs
-    const jobs = [..._jobStatus.values()].filter(
-      (j: JobStatus) => j.type === "rescrape",
-    );
-    return res.json({ jobs });
-  }
-  const job = _jobStatus.get(jobId as string);
-  if (!job)
-    return res.status(404).json({ error: "Job not found (may have expired)" });
-  res.json(job);
-}
+export const rescrapeStatus = statusOfJobs("rescrape");
 
 // ─── POST /guild/backfill-media ─────────────────────────────────
 // Triggers media archival backfill for messages with expired Discord
@@ -249,17 +253,4 @@ export const startMediaBackfill = asyncHandler(
 );
 
 // ─── GET /guild/backfill-media/status ───────────────────────────
-export function mediaBackfillStatus(req: Request, res: Response) {
-  const { jobId } = req.query;
-  if (!jobId) {
-    // Return all backfill-media jobs
-    const jobs = [..._jobStatus.values()].filter(
-      (j: JobStatus) => j.type === "backfill-media",
-    );
-    return res.json({ jobs });
-  }
-  const job = _jobStatus.get(jobId as string);
-  if (!job)
-    return res.status(404).json({ error: "Job not found (may have expired)" });
-  res.json(job);
-}
+export const mediaBackfillStatus = statusOfJobs("backfill-media");
