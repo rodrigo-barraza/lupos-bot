@@ -7,11 +7,9 @@
 // ============================================================
 
 import type {
-  Activity,
   Collection as DiscordCollection,
   GuildMember,
   Message,
-  PermissionResolvable,
   Presence,
   Role,
   TextChannel,
@@ -20,6 +18,10 @@ import type {
 } from "discord.js";
 import { GetColorName } from "hex-color-to-color-name";
 
+import {
+  describeActivities,
+  moderationPermissionsOf,
+} from "#root/services/discord/MemberFacts.ts";
 import utilities from "#root/utilities.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 
@@ -113,32 +115,12 @@ function presenceLines(presence: Presence | null | undefined): string {
       }
     }
   }
-  if (presence?.activities && presence.activities.length > 0) {
-    const customStatus = presence.activities.find(
-      (a: Activity) => a.type === 4,
-    );
-    if (customStatus?.state) {
-      lines += `\n- Custom status: "${customStatus.state}"`;
-    }
-
-    // Current activities (playing games, listening to music, etc.)
-    const activities = presence.activities
-      .filter((a: Activity) => a.type !== 4)
-      .map((a: Activity) => {
-        const types = [
-          "Playing",
-          "Streaming",
-          "Listening to",
-          "Watching",
-          "Custom",
-          "Competing",
-        ];
-        const state = a.state ? `: (${a.state})` : "";
-        return `${types[a.type]} ${a.name}${state}`;
-      });
-    if (activities.length > 0) {
-      lines += `\n- Activities: ${activities.join(", ")}`;
-    }
+  const { customStatus, activities } = describeActivities(presence);
+  if (customStatus) {
+    lines += `\n- Custom status: "${customStatus}"`;
+  }
+  if (activities.length > 0) {
+    lines += `\n- Activities: ${activities.join(", ")}`;
   }
   return lines;
 }
@@ -207,17 +189,9 @@ function permissionLines(
   if (member?.permissions?.has("Administrator")) {
     lines += `\n- Has administrator permissions`;
   }
-  const modPerms = [
-    "ManageMessages",
-    "KickMembers",
-    "BanMembers",
-    "ManageRoles",
-  ];
-  const hasModPerms = modPerms.filter((perm: string) =>
-    member?.permissions?.has(perm as PermissionResolvable),
-  );
-  if (hasModPerms.length > 0) {
-    lines += `\n- Moderation permissions: ${hasModPerms.join(", ")}`;
+  const moderationPermissions = moderationPermissionsOf(member);
+  if (moderationPermissions.length > 0) {
+    lines += `\n- Moderation permissions: ${moderationPermissions.join(", ")}`;
   }
   const channelPerms =
     member && channel ? member.permissionsIn(channel as TextChannel) : null;

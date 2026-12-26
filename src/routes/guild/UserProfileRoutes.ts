@@ -13,6 +13,10 @@ import {
   viewOfRequester,
 } from "#root/services/discord/ChannelVisibility.ts";
 import {
+  describeActivities,
+  moderationPermissionsOf,
+} from "#root/services/discord/MemberFacts.ts";
+import {
   presenceNotice,
   presenceVisible,
 } from "#root/services/discord/PresenceVisibility.ts";
@@ -67,46 +71,12 @@ async function findUser(client: Client, userId: string): Promise<User | null> {
   }
 }
 
-/** The custom status, and what else they are doing, in words. */
-function describeActivities(presence: Presence | null | undefined) {
-  const customStatus =
-    presence?.activities?.find((activity) => activity.type === 4)?.state ||
-    null;
-  const activities =
-    presence?.activities
-      ?.filter((activity) => activity.type !== 4)
-      ?.map((activity) => {
-        const types = [
-          "Playing",
-          "Streaming",
-          "Listening to",
-          "Watching",
-          "Custom",
-          "Competing",
-        ];
-        const state = activity.state ? `: (${activity.state})` : "";
-        return `${types[activity.type]} ${activity.name}${state}`;
-      }) || [];
-  return { customStatus, activities };
-}
-
-const MODERATION_PERMISSIONS = [
-  "ManageMessages",
-  "KickMembers",
-  "BanMembers",
-  "ManageRoles",
-] as const;
-
 /** What the member may do, and what the bot may do to them. */
 function describeStanding(member: GuildMember | null) {
   const administrator = member
     ? member.permissions.has("Administrator")
     : false;
-  const moderationPermissions = member
-    ? MODERATION_PERMISSIONS.filter((permission) =>
-        member.permissions.has(permission),
-      )
-    : [];
+  const moderationPermissions = moderationPermissionsOf(member);
   const kickable = member?.kickable || false;
   const manageable = member?.manageable || false;
   return { administrator, moderationPermissions, kickable, manageable };
