@@ -249,26 +249,13 @@ async function addGroup(
 }
 
 /**
- * Adds the author when the drawing is of them.
- *
- * The author is excluded from knownParticipants name matching, and
- * isn't in message.mentions when they only @mention the bot — so self-referential
- * requests would produce zero attached reference images without this block.
- *
- * Regex fast-path only (zero latency, no API cost). Cases the regex
- * can't cover — other languages, indirect refs, slang — are the
- * agent's call now: it passes the author's avatar URL explicitly via
- * generate_image's referenceImages parameter (the URL is in its
- * participant context / get_discord_user_profile).
- * When the message replies to a bot message that carries an image, the
- * replied-to image is the subject — skip self-reference detection so
- * "make me a bigger version" edits the generated image instead of
- * attaching the author's avatar. EXCEPTION: additive phrasings ("add
- * me to this", "put me in") want the author's likeness ADDED to that
- * image, so their avatar rides along as an extra reference — safe now
- * that references reach the image model labeled. @mention and
- * name-match attachment above are deliberately left untouched ("draw
- * me next to @Rodrigo" still resolves Rodrigo's avatar).
+ * Adds the author when the drawing is of them: name matching leaves them out
+ * and they don't mention themselves, so "draw me" would attach no picture.
+ * Only plain wordings are caught; for others the agent passes the avatar URL
+ * itself through generate_image's referenceImages.
+ * In reply to a picture of the bot's, that picture is the subject ("make me a
+ * bigger version"), so the author is added only when the words ask for them to
+ * be put in it ("add me to this").
  */
 function addAuthor(
   drawn: Set<string>,

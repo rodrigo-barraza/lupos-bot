@@ -138,18 +138,14 @@ async function askAgent(turn: PreparedTurn): Promise<AgentResponse | null> {
 }
 
 /**
- * Freeze this request for the channel's piggyback session: the exact
- * conversation as sent (minus the ephemeral respond-to tail) plus the
- * RAW agent text — the Discord-posted copy gets chunked/uploaded and
- * would re-serialize differently on rebuild, busting the prefix.
- * Follow-ups folded into this turn and answered by it are frozen
- * after the conversation and before the reply, as Discord shows them,
- * so the next trigger doesn't re-read them as unanswered news.
- * A message a fold quoted changed while the turn ran: the frozen
- * copy would be stale, so the next request rebaselines instead.
- * Verbatim code appended to the post after this point (a banner, a
- * diff) would be missing from the frozen copy: rebaseline instead.
- * So is what a turn that broke off had said.
+ * Freeze this request for the channel's next one: the conversation as sent
+ * (but for the respond-to tail) and the RAW agent text, since the posted copy
+ * is chunked and would re-serialize differently, busting the cached prefix.
+ * Follow-ups this turn answered are frozen before the reply, as Discord shows
+ * them, so the next trigger doesn't re-read them as unanswered.
+ * The next request starts afresh instead when the frozen copy would be untrue:
+ * a quoted message changed meanwhile, code is appended to the post after this
+ * point, or the turn broke off.
  */
 function freezeTurn(
   turn: PreparedTurn,
