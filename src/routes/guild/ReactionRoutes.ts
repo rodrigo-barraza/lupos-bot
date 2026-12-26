@@ -63,10 +63,11 @@ export const react = asyncHandler(async (req: Request, res: Response) => {
     }
 
     // The claim stands even when the reaction fails: each try asks Discord.
-    if (reactCooldown.tryClaim(guildId) === null) {
+    const now = Date.now();
+    if (reactCooldown.tryClaim(guildId, now) === null) {
       return res.status(429).json({
         error: "Rate limited",
-        retryAfterMs: reactCooldown.remainingMs(guildId),
+        retryAfterMs: reactCooldown.remainingMs(guildId, now),
       });
     }
 

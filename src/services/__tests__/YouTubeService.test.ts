@@ -341,12 +341,21 @@ describe("a notice Discord does not take", () => {
     connected();
   });
 
-  it("does not stop the song behind one that broke off", async () => {
+  it("does not skip the song behind one that broke off", async () => {
     const first = await request("first");
-    await request("last");
+    await request("second");
+    await request("third");
     first.channel.send.mockRejectedValueOnce(new Error("Missing Access"));
-    await listener("error")(new Error("stream closed"));
+    // The player reports the error, then goes idle.
+    await Promise.all([
+      listener("error")(new Error("stream closed")),
+      listener("idle")(),
+    ]);
+    await vi.advanceTimersByTimeAsync(0);
     expect(player().play).toHaveBeenCalledTimes(2);
+    expect(shown.at(-1)).toMatchObject({
+      embeds: [{ data: { description: "second" } }],
+    });
     connected();
   });
 
@@ -363,6 +372,67 @@ describe("a notice Discord does not take", () => {
       "Added to queue: **second** (1:00) - Position #1",
     );
     expect(shown).toHaveLength(1);
+    // It names the song that plays, not the one just asked for.
+    expect(shown[0]).toMatchObject({
+      embeds: [
+        {
+          data: {
+            title: "Now Playing",
+            description: "first",
+            url: "https://youtu.be/first",
+          },
+        },
+      ],
+    });
+  });
+
+  it("leaves a newer panel running when it comes too late", async () => {
+    const message = fakeMessage("");
+    let refuse = (_error: Error) => {};
+    message.channel.send.mockReturnValueOnce(
+      new Promise((_resolve, reject) => (refuse = reject)),
+    );
+    const opening = request("first", message);
+    await vi.advanceTimersByTimeAsync(0);
+    await request("second");
+    refuse(new Error("Missing Access"));
+    await opening;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(shown).toHaveLength(1);
+    expect(shown[0].edit).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves a newer panel running when it was taken late", async () => {
+    const message = fakeMessage("");
+    const late = { embeds: [{ data: {} }], edit: vi.fn(async () => {}) };
+    let take = (_panel: typeof late) => {};
+    message.channel.send.mockReturnValueOnce(
+      new Promise((resolve) => (take = resolve as never)),
+    );
+    const opening = request("first", message);
+    await vi.advanceTimersByTimeAsync(0);
+    await request("second");
+    take(late);
+    await opening;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(late.edit).not.toHaveBeenCalled();
+    expect(shown[0].edit).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts nothing when the jukebox was stopped meanwhile", async () => {
+    const message = fakeMessage("");
+    const late = { embeds: [{ data: {} }], edit: vi.fn(async () => {}) };
+    let take = (_panel: typeof late) => {};
+    message.channel.send.mockReturnValueOnce(
+      new Promise((resolve) => (take = resolve as never)),
+    );
+    const opening = request("first", message);
+    await vi.advanceTimersByTimeAsync(0);
+    await YouTubeService.buttonStop();
+    take(late);
+    await opening;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(late.edit).not.toHaveBeenCalled();
   });
 });
 

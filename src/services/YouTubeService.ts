@@ -33,6 +33,10 @@ let isQueueProcessing = false;
 let currentVideo: YouTubeVideo | null = null; // Track the currently playing video
 let nowPlayingMessage: Message | null = null; // Add this to track the now playing message
 let updateInterval: ReturnType<typeof setInterval> | null = null; // Add this to track the update interval
+// Panels are numbered as they are asked for: one that Discord delivers after
+// its song ended, or after a newer one, is not the panel to keep up to date.
+let panelsAsked = 0;
+let panelShown = 0;
 let volumeLevel = 5;
 let currentMessage: Message | null = null; // Track the current message being processed
 
@@ -125,34 +129,27 @@ class YouTubeService {
       player.removeAllListeners();
 
       // Add error handler
-      player.on("error", async (error: AudioPlayerError) => {
+      // The player goes idle right after it, which plays the next song.
+      player.on("error", (error: AudioPlayerError) => {
         console.error("Player error:", error);
-        await tryToPost(
+        void tryToPost(
           (message.channel as TextChannel).send(
             "An error occurred while streaming the song, now skipping to the next song...",
           ),
         );
-        YouTubeService.stopUpdateInterval();
-        await YouTubeService.processQueue(client, message);
       });
 
       player.on(AudioPlayerStatus.Idle, async () => {
-        YouTubeService.stopUpdateInterval();
+        YouTubeService.closePanel();
         await YouTubeService.processQueue(client, message);
       });
 
       player.play(resource);
 
-      const embed = createEmbed(video, queueMessage, {
-        player,
-        queue,
-        volumeLevel,
-      });
-
-      nowPlayingMessage = await tryToPost(
-        (message.channel as TextChannel).send({ embeds: [embed] }),
+      await YouTubeService.showPanel(
+        message.channel as TextChannel,
+        YouTubeService.openingEmbed(video, queueMessage),
       );
-      if (nowPlayingMessage) YouTubeService.startUpdateInterval();
     } catch (error: unknown) {
       console.error("Error processing queue:", error);
       void tryToPost(
@@ -216,7 +213,7 @@ class YouTubeService {
         );
 
         // grab existing message embed and resend it with updated fields
-        const existingEmbedData = nowPlayingMessage?.embeds[0].data;
+        const existingEmbedData = YouTubeService.currentEmbed();
         const updatedEmbed: APIEmbed = {
           ...existingEmbedData,
           fields: [
@@ -244,18 +241,10 @@ class YouTubeService {
         message.reply(
           `Added to queue: **${video.title}** (${video.durationRaw}) - Position #${queue.length}`,
         );
-        nowPlayingMessage = await (message.channel as TextChannel).send({
-          embeds: [updatedEmbed],
-        });
-
-        // stop the update interval if it's running
-        if (updateInterval) {
-          clearInterval(updateInterval);
-          updateInterval = null;
-        }
-
-        // start a new update interval
-        YouTubeService.startUpdateInterval();
+        await YouTubeService.showPanel(
+          message.channel as TextChannel,
+          updatedEmbed,
+        );
       }
 
       if (!isQueueProcessing) {
@@ -302,15 +291,45 @@ class YouTubeService {
     return startRecording(client, message, connection!.receiver);
   }
 
+  /** What a song's panel says when it opens. */
+  static openingEmbed(video: YouTubeVideo, requestedIn: Message): APIEmbed {
+    return createEmbed(video, requestedIn, { player, queue, volumeLevel });
+  }
+
+  /** What the panel says now, or would say when there is none. */
+  static currentEmbed(): APIEmbed {
+    return (
+      nowPlayingMessage?.embeds[0].data ??
+      YouTubeService.openingEmbed(currentVideo!, currentMessage!)
+    );
+  }
+
+  /** Post a panel for the song that plays, and keep it up to date. */
+  static async showPanel(channel: TextChannel, embed: APIEmbed) {
+    const asked = ++panelsAsked;
+    const posted = await tryToPost(channel.send({ embeds: [embed] }));
+    if (!posted || asked <= panelShown) return;
+    panelShown = asked;
+    nowPlayingMessage = posted;
+    YouTubeService.startUpdateInterval();
+  }
+
+  /** The song is over: its panel stands still, and so does one on its way. */
+  static closePanel() {
+    panelShown = panelsAsked;
+    YouTubeService.stopUpdateInterval();
+  }
+
   static startUpdateInterval() {
     if (updateInterval) {
       clearInterval(updateInterval);
       updateInterval = null;
     }
 
+    const panel = nowPlayingMessage!;
     updateInterval = setInterval(() => {
       const view = { queue, volumeLevel };
-      const updatedEmbed = updateEmbed(nowPlayingMessage!.embeds[0].data, {
+      const updatedEmbed = updateEmbed(panel.embeds[0].data, {
         ...view,
         currentVideo: currentVideo!,
         currentMessage,
@@ -318,11 +337,11 @@ class YouTubeService {
       });
       const components = buildControls(player!.state.status, view);
 
-      nowPlayingMessage!
+      panel
         .edit({ embeds: [updatedEmbed], components })
         .catch((error: Error) => {
           console.error("Failed to update embed:", error);
-          YouTubeService.stopUpdateInterval();
+          if (nowPlayingMessage === panel) YouTubeService.stopUpdateInterval();
         });
     }, 1000);
   }
@@ -345,7 +364,7 @@ class YouTubeService {
       connection.destroy();
       connection = null;
     }
-    YouTubeService.stopUpdateInterval();
+    YouTubeService.closePanel();
     player = null;
     queue = [];
     isQueueProcessing = false;
@@ -411,7 +430,7 @@ class YouTubeService {
       message.reply(`Volume set to ${volumeLevel}%`);
 
       // Create a completely new embed object
-      const existingEmbedData = nowPlayingMessage?.embeds[0].data;
+      const existingEmbedData = YouTubeService.currentEmbed();
       const updatedEmbed: APIEmbed = {
         ...existingEmbedData,
         fields: [
@@ -446,18 +465,10 @@ class YouTubeService {
         });
       }
 
-      nowPlayingMessage = await (message.channel as TextChannel).send({
-        embeds: [updatedEmbed],
-      });
-
-      // stop the update interval if it's running
-      if (updateInterval) {
-        clearInterval(updateInterval);
-        updateInterval = null;
-      }
-
-      // start a new update interval
-      YouTubeService.startUpdateInterval();
+      await YouTubeService.showPanel(
+        message.channel as TextChannel,
+        updatedEmbed,
+      );
     } else {
       message.reply("Cannot adjust volume at this time.");
     }
@@ -480,7 +491,7 @@ class YouTubeService {
       connection.destroy();
       connection = null;
     }
-    YouTubeService.stopUpdateInterval();
+    YouTubeService.closePanel();
     player = null;
     queue = [];
     isQueueProcessing = false;
