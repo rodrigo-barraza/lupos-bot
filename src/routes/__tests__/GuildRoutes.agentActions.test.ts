@@ -241,6 +241,31 @@ describe("POST /guild/react", () => {
     expect(message.react).toHaveBeenCalledWith("👍");
   });
 
+  it("takes one reaction each two seconds, and says how long is left", async () => {
+    const at = Date.now() + 5_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(at);
+    vi.spyOn(DiscordUtilityService, "syncReactionsToMongo").mockResolvedValue(
+      undefined,
+    );
+    reactScene();
+    const react = () =>
+      call("POST", "/guild/react", {
+        guildId: GUILD_ID,
+        channelId: CHANNEL_ID,
+        messageId: MESSAGE_ID,
+        emoji: "👍",
+        requesterUserId: REQUESTER_ID,
+      });
+    expect((await react()).status).toBe(200);
+    clock.mockReturnValue(at + 500);
+    expect(await react()).toEqual({
+      status: 429,
+      body: { error: "Rate limited", retryAfterMs: 1500 },
+    });
+    clock.mockReturnValue(at + 2000);
+    expect((await react()).status).toBe(200);
+  });
+
   it("leaves the archive's copy to the write that outlasts a stall", async () => {
     // Past the endpoint's two seconds between reactions.
     vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10_000);
