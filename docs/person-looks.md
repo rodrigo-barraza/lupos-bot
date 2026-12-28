@@ -43,6 +43,7 @@ drifts through nightly rewriting.
 ## Telling him
 
 `change_discord_look(userId, part, look, effect)`, one part a call, all the extras together. An empty look removes what is there.
+Face is all of the head but its hair (ears, beard, horns); clothes take in hats.
 Anyone may set anyone's look, at once.
 
 - Only from a message addressed to him: not ambient turns, scheduled turns, right-click asks or quoted text.
@@ -68,7 +69,7 @@ taken out.
 
 - **Avatar.** Attached to drawings as today, now also for the replied-to person when they are the one drawn, and
   described through the existing `AvatarCaptions` cache when first needed. Where the body is replaced, it lends colours
-  and accessories.
+  and accessories: as a picture when they are drawn alone, in words beside anyone else.
 - **Photo.** Kept only when its subject gives it: right-click their own message, Apps, "Lupos: This Is Me". The first
   still image, checked before it is stored, deleted with the record or with that message. He never guesses that a
   posted picture is someone, and never compares faces.
@@ -103,7 +104,8 @@ clean-up runs every night, switch or no switch, and takes out members who left t
 - The image model takes 14 references. What is attached already stays, bound to its owner by the member id in an
   avatar's address, else by a name only one of them has. A photo takes the place of its owner's avatar; whoever has no
   picture attached gets one while places are left, before any emoji; the rest are described by their avatar in words (a
-  second request, `inWords`).
+  second request, `inWords`). So is somebody whose body is replaced when others are drawn too: given the picture, the
+  image model put that face on one of the others.
 - Each drawing keeps the ids of its cast, found again by its message or by the exact file posted anew. In an edit,
   those people stay as drawn, also when it asks for nobody, and only new ones get a cast line.
   `ImageRules` win over looks.
