@@ -3,6 +3,7 @@
 
 import {
   askAboutLooks,
+  CHANNEL_ID,
   GUILD_ID,
   keepLook,
   lookOf,
@@ -23,16 +24,26 @@ vi.mock("#root/utilities/GuardedFetch.ts", () => ({
 const { giveLuposMyPicture } =
   await import("#root/commands/context/thisIsMe.ts");
 
-const give = (by: string, contentType = "image/png") =>
+const attached = (contentType: string, name = "me") => ({
+  url: `https://cdn.test/${name}`,
+  contentType,
+});
+
+const give = (
+  by: string,
+  contentType = "image/png",
+  attachments = [attached(contentType)],
+) =>
   giveLuposMyPicture({
     guildId: GUILD_ID,
     user: { id: by },
     targetMessage: {
       id: "55",
+      channelId: CHANNEL_ID,
       author: { id: VESPER },
-      attachments: new Collection([
-        ["0", { url: "https://cdn.test/me.png", contentType }],
-      ]),
+      attachments: new Collection(
+        attachments.map((attachment, index) => [String(index), attachment]),
+      ),
     },
   } as never);
 
@@ -59,7 +70,7 @@ describe("giving him a picture", () => {
       height: 384,
     });
     expect((await sharp(bytes).metadata()).exif).toBeUndefined();
-    expect(photo).toMatchObject({ messageId: "55" });
+    expect(photo).toMatchObject({ messageId: "55", channelId: CHANNEL_ID });
   });
 
   it("refuses somebody else's, a moving one, and one the check won't pass", async () => {
@@ -70,6 +81,30 @@ describe("giving him a picture", () => {
     askAboutLooks.mockRejectedValue(new Error("timeout"));
     expect(await give(VESPER)).toContain("couldn't check");
     expect(lookOf(VESPER)).toBeUndefined();
+  });
+
+  it("passes over a WebP that moves for the still one beside it", async () => {
+    const frame = (background: string) =>
+      sharp({ create: { width: 8, height: 8, channels: 3, background } })
+        .png()
+        .toBuffer();
+    const moving = await sharp(
+      [await frame("#ff0000"), await frame("#0000ff")],
+      { join: { animated: true } },
+    )
+      .webp()
+      .toBuffer();
+    const still = guardedFetch.getMockImplementation()!;
+    guardedFetch.mockImplementation(async (url: string) =>
+      url.endsWith("moving") ? new Response(new Uint8Array(moving)) : still(),
+    );
+    const webp = attached("image/webp", "moving");
+    expect(await give(VESPER, "", [webp])).toContain("no still picture");
+    expect(await give(VESPER, "", [webp, attached("image/png")])).toContain(
+      "will draw you",
+    );
+    const bytes = Buffer.from(lookOf(VESPER)!.photo!.data, "base64");
+    expect((await sharp(bytes).metadata()).width).toBe(768);
   });
 
   it("keeps nothing for somebody who switched looks off", async () => {

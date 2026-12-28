@@ -108,6 +108,7 @@ const { processMessage } = await import("../discord/IncomingMessages.ts");
 const { default: DiscordState } = await import("../discord/DiscordState.ts");
 const { default: ChannelSessionCache } =
   await import("../discord/ChannelSessionCache.ts");
+const { noteLookAttempt } = await import("../looks/LookTurns.ts");
 const { FAILURE_LINE } = await import("../discord/ReplyQueue.ts");
 
 const CHANNEL_ID = "6";
@@ -406,6 +407,7 @@ describe("a reply that is posted", () => {
       localMongo,
       picture,
       ["8"],
+      image,
     );
     expect(noticeLooks).toHaveBeenCalledOnce();
     expect(tracker.finishSuccess).toHaveBeenCalledOnce();
@@ -440,11 +442,40 @@ describe("the line about a look", () => {
     expect(message.reply).toHaveBeenCalledExactlyOnceWith(small);
   });
 
+  it("comes when he passed, and in parts when it is long", async () => {
+    conversation.generate.mockResolvedValue(
+      reply({ generatedText: null, passed: true }),
+    );
+    lookReceiptFor.mockResolvedValue(
+      Array.from({ length: 10 }, () => `-# ${"a".repeat(390)}`).join("\n"),
+    );
+    const message = await answer();
+    const parts = (
+      message.reply.mock.calls as unknown as [{ content: string }][]
+    ).map(([{ content }]) => content);
+    expect(parts.length).toBeGreaterThan(1);
+    expect(parts.every(({ length }) => length <= 2000)).toBe(true);
+    expect(parts.join("\n").match(/^-# a{390}$/gm)).toHaveLength(10);
+  });
+
   it("still comes when the turn broke off with nothing to say", async () => {
     conversation.generate.mockResolvedValue(reply({ generatedText: null }));
     const message = await answer();
     expect(message.reply).toHaveBeenCalledTimes(2);
     expect(message.reply).toHaveBeenLastCalledWith(small);
+  });
+});
+
+describe("a look", () => {
+  it("may change while its turn is answered, and not after", async () => {
+    const message = fakeMessage();
+    conversation.generate.mockImplementation(async () => {
+      expect(noteLookAttempt(message.id)).toBe(true);
+      throw new Error("the model is down");
+    });
+    await answer(message);
+    expect(conversation.generate).toHaveBeenCalledOnce();
+    expect(noteLookAttempt(message.id)).toBe(false);
   });
 });
 

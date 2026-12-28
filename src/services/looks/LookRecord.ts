@@ -46,6 +46,7 @@ export interface LookPhoto {
   data: string;
   mimeType: string;
   messageId: string;
+  channelId: string;
   givenAt: Date;
 }
 
@@ -64,6 +65,8 @@ export interface PersonLook {
   /** Only the subject may change it. */
   locked: boolean;
   off: LookOff | null;
+  /** When it was last erased: nothing said before counts any more. */
+  erasedAt: Date | null;
 }
 
 export const LOOK_LIMITS = {
@@ -72,6 +75,8 @@ export const LOOK_LIMITS = {
   blocked: 20,
   /** Messages one person may change looks with, in a day. */
   changingMessagesPerDay: 5,
+  /** Changes one message may make. */
+  changesPerMessage: 10,
   /** Traits of his own invention a person carries at once. */
   inventions: 2,
   /** How long a trait nobody told him is drawn after it was last seen… */
@@ -94,6 +99,7 @@ export function emptyLook(guildId: string, userId: string): PersonLook {
     photo: null,
     locked: false,
     off: null,
+    erasedAt: null,
   };
 }
 
@@ -104,7 +110,8 @@ export function isBlankLook(look: PersonLook): boolean {
     !look.blocked.length &&
     !look.photo &&
     !look.locked &&
-    !look.off
+    !look.off &&
+    !look.erasedAt
   );
 }
 
@@ -128,7 +135,7 @@ export function liveTraits(look: PersonLook, now = Date.now()): LookTrait[] {
     .sort((a, b) => LOOK_PARTS.indexOf(a.part) - LOOK_PARTS.indexOf(b.part));
 }
 
-const sameWords = (one: string, other: string) =>
+export const sameWords = (one: string, other: string) =>
   one.trim().toLowerCase() === other.trim().toLowerCase();
 
 /** Who is asking for a change, as far as the rules care. */
@@ -156,10 +163,30 @@ export function assertMayChange(
   }
 }
 
+/** What a change was worked out on, before it was checked and written. */
+export interface LookBasis {
+  blocked: string[];
+  since: Date;
+}
+
+/** Refuses a change whose check an erasure or a strike has since overtaken. */
+export function assertStillHolds(
+  { blocked, erasedAt }: PersonLook,
+  basis: LookBasis,
+): void {
+  if (erasedAt && erasedAt > basis.since) {
+    throw new ActionError(409, "their look was erased meanwhile");
+  }
+  if (blocked.some((idea) => !basis.blocked.includes(idea))) {
+    throw new ActionError(409, "they struck something meanwhile");
+  }
+}
+
 /**
  * The look with this part told anew: a part has one trait, the extras up to
  * three. What the subject set of the extras stays when someone else tells
- * them, and counts toward the three. No traits takes the part away.
+ * them, and counts toward the three; one told again is not kept twice. No
+ * traits takes the part away.
  */
 export function withPart(
   look: PersonLook,
@@ -170,9 +197,13 @@ export function withPart(
   const stays = (trait: LookTrait) =>
     trait.part !== part || (!isSubject && trait.held);
   const kept = look.traits.filter(stays);
+  const anew = told.filter(
+    ({ text }) =>
+      !kept.some((trait) => trait.part === part && sameWords(trait.text, text)),
+  );
   const room =
     LOOK_LIMITS.extras - kept.filter((trait) => trait.part === part).length;
-  if (part === "extras" && told.length > room) {
+  if (part === "extras" && anew.length > room) {
     throw new ActionError(
       400,
       room > 0
@@ -180,7 +211,7 @@ export function withPart(
         : "they set all their own extras",
     );
   }
-  return { ...look, traits: [...kept, ...told] };
+  return { ...look, traits: [...kept, ...anew] };
 }
 
 /** Whether changing this part would take anything away. */
@@ -204,7 +235,10 @@ export function traitNamed(look: PersonLook, words: string): LookTrait {
     : look.traits.filter((trait) =>
         trait.text.toLowerCase().includes(words.trim().toLowerCase()),
       );
-  if (close.length === 1) return close[0];
+  const [first] = close;
+  if (first && close.every(({ text }) => sameWords(text, first.text))) {
+    return first;
+  }
   throw new ActionError(
     close.length ? 409 : 404,
     close.length
@@ -218,17 +252,18 @@ export function withoutStruck(look: PersonLook, struck: LookTrait): PersonLook {
   const others = look.blocked.filter((idea) => !sameWords(idea, struck.text));
   return {
     ...look,
-    traits: look.traits.filter((trait) => trait !== struck),
+    traits: look.traits.filter(({ text }) => !sameWords(text, struck.text)),
     blocked: [...others, struck.text].slice(-LOOK_LIMITS.blocked),
   };
 }
 
-/** Nothing kept but the switch, and, when kept off, why. */
+/** Nothing kept but when that was and, when kept off, why. */
 export function erased(look: PersonLook, off: LookOff | null): PersonLook {
   return {
     ...emptyLook(look.guildId, look.userId),
     revision: look.revision,
     off,
+    erasedAt: new Date(),
   };
 }
 
@@ -252,8 +287,9 @@ export function mayDevelop(
 }
 
 /**
- * The look with one trait of his own. A new extra takes the place of his
- * oldest when all three are taken; null when none of them is his.
+ * The look with one trait of his own. An extra that is there already stays
+ * as it is, and a new one takes the place of his oldest when all three are
+ * taken; null when none of them is his.
  */
 export function withOwnTrait(
   look: PersonLook,
@@ -264,6 +300,7 @@ export function withOwnTrait(
     return { ...look, traits: [...others, trait] };
   }
   const extras = look.traits.filter((other) => other.part === "extras");
+  if (extras.some(({ text }) => sameWords(text, trait.text))) return look;
   if (extras.length < LOOK_LIMITS.extras) {
     return { ...look, traits: [...look.traits, trait] };
   }

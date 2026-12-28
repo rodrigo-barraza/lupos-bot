@@ -13,6 +13,7 @@ import {
   NOW,
   say,
   server,
+  startTurn,
   trait,
   VESPER,
   YAMZ,
@@ -22,6 +23,7 @@ import type { PersonLook } from "#root/services/looks/LookRecord.ts";
 
 const { changeLook, manageLook } = await import("../LookChanges.ts");
 const { lookReceiptFor } = await import("../LookReceipt.ts");
+const { withdrawMessages } = await import("../LookUpkeep.ts");
 const { lookLine } = await import("../LookWords.ts");
 
 const log = {
@@ -36,10 +38,17 @@ const tell = (
   what: Record<string, unknown>,
   number = 1,
   { client } = server(),
-) => changeLook(client, askedBy(by, what, number));
+) => {
+  startTurn(by, number);
+  return changeLook(client, askedBy(by, what, number));
+};
 
-const manage = (by: string, what: Record<string, unknown>, number = 1) =>
-  manageLook(server().client, askedBy(by, what, number));
+const manage = (by: string, what: Record<string, unknown>, number = 1) => {
+  startTurn(by, number);
+  return manageLook(server().client, askedBy(by, what, number));
+};
+
+const texts = () => lookOf(VESPER)?.traits.map(({ text }) => text) ?? [];
 
 const lineFor = (by: string, number = 1) => lookReceiptFor(say(by, number));
 
@@ -115,6 +124,48 @@ describe("telling him", () => {
     vi.setSystemTime(NOW + DAY + 1000);
     await expect(tell(YAMZ, log, 7)).resolves.toBeDefined();
   });
+
+  it("counts nothing it refused toward either limit", async () => {
+    askAboutLooks.mockResolvedValue({ problem: "mockery" });
+    for (let number = 1; number <= 8; number++) {
+      await expect(tell(YAMZ, log, number)).rejects.toThrow("mocks");
+    }
+    for (let times = 0; times < 11; times++) {
+      await expect(tell(YAMZ, log)).rejects.toThrow("mocks");
+    }
+    askAboutLooks.mockResolvedValue({ problem: "none" });
+    for (let times = 0; times < 10; times++) await tell(YAMZ, log);
+    await expect(tell(YAMZ, log)).rejects.toThrow("10 changes a message");
+  });
+
+  it("takes an extra told twice for one, and strikes it whole", async () => {
+    await tell(VESPER, { userId: VESPER, part: "extras", look: "a hat" });
+    await tell(YAMZ, { userId: VESPER, part: "extras", look: "A Hat; a cat" });
+    expect(texts()).toEqual(["a hat", "a cat"]);
+    keepLook(MARIN, {
+      traits: [
+        trait({ part: "extras", text: "a hat", held: true }),
+        trait({ part: "extras", text: "A hat" }),
+      ],
+    });
+    await manage(MARIN, { userId: MARIN, action: "strike", trait: "a hat" });
+    expect(lookOf(MARIN)).toMatchObject({ traits: [], blocked: ["a hat"] });
+  });
+
+  it("belongs to the follow-up it was told in", async () => {
+    startTurn(YAMZ, 1, "lupos, hi", [
+      { id: "71", content: "vesper is a wooden log" },
+      { id: "72", content: "thanks" },
+    ]);
+    await changeLook(server().client, askedBy(YAMZ, log));
+    expect(lookOf(VESPER)?.traits[0].sources).toMatchObject([
+      { messageId: "71" },
+    ]);
+    await withdrawMessages(["72", say(YAMZ, 1)]);
+    expect(texts()).toEqual(["a wooden log"]);
+    await withdrawMessages(["71"]);
+    expect(texts()).toEqual([]);
+  });
 });
 
 describe("what he refuses", () => {
@@ -147,6 +198,52 @@ describe("what he refuses", () => {
     await refused(tell(YAMZ, log), "couldn't check it");
     askAboutLooks.mockRejectedValue(new Error("timeout"));
     await refused(tell(YAMZ, log), "couldn't check it");
+    expect(JSON.stringify(kept("PersonLookChanges").documents)).not.toMatch(
+      /slurword|wooden log/,
+    );
+  });
+
+  it("is a look whose check left out the struck ideas", async () => {
+    keepLook(VESPER, { blocked: ["a goblin"] });
+    await expect(tell(YAMZ, log)).rejects.toThrow("couldn't check it");
+    askAboutLooks.mockResolvedValue({ problem: "none", repeats: null });
+    await expect(tell(YAMZ, { ...log, look: "A Goblin" }, 2)).rejects.toThrow(
+      "they struck that idea",
+    );
+    await expect(tell(YAMZ, log, 3)).resolves.toBeDefined();
+  });
+
+  it("is a change that comes after his answer", async () => {
+    await expect(tell(YAMZ, log)).resolves.toBeDefined();
+    await lineFor(YAMZ);
+    await expect(
+      changeLook(
+        server().client,
+        askedBy(YAMZ, { ...log, look: "a wet sock" }),
+      ),
+    ).rejects.toThrow("after his answer");
+    expect(texts()).toEqual(["a wooden log"]);
+  });
+
+  it("is a change an erasure or a strike overtook", async () => {
+    keepLook(VESPER, { traits: [trait({ part: "body", text: "a sock" })] });
+    for (const [action, reason] of [
+      ["strike", "struck something meanwhile"],
+      ["clear", "erased meanwhile"],
+    ]) {
+      let checked = (_answer: unknown) => {};
+      askAboutLooks.mockReturnValueOnce(
+        new Promise((resolve) => (checked = resolve)),
+      );
+      const telling = expect(tell(YAMZ, log)).rejects.toThrow(reason);
+      await vi.waitFor(() => expect(askAboutLooks).toHaveBeenCalled());
+      vi.setSystemTime(Date.now() + 1000);
+      await manage(VESPER, { userId: VESPER, action, trait: "a sock" });
+      checked({ problem: "none", repeats: null });
+      await telling;
+      askAboutLooks.mockClear();
+      expect(texts()).toEqual([]);
+    }
   });
 
   it("is a look that is locked, or switched off", async () => {
@@ -217,6 +314,7 @@ describe("asking what he keeps", () => {
         data: "aGk=",
         mimeType: "image/jpeg",
         messageId: "1",
+        channelId: "6",
         givenAt: new Date(NOW),
       },
     });

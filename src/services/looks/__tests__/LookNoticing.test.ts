@@ -16,9 +16,17 @@ import {
   YAMZ,
 } from "./support/lookScene.ts";
 
-import { Collection, type Message } from "discord.js";
+import {
+  Collection,
+  GatewayIntentBits,
+  IntentsBitField,
+  type Message,
+} from "discord.js";
 
-const settings = vi.hoisted(() => ({ guildIds: [] as string[] }));
+const settings = vi.hoisted(() => ({
+  guildIds: [] as string[],
+  intents: [] as number[],
+}));
 vi.mock("#root/services/BotSettingsService.ts", () => ({
   default: { get: () => settings.guildIds },
 }));
@@ -37,6 +45,9 @@ const said = (userId: string, words: string, extra: object = {}) =>
     id: String(nextId++),
     guildId: GUILD_ID,
     channelId: CHANNEL_ID,
+    client: {
+      options: { intents: new IntentsBitField(settings.intents) },
+    },
     author: { id: userId, username: names[userId], bot: false },
     member: { displayName: names[userId] },
     cleanContent: words,
@@ -55,6 +66,7 @@ const remarks = () => kept("PersonLookObservations").documents;
 
 beforeEach(() => {
   settings.guildIds = [GUILD_ID];
+  settings.intents = [GatewayIntentBits.MessageContent];
   forgetWhatWasRead();
 });
 
@@ -79,6 +91,8 @@ describe("noticing", () => {
       [said(YAMZ, "vesper is a log")],
       server({ isPublic: false }).channel,
     );
+    settings.intents = [GatewayIntentBits.GuildMessages];
+    await read([said(YAMZ, "vesper is a log")]);
     expect(askAboutLooks).not.toHaveBeenCalled();
   });
 
@@ -87,6 +101,29 @@ describe("noticing", () => {
     await read([message]);
     await read([message]);
     expect(askAboutLooks).toHaveBeenCalledTimes(1);
+    // Read again only for company: what it says is not noted anew.
+    askAboutLooks.mockResolvedValue({
+      remarks: [{ message: 1, about: YAMZ, remark: "a log" }],
+    });
+    await read([message, said(YAMZ, "lol")]);
+    expect(remarks()).toEqual([]);
+  });
+
+  it("notes nothing that was said before their look was erased", async () => {
+    keepLook(VESPER, { erasedAt: new Date(NOW - 30_000) });
+    askAboutLooks.mockResolvedValue({
+      remarks: [
+        { message: 1, about: VESPER, remark: "a log" },
+        { message: 2, about: VESPER, remark: "a fox" },
+      ],
+    });
+    await read([
+      said(YAMZ, "vesper is a log"),
+      said(VESPER, "a fox, please", { createdTimestamp: NOW }),
+    ]);
+    expect(remarks()).toMatchObject([
+      { remark: "a fox", saidAt: new Date(NOW) },
+    ]);
   });
 
   it("drops remarks on people or messages it wasn't given, and slurs", async () => {

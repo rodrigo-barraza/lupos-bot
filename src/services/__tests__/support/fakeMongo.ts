@@ -53,7 +53,11 @@ function matchesCondition(value: unknown, condition: unknown): boolean {
       case "$ne":
         return !isEqual(value, operand);
       case "$in":
-        return (operand as unknown[]).some((item) => isEqual(value, item));
+        return [value]
+          .flat()
+          .some((one) =>
+            (operand as unknown[]).some((item) => isEqual(one, item)),
+          );
       case "$nin":
         return !(operand as unknown[]).some((item) => isEqual(value, item));
       case "$not":
@@ -68,17 +72,16 @@ function matchesCondition(value: unknown, condition: unknown): boolean {
   });
 }
 
-/** `author.id` → document.author.id */
+/** `author.id` → document.author.id; through a list, each item's value. */
 function valueAt(document: Document, path: string): unknown {
-  return path
-    .split(".")
-    .reduce<unknown>(
-      (value, key) =>
-        value && typeof value === "object"
-          ? (value as Document)[key]
-          : undefined,
-      document,
-    );
+  return path.split(".").reduce<unknown>((value, key) => {
+    if (Array.isArray(value)) {
+      return value.flatMap((item) => valueAt(item as Document, key));
+    }
+    return value && typeof value === "object"
+      ? (value as Document)[key]
+      : undefined;
+  }, document);
 }
 
 /** The value of an aggregation expression: "$path"s, literals, $and, $in and $not. */

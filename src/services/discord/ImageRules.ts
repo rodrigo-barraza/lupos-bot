@@ -145,26 +145,31 @@ export async function rulesForMessages(
   return ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : []));
 }
 
-/** The records of pictures whose exact file was uploaded again. */
-export async function rulesForUploads(
-  mongo: MongoClient | null | undefined,
+/** The fingerprints of the pictures uploaded with a message. */
+export async function uploadHashesOf(
   message: Message,
   fetchBytes: (url: string) => Promise<Buffer | null> = fetchUploadBytes,
-): Promise<ImageRulesRecord[]> {
-  if (!mongo) return [];
+): Promise<string[]> {
   const uploads = [...(message.attachments?.values() ?? [])]
     .filter((attachment) => attachment.contentType?.startsWith("image/"))
     .filter(
       (attachment) => !attachment.size || attachment.size <= MAX_UPLOAD_BYTES,
     )
     .slice(0, MAX_UPLOADS_HASHED);
-  if (uploads.length === 0) return [];
   const hashes: string[] = [];
   for (const upload of uploads) {
     const bytes = await fetchBytes(upload.url);
     if (bytes) hashes.push(sha256Of(bytes));
   }
-  if (hashes.length === 0) return [];
+  return hashes;
+}
+
+/** The records of pictures whose exact file was uploaded again. */
+export async function rulesForUploads(
+  mongo: MongoClient | null | undefined,
+  hashes: string[],
+): Promise<ImageRulesRecord[]> {
+  if (!mongo || hashes.length === 0) return [];
   return collection(mongo)
     .find({ sha256: { $in: hashes } })
     .toArray();

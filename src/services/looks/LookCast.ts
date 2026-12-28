@@ -42,6 +42,8 @@ export interface CastMember {
   /** Their picture lends only colours and accessories. */
   bodyReplaced: boolean;
   picture: CastPicture | null;
+  /** Theirs even where a photo goes before it. */
+  avatarUrl: string | null;
 }
 
 /** The server's members among these ids, in their order; no bots. */
@@ -74,6 +76,7 @@ export async function castOf(
         look: lookLine(look),
         bodyReplaced: replacesBody(look),
         picture,
+        avatarUrl: avatarUrl ?? null,
       };
     });
 }
@@ -94,11 +97,11 @@ export function castBlock(cast: CastMember[]): string | null {
 }
 
 /** An avatar in words, for somebody whose picture has no place left. */
-async function appearanceOf({ picture }: CastMember): Promise<string | null> {
+async function appearanceOf({ avatarUrl }: CastMember): Promise<string | null> {
   const mongo = MongoService.getClient("local");
-  if (picture?.kind !== "avatar" || !mongo) return null;
+  if (!avatarUrl || !mongo) return null;
   const { images } = await AIService.captionImages(
-    [picture.url],
+    [avatarUrl],
     mongo,
     "AVATAR",
   );
@@ -124,12 +127,13 @@ export async function resolveCast(
   return {
     cast: await Promise.all(
       cast.map(async (person) => {
+        const { avatarUrl: _avatarUrl, ...known } = person;
         if (person.picture && placesLeft > 0) {
           placesLeft -= 1;
-          return { ...person };
+          return known;
         }
         return {
-          ...person,
+          ...known,
           picture: null,
           appearance: await appearanceOf(person),
         };

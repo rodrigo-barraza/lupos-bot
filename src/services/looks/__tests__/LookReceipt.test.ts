@@ -1,7 +1,15 @@
 // The line under a reply: read from what was written down, so that it is
 // right however the turn ended, and only the code can write one.
 
-import { GUILD_ID, kept, lookOf, NOW, VESPER } from "./support/lookScene.ts";
+import {
+  GUILD_ID,
+  kept,
+  lookOf,
+  NOW,
+  say,
+  startTurn,
+  VESPER,
+} from "./support/lookScene.ts";
 
 import type { LookChange } from "#root/services/looks/LookStore.ts";
 
@@ -15,7 +23,7 @@ const attempt = {
   userId: VESPER,
   subjectName: "Vesper",
   requesterUserId: VESPER,
-  sourceMessageId: "42",
+  sourceMessageId: say(VESPER, 1),
   channelId: "6",
   action: "tell",
   part: "body" as const,
@@ -30,13 +38,67 @@ const change = (overrides: Partial<LookChange>): LookChange => ({
   ...overrides,
 });
 
+const SOURCE = attempt.sourceMessageId;
+
+beforeEach(() => startTurn(VESPER));
+
 describe("the receipt", () => {
-  it("is silent when nothing was asked, or it can't be read", async () => {
-    expect(await lookReceiptFor("41")).toBeNull();
-    kept("PersonLookChanges").find = () => {
-      throw new Error("no database");
+  it("is silent when nothing was asked, and says so when it can't be read", async () => {
+    const breakDown = () => {
+      kept("PersonLookChanges").find = () => {
+        throw new Error("no database");
+      };
     };
-    expect(await lookReceiptFor("42")).toBeNull();
+    expect(await lookReceiptFor("41")).toBeNull();
+    breakDown();
+    expect(await lookReceiptFor(SOURCE)).toBeNull();
+    startTurn(VESPER);
+    await recordAttempt(attempt, async () => async () => {});
+    expect(await lookReceiptFor(SOURCE)).toBe(
+      "-# look not confirmed: ask Lupos to show it",
+    );
+  });
+
+  it("never says kept of a look still being written", async () => {
+    let fail = (_error: Error) => {};
+    const telling = recordAttempt(
+      attempt,
+      async () => () =>
+        new Promise((_resolve, reject) => {
+          fail = reject;
+        }),
+    );
+    const isWriting = () =>
+      expect(kept("PersonLookChanges").documents).toMatchObject([
+        { outcome: "writing" },
+      ]);
+    await vi.waitFor(isWriting);
+    expect(receiptOf(await settledAttempts(SOURCE, { waitMs: 0 }))).toBe(
+      "-# look not confirmed yet: Vesper",
+    );
+    const settling = settledAttempts(SOURCE, { everyMs: 1 });
+    fail(new Error("disk full"));
+    await expect(telling).rejects.toThrow("disk full");
+    const changes = await settling;
+    expect(receiptOf(changes)).toBe(
+      "-# look not kept: something went wrong on Lupos's side (Vesper)",
+    );
+    expect(changes[0].look).toBeUndefined();
+  });
+
+  it("names everything kept, and the last five refusals", () => {
+    const line = receiptOf([
+      ...Array.from({ length: 7 }, (_, index) =>
+        change({ outcome: "refused", reason: `no ${index}` }),
+      ),
+      ...Array.from({ length: 7 }, (_, index) =>
+        change({ look: `idea ${index}` }),
+      ),
+    ]);
+    const lines = line!.split("\n");
+    expect(lines).toHaveLength(12);
+    expect(lines[0]).toContain("no 2");
+    expect(lines.at(-1)).toContain("idea 6");
   });
 
   it("calls off a change still being decided, which then writes nothing", async () => {
@@ -47,14 +109,14 @@ describe("the receipt", () => {
       return () =>
         updateLook(GUILD_ID, VESPER, (look) => ({ ...look, locked: true }));
     });
-    const changes = await settledAttempts("42", { waitMs: 0 });
+    const changes = await settledAttempts(SOURCE, { waitMs: 0 });
     expect(receiptOf(changes)).toBe(
       "-# look not kept: it took too long (Vesper)",
     );
     decide();
     await expect(telling).rejects.toThrow("it took too long");
     expect(lookOf(VESPER)).toBeUndefined();
-    expect(await lookReceiptFor("42")).toBe(
+    expect(await lookReceiptFor(SOURCE)).toBe(
       "-# look not kept: it took too long (Vesper)",
     );
   });
@@ -65,7 +127,7 @@ describe("the receipt", () => {
         throw new Error("disk full");
       }),
     ).rejects.toThrow("disk full");
-    expect(await lookReceiptFor("42")).toBe(
+    expect(await lookReceiptFor(SOURCE)).toBe(
       "-# look not kept: something went wrong on Lupos's side (Vesper)",
     );
   });

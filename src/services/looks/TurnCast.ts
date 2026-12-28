@@ -5,7 +5,10 @@
 import type { Guild } from "discord.js";
 import type { MongoClient } from "mongodb";
 
-import { drawnIn } from "#root/services/looks/DrawingCasts.ts";
+import {
+  drawnIn,
+  type DrawingSources,
+} from "#root/services/looks/DrawingCasts.ts";
 import { castBlock, castOf } from "#root/services/looks/LookCast.ts";
 
 export interface TurnCast {
@@ -18,22 +21,22 @@ export interface TurnCast {
 }
 
 /**
- * The people of a drawing with their looks. `sourceIds` are the messages
- * whose pictures it starts from. Never throws: looks that cannot be read
+ * The people of a drawing with their looks. `sources` are the pictures it
+ * starts from. Never throws: looks that cannot be read
  * leave the drawing as it would be without them.
  */
 export async function castForTurn({
   guild,
   userIds,
-  sourceIds,
+  sources,
   mongo,
 }: {
   guild: Guild | null;
   userIds: string[];
-  sourceIds: string[];
+  sources: DrawingSources;
   mongo: MongoClient;
 }): Promise<TurnCast> {
-  const drawnUserIds = await drawnIn(mongo, sourceIds);
+  const drawnUserIds = await drawnIn(mongo, sources);
   const castUserIds = userIds.filter((id) => !drawnUserIds.includes(id));
   let castContext: string | null = null;
   if (guild && castUserIds.length) {

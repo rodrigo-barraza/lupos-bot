@@ -12,6 +12,8 @@ import {
   YAMZ,
 } from "./support/lookScene.ts";
 
+import type { DrawingSources } from "#root/services/looks/DrawingCasts.ts";
+
 const captionImages = vi.hoisted(() => vi.fn());
 vi.mock("#root/services/AIService.ts", () => ({ default: { captionImages } }));
 
@@ -19,11 +21,13 @@ const { resolveCast } = await import("../LookCast.ts");
 const { castFromToolResults, recordDrawingCast } =
   await import("../DrawingCasts.ts");
 const { castForTurn } = await import("../TurnCast.ts");
+const { sha256Of } = await import("#root/services/discord/ImageRules.ts");
 
 const photo = {
   data: "aGk=",
   mimeType: "image/jpeg",
   messageId: "1",
+  channelId: "6",
   givenAt: new Date(0),
 };
 
@@ -74,6 +78,23 @@ describe("POST /guild/look/cast", () => {
     expect(cast[0]).toMatchObject({ picture: { kind: "avatar" } });
     expect(cast[1]).toMatchObject({ picture: null, appearance: "a red fox" });
   });
+
+  it("describes the avatar of a photo's owner too, never the photo", async () => {
+    captionImages.mockResolvedValue({ images: ["a red fox"] });
+    keepLook(VESPER, { photo });
+    const { client } = await scene();
+    const { cast } = await resolveCast(
+      client,
+      askedBy(YAMZ, { userIds: [VESPER], places: 0 }),
+    );
+    expect(cast).toEqual([
+      expect.objectContaining({ picture: null, appearance: "a red fox" }),
+    ]);
+    expect(cast[0]).not.toHaveProperty("avatarUrl");
+    expect(captionImages.mock.lastCall?.[0]).toEqual([
+      expect.stringContaining(`a_${VESPER.at(-1)}`),
+    ]);
+  });
 });
 
 describe("a turn that draws", () => {
@@ -82,22 +103,34 @@ describe("a turn that draws", () => {
   it("leaves people already in the picture as they were drawn", async () => {
     keepLook(VESPER, { traits: [trait()] });
     keepLook(YAMZ, { traits: [trait({ text: "a crown" })] });
-    await recordDrawingCast(mongo, { id: "77", guildId: GUILD_ID } as never, [
-      VESPER,
-    ]);
-    const { guild } = await scene();
-    const cast = await castForTurn({
-      guild: guild as never,
-      userIds: [VESPER, YAMZ],
-      sourceIds: ["77"],
+    await recordDrawingCast(
       mongo,
-    });
-    expect(cast).toMatchObject({
-      castUserIds: [YAMZ],
-      drawnUserIds: [VESPER],
-    });
-    expect(cast.castContext).toContain("a crown");
-    expect(cast.castContext).not.toContain("a green mohawk");
+      { id: "77", guildId: GUILD_ID } as never,
+      [VESPER],
+      Buffer.from("a drawing"),
+    );
+    const { guild } = await scene();
+    const castFrom = (sources: DrawingSources, userIds = [VESPER, YAMZ]) =>
+      castForTurn({ guild: guild as never, userIds, sources, mongo });
+    // The message that carries it, or its exact file posted anew.
+    for (const sources of [
+      { sourceIds: ["77"], uploadHashes: [] },
+      { sourceIds: [], uploadHashes: [sha256Of(Buffer.from("a drawing"))] },
+    ]) {
+      const cast = await castFrom(sources);
+      expect(cast).toMatchObject({
+        castUserIds: [YAMZ],
+        drawnUserIds: [VESPER],
+      });
+      expect(cast.castContext).toContain("a crown");
+      expect(cast.castContext).not.toContain("a green mohawk");
+      // "Make it night time" brings nobody in.
+      await expect(castFrom(sources, [])).resolves.toEqual({
+        castUserIds: [],
+        drawnUserIds: [VESPER],
+        castContext: null,
+      });
+    }
   });
 
   it("goes on without looks when they can't be read", async () => {
@@ -109,7 +142,7 @@ describe("a turn that draws", () => {
       castForTurn({
         guild: guild as never,
         userIds: [YAMZ],
-        sourceIds: [],
+        sources: { sourceIds: [], uploadHashes: [] },
         mongo,
       }),
     ).resolves.toEqual({

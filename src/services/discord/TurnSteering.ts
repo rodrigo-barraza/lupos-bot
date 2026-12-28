@@ -45,7 +45,10 @@ import {
 } from "#root/services/discord/MessageBodyParts.ts";
 import CensorService from "#root/services/CensorService.ts";
 import { withLentContent } from "#root/services/discord/LentMessages.ts";
-import { firstPictureOf } from "#root/services/discord/ReplyChainImages.ts";
+import {
+  firstPictureOf,
+  hasPicture,
+} from "#root/services/discord/ReplyChainImages.ts";
 import {
   buildDiscordMessageEnvelope,
   toIsoTime,
@@ -275,6 +278,18 @@ export class SteerableTurn {
       }));
   }
 
+  /** The follow-ups the model has read so far, but for the deleted ones. */
+  readFollowUps(): Message[] {
+    const { read } = this.run;
+    return this.folds
+      .filter(
+        ({ inputId, message }) =>
+          read.has(inputId ?? "") &&
+          !DiscordState.isMessageCancelled(message.id),
+      )
+      .map(({ message }) => message);
+  }
+
   /**
    * Close the turn, wait for any fold still being posted, and return the
    * folds Prism took but this turn's delivered reply did not answer —
@@ -334,16 +349,6 @@ function attachmentPartsOf(message: Message): {
 }
 
 /** The message a follow-up replies to, as the channel cache holds it. */
-function hasPicture(message: Message): boolean {
-  return (
-    !!message.attachments?.some((a) =>
-      (a.contentType ?? "").startsWith("image/"),
-    ) ||
-    (message.stickers?.size ?? 0) > 0 ||
-    !!firstPictureOf(message)
-  );
-}
-
 function cachedQuoteOf(message: Message): Message | undefined {
   const referenceId = message.reference?.messageId;
   if (!referenceId) return undefined;

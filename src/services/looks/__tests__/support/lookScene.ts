@@ -25,6 +25,7 @@ import {
   type FakeCollection,
 } from "#root/services/__tests__/support/fakeMongo.ts";
 import type { LookTrait, PersonLook } from "#root/services/looks/LookRecord.ts";
+import { openLookTurn } from "#root/services/looks/LookTurns.ts";
 
 const db = vi.hoisted(() => ({ current: null as unknown }));
 const askAboutLooks = vi.hoisted(() => vi.fn());
@@ -94,6 +95,7 @@ export function keepLook(
     photo: null,
     locked: false,
     off: null,
+    erasedAt: null,
     ...overrides,
   });
 }
@@ -130,6 +132,20 @@ export function server({ isPublic = true } = {}) {
   });
   const guild = makeGuild({ channels: [channel], members: people });
   return { client: asClient(makeClient([guild])), guild, channel };
+}
+
+/**
+ * He starts answering a member's message, which `words` are the text of;
+ * the follow-ups are what they add while he does.
+ */
+export function startTurn(
+  userId: string,
+  number = 1,
+  words = "",
+  followUps: { id: string; content: string }[] = [],
+): void {
+  const message = { id: messageIdOf(userId, number), content: words };
+  openLookTurn(message as never, () => followUps as never);
 }
 
 /** What tools-service sends when `userId` asks for it in their message. */

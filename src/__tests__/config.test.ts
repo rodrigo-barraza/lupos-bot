@@ -11,6 +11,23 @@ function validBaseConfig(): typeof config {
   };
 }
 
+describe("the servers where looks are noticed", () => {
+  const noticedWith = async (value: string | undefined) => {
+    vi.resetModules();
+    vi.stubEnv("GUILD_ID_PRIMARY", "7");
+    vi.stubEnv("GUILD_IDS_LOOKS_NOTICED", value);
+    const { default: read } = await import("../config.ts");
+    return read.GUILD_IDS_LOOKS_NOTICED;
+  };
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("are the primary one, those named, or none for an empty list", async () => {
+    expect(await noticedWith(undefined)).toEqual(["7"]);
+    expect(await noticedWith("8, 9")).toEqual(["8", "9"]);
+    expect(await noticedWith("")).toEqual([]);
+  });
+});
+
 describe("validateConfig", () => {
   beforeEach(() => {
     vi.spyOn(console, "log").mockImplementation(() => {});

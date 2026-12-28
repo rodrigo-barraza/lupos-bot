@@ -17,6 +17,7 @@ import {
   hasSelfReferenceRegex,
   type KnownParticipant,
 } from "#root/services/discord/ImageIntent.ts";
+import { hasPicture } from "#root/services/discord/ReplyChainImages.ts";
 import type { ConversationPeople } from "#root/services/discord/ReplyTurnInput.ts";
 
 /** What a message says. */
@@ -280,31 +281,61 @@ function addAuthor(
 const ITS_AUTHOR =
   /\b(?:(?:this|that) (?:guy|girl|person|dude|user|member|clown|idiot)|(?:i'?m|i am) replying to|who(?:ever)? (?:said|wrote|posted|sent)|(?:the|its) (?:author|op|poster))\b/i;
 
-const hasPicture = ({ attachments, embeds }: Message) =>
-  Boolean(attachments?.size || embeds?.length);
+/** Words that mean the message being replied to, or whoever is in it. */
+const WHAT_IT_SAYS = /\b(?:this|that|it|him|her|them|these|those)\b/i;
+
+const SPEAKS_OF_THEMSELF = /\b(?:i|i'?m|me|my|myself|we|us|our)\b/i;
+
+/** The people a message tags in its own words: a reply's tag isn't there. */
+const taggedIn = ({ content, mentions }: Message): string[] =>
+  [...(content ?? "").matchAll(/<@!?(\d+)>/g)]
+    .map(([, id]) => id)
+    .filter((id) => {
+      const user = mentions?.users?.get(id);
+      return user && !user.bot;
+    });
 
 /**
- * Adds whoever wrote the message being replied to, when the drawing is of
- * them: they are tagged or named by their part in it, or nobody else and
- * no picture is there for the drawing to be of ("draw this" on what they
- * said).
+ * Adds whoever the message being replied to is by or about, when the drawing
+ * is of them: its author is tagged or named by their part in it; or the
+ * drawing is of what it says, with nobody else and no picture to be of
+ * ("draw this"), which shows the people it tags, else its author.
  */
-function addRepliedTo(
+async function addRepliedTo(
   drawn: Set<string>,
   message: Message,
   repliedTo: Message | null,
   botId: string,
+  people: ConversationPeople,
 ) {
   const author = repliedTo?.author;
-  if (!repliedTo || !author || author.id === botId || author.bot) return;
+  if (!repliedTo || !author) return;
+  const isPerson = author.id !== botId && !author.bot;
+  const words = wordsOf(message);
+  const isAuthorMeant =
+    new RegExp(`<@!?${author.id}>`).test(message.content ?? "") ||
+    ITS_AUTHOR.test(words);
+  if (isAuthorMeant) {
+    if (isPerson) drawn.add(author.id);
+    return;
+  }
   const others = [...(message.mentions?.users?.keys() ?? [])].filter(
     (id) => id !== botId && id !== author.id,
   );
-  const isMeant =
-    new RegExp(`<@!?${author.id}>`).test(message.content ?? "") ||
-    ITS_AUTHOR.test(wordsOf(message)) ||
-    (!drawn.size && !others.length && !hasPicture(repliedTo));
-  if (isMeant) drawn.add(author.id);
+  const isOfItsWords =
+    !drawn.size &&
+    !others.length &&
+    WHAT_IT_SAYS.test(words) &&
+    !hasPicture(repliedTo);
+  if (!isOfItsWords) return;
+  const tagged = taggedIn(repliedTo);
+  for (const userId of tagged) {
+    drawn.add(userId);
+    await ensureMentionPopulated(userId, message, people, "🖱️");
+  }
+  const isAuthorInIt =
+    !tagged.length || SPEAKS_OF_THEMSELF.test(wordsOf(repliedTo));
+  if (isPerson && isAuthorInIt) drawn.add(author.id);
 }
 
 /**
@@ -345,6 +376,6 @@ export async function findPeopleToDraw({
   await addNamedPeople(drawn, message, botId, people);
   await addGroup(drawn, message, recentMessages, botId, people);
   addAuthor(drawn, message, repliedToBotImage);
-  addRepliedTo(drawn, message, repliedTo, botId);
+  await addRepliedTo(drawn, message, repliedTo, botId, people);
   return drawn;
 }

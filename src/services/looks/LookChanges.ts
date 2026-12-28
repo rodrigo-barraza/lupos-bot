@@ -22,11 +22,12 @@ import {
 import { mayBeRepeated } from "#root/services/discord/ChannelVisibility.ts";
 import { assertKeepable } from "#root/services/looks/LookCheck.ts";
 import {
-  assertWithinDailyLimit,
+  assertWithinLimits,
   recordAttempt,
 } from "#root/services/looks/LookLedger.ts";
 import {
   assertMayChange,
+  assertStillHolds,
   erased,
   hasPart,
   LOOK_LIMITS,
@@ -36,6 +37,7 @@ import {
   type LookPart,
   type LookTrait,
   type PersonLook,
+  sameWords,
   strengthOf,
   traitNamed,
   withoutStruck,
@@ -46,6 +48,7 @@ import {
   readLook,
   updateLook,
 } from "#root/services/looks/LookStore.ts";
+import { messageTelling } from "#root/services/looks/LookTurns.ts";
 import { plainWords } from "#root/services/looks/LookWords.ts";
 
 interface LookRequest extends ActionContext {
@@ -122,7 +125,12 @@ function readTexts(value: unknown, part: LookPart): string[] {
     throw new ActionError(400, "look is required; an empty one removes it.");
   }
   const said = part === "extras" ? value.split(/[;\n]/) : [value];
-  const texts = [...new Set(said.map(plainWords).filter(Boolean))];
+  const texts = said
+    .map(plainWords)
+    .filter(
+      (text, index, all) =>
+        text && all.findIndex((other) => sameWords(other, text)) === index,
+    );
   if (texts.length > LOOK_LIMITS.extras) {
     throw new ActionError(400, `only ${LOOK_LIMITS.extras} extras fit`);
   }
@@ -159,6 +167,7 @@ export async function changeLook(
   const part = readPart(body.part);
   const effect = part === "extras" ? "adds" : readEffect(body.effect);
   const look = typeof body.look === "string" ? plainWords(body.look) : "";
+  const since = new Date();
   return recordAttempt(
     {
       ...attemptBy(request, "tell"),
@@ -171,7 +180,7 @@ export async function changeLook(
       if (!(await mayBeRepeated(channel))) {
         throw new ActionError(403, "looks only change in public channels");
       }
-      await assertWithinDailyLimit(requester.id, sourceMessageId);
+      await assertWithinLimits(requester.id, sourceMessageId);
       const before = await readLook(guild.id, subject.id);
       assertMayChange(before, part, asker);
       if (!texts.length && !hasPart(before, part, asker)) {
@@ -190,7 +199,12 @@ export async function changeLook(
           by: requester.id,
           held: asker.isSubject,
           invented: false,
-          sources: [{ messageId: sourceMessageId, channelId: channel.id }],
+          sources: [
+            {
+              messageId: messageTelling(sourceMessageId, look),
+              channelId: channel.id,
+            },
+          ],
           setAt: now,
           lastSeenAt: now,
         };
@@ -199,6 +213,7 @@ export async function changeLook(
       return async () => {
         await updateLook(guild.id, subject.id, (current) => {
           assertMayChange(current, part, asker);
+          assertStillHolds(current, { blocked: before.blocked, since });
           return {
             ...withPart(current, part, told, asker),
             blocked: current.blocked.filter((idea) => idea !== broughtBack),
@@ -335,7 +350,10 @@ export async function manageLook(
   const { guild, subject, asker } = request;
   const words = typeof body.trait === "string" ? plainWords(body.trait) : "";
   return recordAttempt(
-    { ...attemptBy(request, action), ...(words && { look: words }) },
+    {
+      ...attemptBy(request, action),
+      ...(action === "strike" && { look: words }),
+    },
     async () => {
       const apply = (look: PersonLook) =>
         control(look, asker, () => {

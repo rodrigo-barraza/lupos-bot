@@ -17,10 +17,11 @@ import {
   YAMZ,
 } from "./support/lookScene.ts";
 
-import { LOOK_LIMITS } from "#root/services/looks/LookRecord.ts";
+import { erased, LOOK_LIMITS } from "#root/services/looks/LookRecord.ts";
 
 const { developLooks } = await import("../LookDevelopment.ts");
 const { tidyLooks } = await import("../LookUpkeep.ts");
+const { updateLook } = await import("../LookStore.ts");
 
 let nextMessageId = 1;
 const remarked = (authorId: string, remark: string, at = NOW) =>
@@ -31,6 +32,7 @@ const remarked = (authorId: string, remark: string, at = NOW) =>
     messageId: `m${nextMessageId++}`,
     channelId: CHANNEL_ID,
     remark,
+    saidAt: new Date(at),
     createdAt: new Date(at),
     consideredAt: null,
   });
@@ -44,7 +46,7 @@ const goblin = {
 };
 
 /** The model proposes this change; the check finds nothing wrong with it. */
-const proposes = (change: unknown, seen: number[] = []) =>
+const proposes = (change: unknown, seen: unknown[] = []) =>
   askAboutLooks.mockImplementation(
     async ({ instructions }: { instructions: string }) =>
       instructions.startsWith("You are Lupos")
@@ -105,6 +107,54 @@ describe("a night", () => {
         instructions.startsWith("You are Lupos")
           ? { change: goblin, seen: [] }
           : { problem: "none", repeats: 1 },
+    );
+    await developLooks(GUILD_ID);
+    expect(texts()).toEqual([]);
+  });
+
+  it("dates a trait by its last mention, and only one that was mentioned", async () => {
+    const old = new Date(NOW - 50 * DAY);
+    const lastSeenAt = () => lookOf(VESPER)?.traits[0].lastSeenAt;
+    keepLook(VESPER, {
+      traits: [trait({ origin: "lupos", by: null, lastSeenAt: old })],
+    });
+    remarked(YAMZ, "nice mohawk", NOW - 3 * DAY);
+    proposes(null, [1, { trait: 1, remarks: [] }, { trait: 1, remarks: [4] }]);
+    await developLooks(GUILD_ID);
+    expect(lastSeenAt()).toEqual(old);
+    remarked(MARIN, "that mohawk again", NOW - 2 * DAY);
+    proposes(null, [{ trait: 1, remarks: [1, 2] }]);
+    await developLooks(GUILD_ID);
+    expect(lastSeenAt()).toEqual(new Date(NOW - 2 * DAY));
+  });
+
+  it("weighs every remark in time, the oldest first", async () => {
+    for (let count = 0; count < 35; count++) {
+      remarked(YAMZ, `remark ${count}`, NOW + count);
+    }
+    proposes(null);
+    const waiting = () =>
+      kept("PersonLookObservations")
+        .documents.filter(({ consideredAt }) => !consideredAt)
+        .map(({ remark }) => remark);
+    await developLooks(GUILD_ID);
+    expect(waiting()).toEqual([30, 31, 32, 33, 34].map((n) => `remark ${n}`));
+    await developLooks(GUILD_ID);
+    expect(waiting()).toEqual([]);
+  });
+
+  it("lets go of a change when the look is erased while he thinks", async () => {
+    remarked(YAMZ, "a goblin");
+    remarked(MARIN, "a goblin");
+    askAboutLooks.mockImplementation(
+      async ({ instructions }: { instructions: string }) => {
+        if (!instructions.startsWith("You are Lupos")) {
+          return { problem: "none" };
+        }
+        vi.setSystemTime(NOW + 1000);
+        await updateLook(GUILD_ID, VESPER, (look) => erased(look, null));
+        return { change: goblin, seen: [] };
+      },
     );
     await developLooks(GUILD_ID);
     expect(texts()).toEqual([]);

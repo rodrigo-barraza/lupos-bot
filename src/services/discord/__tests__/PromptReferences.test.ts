@@ -285,6 +285,27 @@ describe("whoever wrote the message being replied to", () => {
     expect(picturesSent()).toEqual([PICTURE]);
     expect(sent().agentContext).not.toHaveProperty("castUserIds");
   });
+
+  it("is not when the drawing has nothing to do with them", async () => {
+    await buildAndGenerateReply(reply("draw a castle"));
+    expect(picturesSent()).toEqual([]);
+    expect(sent().agentContext).not.toHaveProperty("castUserIds");
+  });
+
+  it.each([
+    ["hugs", []],
+    ["and I hug", [BOB_ID]],
+  ])("gives way to the people it tags: %s", async (words, author) => {
+    const about = said("1", bob, `<@${CAROL_ID}> ${words} <@${DAVE_ID}>`, {
+      mentions: { users: collectionOf(carol, dave) },
+    });
+    await buildAndGenerateReply(reply("draw this", [about]));
+    expect(sent().agentContext.castUserIds).toEqual([
+      CAROL_ID,
+      DAVE_ID,
+      ...author,
+    ]);
+  });
 });
 
 describe("the message a look may be changed by", () => {
@@ -360,6 +381,15 @@ describe("the rules of the pictures being edited", () => {
       imageRules: { mode: "edit", sourceMessageIds: ["1"] },
     });
     expect(reply.imageRuleParentIds).toEqual(["1"]);
+  });
+
+  it("go with who was drawn, when the edit asks for nobody", async () => {
+    const rules = { creatorUserId: null, subjects: [] };
+    await buildAndGenerateReply(
+      edit(mongoWith(() => [{ messageId: "1", userIds: [BOB_ID], rules }])),
+    );
+    expect(sent().agentContext).toMatchObject({ drawnUserIds: [BOB_ID] });
+    expect(sent().agentContext).not.toHaveProperty("castUserIds");
   });
 
   it("are left out when they can't be read", async () => {

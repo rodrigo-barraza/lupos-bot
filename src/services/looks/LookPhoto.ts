@@ -12,7 +12,10 @@ import sharp from "sharp";
 
 import { ActionError } from "#root/services/discord/AgentActionGuards.ts";
 import { askAboutLooks } from "#root/services/looks/LookQuestion.ts";
-import type { LookPhoto } from "#root/services/looks/LookRecord.ts";
+import {
+  assertStillHolds,
+  type LookPhoto,
+} from "#root/services/looks/LookRecord.ts";
 import { updateLook } from "#root/services/looks/LookStore.ts";
 import { guardedFetch, readCapped } from "#root/utilities/GuardedFetch.ts";
 
@@ -38,10 +41,13 @@ const PHOTO_REFUSALS: Record<string, string> = {
 const CHECK_FAILED =
   "Lupos couldn't check that picture just now. Try again in a minute.";
 
-const stillPictureOf = (message: Message): Attachment | undefined =>
-  message.attachments.find(({ contentType }) =>
-    /^image\/(?:png|jpe?g|webp)/.test(contentType ?? ""),
-  );
+const picturesOf = (message: Message): Attachment[] => [
+  ...message.attachments
+    .filter(({ contentType }) =>
+      /^image\/(?:png|jpe?g|webp)/.test(contentType ?? ""),
+    )
+    .values(),
+];
 
 async function download({ url }: Attachment): Promise<Buffer> {
   const response = await guardedFetch(url, {
@@ -52,6 +58,16 @@ async function download({ url }: Attachment): Promise<Buffer> {
     throw new ActionError(502, "Lupos couldn't open that picture.");
   }
   return readCapped(response, MAX_DOWNLOAD_BYTES);
+}
+
+/** The first picture that doesn't move: a WebP may, and its type won't say. */
+async function firstStill(message: Message): Promise<Buffer> {
+  for (const attachment of picturesOf(message)) {
+    const picture = await download(attachment);
+    const { pages = 1 } = await sharp(picture).metadata();
+    if (pages === 1) return picture;
+  }
+  throw new ActionError(400, "There's no still picture in that message.");
 }
 
 /** Small, upright and without what the camera wrote into the file. */
@@ -99,16 +115,14 @@ export async function keepPhoto(
       "That's not your message. Only you can show Lupos what you look like.",
     );
   }
-  const attachment = stillPictureOf(message);
-  if (!attachment) {
-    throw new ActionError(400, "There's no still picture in that message.");
-  }
-  const data = (await resized(await download(attachment))).toString("base64");
+  const since = new Date();
+  const data = (await resized(await firstStill(message))).toString("base64");
   await assertPhotoKeepable(`data:image/jpeg;base64,${data}`);
   const photo: LookPhoto = {
     data,
     mimeType: "image/jpeg",
     messageId: message.id,
+    channelId: message.channelId,
     givenAt: new Date(),
   };
   await updateLook(guildId, userId, (look) => {
@@ -118,6 +132,7 @@ export async function keepPhoto(
         "Your look is switched off. Ask Lupos to switch it on first.",
       );
     }
+    assertStillHolds(look, { blocked: look.blocked, since });
     return { ...look, photo };
   });
 }

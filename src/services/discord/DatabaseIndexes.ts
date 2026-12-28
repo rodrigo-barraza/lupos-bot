@@ -58,6 +58,7 @@ const LOOK_INDEXES: Record<string, IndexDefinition[]> = {
   ],
   DrawingCasts: [
     [{ messageId: 1 }, { unique: true }],
+    [{ sha256: 1 }],
     [{ createdAt: 1 }, { expireAfterSeconds: 180 * DAY_SECONDS }],
   ],
 };

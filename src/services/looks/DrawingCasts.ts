@@ -1,7 +1,8 @@
 // ============================================================
 // DrawingCasts — who is in the drawings he posted
 // ============================================================
-// Kept by the message that carries the drawing. In an edit of it, the
+// Kept by the message that carries the drawing, and by its exact file for
+// when somebody uploads it again. In an edit of it, the
 // people already there stay as they were drawn: only those who join are
 // given their look.
 // ============================================================
@@ -11,26 +12,42 @@ import type { MongoClient } from "mongodb";
 
 import { MONGO_DB_NAME } from "#root/constants.ts";
 import { isSnowflake } from "#root/services/discord/AgentActionGuards.ts";
+import { sha256Of } from "#root/services/discord/ImageRules.ts";
 
 interface DrawingCast {
   messageId: string;
   guildId: string | null;
   userIds: string[];
+  /** The file's fingerprint, when he had its bytes. */
+  sha256: string | null;
   createdAt: Date;
 }
 
 const collection = (mongo: MongoClient) =>
   mongo.db(MONGO_DB_NAME).collection<DrawingCast>("DrawingCasts");
 
-/** Everyone in the drawings these messages carry. */
+/** The drawings an edit starts from. */
+export interface DrawingSources {
+  /** The messages that carry them. */
+  sourceIds: string[];
+  /** The fingerprints of files uploaded with the request. */
+  uploadHashes: string[];
+}
+
+/** Everyone in these drawings. */
 export async function drawnIn(
   mongo: MongoClient | null | undefined,
-  messageIds: string[],
+  { sourceIds, uploadHashes }: DrawingSources,
 ): Promise<string[]> {
-  if (!mongo || !messageIds.length) return [];
+  if (!mongo || (!sourceIds.length && !uploadHashes.length)) return [];
   try {
     const casts = await collection(mongo)
-      .find({ messageId: { $in: messageIds } })
+      .find({
+        $or: [
+          { messageId: { $in: sourceIds } },
+          { sha256: { $in: uploadHashes } },
+        ],
+      })
       .toArray();
     return [...new Set(casts.flatMap(({ userIds }) => userIds))];
   } catch (error: unknown) {
@@ -58,6 +75,7 @@ export async function recordDrawingCast(
   mongo: MongoClient,
   carrier: Message,
   userIds: string[],
+  image: Buffer | null,
 ): Promise<void> {
   await collection(mongo).updateOne(
     { messageId: carrier.id },
@@ -65,6 +83,7 @@ export async function recordDrawingCast(
       $set: {
         guildId: carrier.guildId ?? null,
         userIds,
+        sha256: image ? sha256Of(image) : null,
         createdAt: new Date(),
       },
     },

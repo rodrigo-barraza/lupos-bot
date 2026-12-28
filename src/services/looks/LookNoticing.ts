@@ -6,9 +6,12 @@
 // remembered here, for 30 days: LookDevelopment decides whether anything
 // comes of it, and no drawing is ever made from one.
 //
-// Off wherever GUILD_IDS_LOOKS_NOTICED does not name the server.
+// Off wherever GUILD_IDS_LOOKS_NOTICED does not name the server, and
+// everywhere while Discord withholds Message Content: what still reaches him
+// then was sent to him or lent for a day.
 // ============================================================
 
+import { GatewayIntentBits } from "discord.js";
 import type { Collection, Message } from "discord.js";
 
 import BotSettingsService from "#root/services/BotSettingsService.ts";
@@ -24,6 +27,7 @@ import {
 } from "#root/services/looks/LookStore.ts";
 import { plainWords } from "#root/services/looks/LookWords.ts";
 import BoundedMap from "#root/utilities/BoundedMap.ts";
+import { hasGatewayIntent } from "#root/wrappers/DiscordWrapper.ts";
 
 /** The most messages one reading takes, and how old the oldest may be. */
 const MESSAGES_READ = 12;
@@ -130,7 +134,9 @@ async function keepRemarks(guildId: string, remarks: NoticedRemark[]) {
     ...new Set(remarks.map(({ aboutUserId }) => aboutUserId)),
   ]);
   for (const { message, aboutUserId, remark } of remarks) {
-    if (looks.get(aboutUserId)?.off) continue;
+    const { off, erasedAt } = looks.get(aboutUserId) ?? {};
+    const saidAt = new Date(message.createdTimestamp);
+    if (off || (erasedAt && saidAt <= erasedAt)) continue;
     await lookObservations().updateOne(
       { guildId, aboutUserId, messageId: message.id } as never,
       {
@@ -141,6 +147,7 @@ async function keepRemarks(guildId: string, remarks: NoticedRemark[]) {
           authorId: message.author.id,
           channelId: message.channelId,
           remark,
+          saidAt,
           createdAt: new Date(),
           consideredAt: null,
         },
@@ -170,20 +177,26 @@ export async function noticeLooks(
   const { guildId } = message;
   if (
     !guildId ||
+    !hasGatewayIntent(message.client, GatewayIntentBits.MessageContent) ||
     !BotSettingsService.get("GUILD_IDS_LOOKS_NOTICED").includes(guildId)
   ) {
     return;
   }
   const messages = unreadAmong(recentMessages);
   if (!messages.length || !(await mayBeRepeated(message.channel))) return;
-  for (const { id } of messages) alreadyRead.set(id, true);
+  // The others are there to say who and what is meant.
+  const unread = new Set(
+    messages.map(({ id }) => id).filter((id) => !alreadyRead.has(id)),
+  );
+  for (const id of unread) alreadyRead.set(id, true);
   const { remarks, minors } = await readRemarks(messages);
   for (const userId of minors) {
     await updateLook(guildId, userId, (look) => erased(look, "minor"));
     await forgetTracesOf(guildId, userId);
   }
   const kept = remarks.filter(
-    ({ aboutUserId }) => !minors.includes(aboutUserId),
+    ({ message: { id }, aboutUserId }) =>
+      unread.has(id) && !minors.includes(aboutUserId),
   );
   await keepRemarks(guildId, kept);
   if (kept.length) {

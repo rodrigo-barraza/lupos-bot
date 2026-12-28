@@ -33,7 +33,10 @@ import ChannelSessionCache from "#root/services/discord/ChannelSessionCache.ts";
 import { extractContentFromMessages } from "#root/services/discord/ConversationExtractor.ts";
 import type { ExtractContentOptions } from "#root/services/discord/ConversationExtractor.ts";
 import DiscordState from "#root/services/discord/DiscordState.ts";
-import { deliveryTargetOf } from "#root/services/discord/ContextAsk.ts";
+import {
+  deliveryTargetOf,
+  isContextAsk,
+} from "#root/services/discord/ContextAsk.ts";
 import { applyLends } from "#root/services/discord/LentMessages.ts";
 import PrepTimings from "#root/services/discord/PrepTimings.ts";
 import {
@@ -47,7 +50,9 @@ import {
   recordSessionReplyPosts,
   rememberConversation,
 } from "#root/services/discord/ReplyBookkeeping.ts";
+import { replyChunks } from "#root/services/discord/ReplyChunks.ts";
 import { NO_PING } from "#root/services/discord/ReplyDelivery.ts";
+import { MESSAGE_MAX_CHARS } from "#root/services/discord/ReplyMedia.ts";
 import {
   reportFailure,
   stopTypingIfChannelIdle,
@@ -56,6 +61,7 @@ import { isTargetGone } from "#root/services/discord/ReplySender.ts";
 import type { SteerableTurn } from "#root/services/discord/TurnSteering.ts";
 import { noticeLooks } from "#root/services/looks/LookNoticing.ts";
 import { lookReceiptFor } from "#root/services/looks/LookReceipt.ts";
+import { closeLookTurn, openLookTurn } from "#root/services/looks/LookTurns.ts";
 import utilities from "#root/utilities.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 import { traceIdOf } from "#root/utilities/traceIds.ts";
@@ -458,11 +464,13 @@ function closeAnsweredTurn(
 /** The receipt on its own, when no words of his can carry it. */
 async function postReceipt(message: Message, receipt: string): Promise<void> {
   try {
-    await deliveryTargetOf(message).reply({
-      content: receipt,
-      failIfNotExists: false,
-      ...NO_PING,
-    });
+    for (const content of replyChunks(receipt, MESSAGE_MAX_CHARS)) {
+      await deliveryTargetOf(message).reply({
+        content,
+        failIfNotExists: false,
+        ...NO_PING,
+      });
+    }
   } catch (error: unknown) {
     console.warn(
       `🪞 [DiscordService] The look receipt for ${message.id} was not posted: ${(error as Error)?.message ?? error}`,
@@ -518,6 +526,7 @@ async function deliver(
     statusTracker.finishCancelled();
     stopTypingIfChannelIdle(channelId);
     CurrentService.clearTraceId();
+    if (receipt) await postReceipt(message, receipt);
     return;
   }
 
@@ -584,5 +593,13 @@ export async function replyMessage(
     return;
   }
 
-  await deliver(turn, history, await generateReply(turn, history));
+  // A right-click ask was never posted, so no look changes by it.
+  if (replyMode !== "ambient" && !isContextAsk(message)) {
+    openLookTurn(message, () => steering?.readFollowUps() ?? []);
+  }
+  try {
+    await deliver(turn, history, await generateReply(turn, history));
+  } finally {
+    closeLookTurn(message.id);
+  }
 }

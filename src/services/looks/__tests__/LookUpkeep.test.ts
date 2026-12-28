@@ -2,11 +2,13 @@
 // him: moved once, and not again after they are struck.
 
 import {
+  CHANNEL_ID,
   GUILD_ID,
   keepLook,
   kept,
   lookOf,
   NOW,
+  say,
   server,
   trait,
   VESPER,
@@ -17,7 +19,7 @@ vi.mock("#root/config.ts", () => ({
   default: { GUILD_ID_PRIMARY: "100000000000000001" },
 }));
 
-const { tidyLooks } = await import("../LookUpkeep.ts");
+const { tidyLooks, withdrawMessages } = await import("../LookUpkeep.ts");
 const { moveLoreLooks } = await import("../LoreLooks.ts");
 const { updateLook } = await import("../LookStore.ts");
 
@@ -36,6 +38,7 @@ describe("tidying", () => {
         data: "aGk=",
         mimeType: "image/jpeg",
         messageId: "gone",
+        channelId: "6",
         givenAt: new Date(NOW),
       },
     });
@@ -52,6 +55,54 @@ describe("tidying", () => {
     expect(kept("PersonLookObservations").documents).toEqual([
       { messageId: "there" },
     ]);
+  });
+
+  it("takes what came from a message as it is deleted", async () => {
+    const photo = {
+      data: "aGk=",
+      mimeType: "image/jpeg",
+      messageId: "photo",
+      channelId: CHANNEL_ID,
+      givenAt: new Date(NOW),
+    };
+    keepLook(VESPER, {
+      traits: [
+        trait({ text: "a log", sources: [source("one"), source("two")] }),
+      ],
+      photo,
+    });
+    kept("PersonLookObservations").documents.push({ messageId: "one" });
+    await withdrawMessages(["one"]);
+    expect(lookOf(VESPER)?.traits[0].sources).toEqual([source("two")]);
+    expect(lookOf(VESPER)?.photo).toEqual(photo);
+    expect(kept("PersonLookObservations").documents).toEqual([]);
+    await withdrawMessages(["two", "photo"]);
+    expect(lookOf(VESPER)).toMatchObject({ traits: [], photo: null });
+  });
+
+  it("drops a photo whose message Discord no longer has", async () => {
+    const photo = {
+      data: "aGk=",
+      mimeType: "image/jpeg",
+      messageId: say(VESPER, 1),
+      channelId: CHANNEL_ID,
+      givenAt: new Date(NOW),
+    };
+    keepLook(VESPER, { photo });
+    const { client, channel } = server();
+    const answers = (code: number | null) =>
+      channel.messages.fetch.mockImplementation(async () => {
+        if (code) throw Object.assign(new Error("no"), { code });
+        return {} as never;
+      });
+    for (const code of [null, 500]) {
+      answers(code);
+      await tidyLooks(client);
+      expect(lookOf(VESPER)?.photo).toEqual(photo);
+    }
+    answers(10008);
+    await tidyLooks(client);
+    expect(lookOf(VESPER)?.photo).toBeNull();
   });
 
   it("forgets who left, and nobody because Discord didn't answer", async () => {

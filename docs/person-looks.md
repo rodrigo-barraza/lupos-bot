@@ -23,16 +23,19 @@ image and other images into the mix."
 
 `PersonLooks` in the `lupos` database, unique on `{guildId, userId}`, written with a revision check.
 
-| field | holds |
-|---|---|
-| `traits` | one each for body, face, hair and clothes, and up to three extras: text (120 characters), `replaces` or `adds`, origin (`subject`, `member`, `lupos`, `lore`), who, the source messages and channel, created, last seen |
-| `photo` | one, given by the subject, resized and kept in the document: the MinIO bucket is publicly readable |
-| `blocked` | the last 20 ideas the subject struck |
-| `locked`, `off` | only the subject may change it; keep nothing |
+| field           | holds                                                                                                                                                                                                                   |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `traits`        | one each for body, face, hair and clothes, and up to three extras: text (120 characters), `replaces` or `adds`, origin (`subject`, `member`, `lupos`, `lore`), who, the source messages and channel, created, last seen |
+| `photo`         | one, given by the subject, resized and kept in the document: the MinIO bucket is publicly readable                                                                                                                      |
+| `blocked`       | the last 20 ideas the subject struck                                                                                                                                                                                    |
+| `locked`, `off` | only the subject may change it; keep nothing                                                                                                                                                                            |
+| `erasedAt`      | when it was last erased: nothing said before that counts any more                                                                                                                                                       |
 
-`PersonLookChanges` holds every attempt with its outcome for 90 days: the receipt and the daily limit read it. An attempt
-is written down as pending, claimed as kept, and only then written to the look, so one that ran past its turn and was
-called off is never kept unseen (`LookLedger`). There is no undo: the old look can be told again.
+`PersonLookChanges` holds every attempt with its outcome for 90 days: the receipt and the limits read it. An attempt is
+written down as `pending`, claimed as `writing` once it passed every check, and `kept` only when the look holds it
+(`LookLedger`). Its words are stored from `writing` on and go again if it fails, so what was refused leaves none behind.
+A change worked out before a strike or an erasure is refused when it comes to be written. There is no undo: the old look
+can be told again.
 
 There is no written summary. Code puts a drawing's description together from the live traits each time, so nothing
 drifts through nightly rewriting.
@@ -48,13 +51,18 @@ Anyone may set anyone's look, at once.
 - `CensorService`, then one cheap model check that also reads `blocked`. It refuses mockery of race, disability, illness
   or religion, sexual content, private facts, and a struck idea in other words. If the check fails, the change is
   refused.
-- Five messages a day per requester may change looks; bots have none.
+- Five messages a day per requester may change looks, ten changes each; a refused one costs nothing. Bots have none.
+- The source is the message it was told in: the one that asked him, or a follow-up he read in the same turn
+  (`LookTurns.messageTelling`).
 - A member who says they are under 18 has their look erased and switched off; only a moderator can undo that.
 
 **The receipt is written by code.** After a turn that tried to change a look, lupos-bot reads `PersonLookChanges` by the
 source message and adds a small grey line: "-# look kept: vespertine, body: wooden log" or "-# look not kept:
-locked by them (vespertine)". It is read from the database, so it holds after a timeout, and it is posted even when he answers with a
-reaction alone. No line means nothing was kept, whatever he says; a line like it in his own words is taken out.
+locked by them (vespertine)". It is read from the database, so it holds after a timeout, and it is posted even when he
+answers with a reaction alone or not at all. It names everything that was kept and the last five refusals. Reading it
+closes the turn, and a tool call that comes later is refused. When a write has not ended or the database cannot be read,
+it says "look not confirmed". So no line means nothing was kept, whatever he says; a line like it in his own words is
+taken out.
 
 ## Pictures
 
@@ -62,23 +70,26 @@ reaction alone. No line means nothing was kept, whatever he says; a line like it
   described through the existing `AvatarCaptions` cache when first needed. Where the body is replaced, it lends colours
   and accessories.
 - **Photo.** Kept only when its subject gives it: right-click their own message, Apps, "Lupos: This Is Me". The first
-  still image, checked before it is stored, deleted with the record or with that message. He never guesses that a posted picture is someone,
-  and never compares faces.
+  still image, checked before it is stored, deleted with the record or with that message. He never guesses that a
+  posted picture is someone, and never compares faces.
 
 ## Developing it himself
 
-Behind a runtime switch, the server list `GUILD_IDS_LOOKS_NOTICED` in `BotSettingsService`: on in the primary server.
+Behind a runtime switch, the server list `GUILD_IDS_LOOKS_NOTICED` in `BotSettingsService`: on in the primary server,
+off everywhere when the variable is set and empty, and off while Discord withholds Message Content.
 
 - **Noticing.** After a reply, in the same channels, a cheap call reads the members' messages for remarks on how someone
   looks or is pictured, jokes included. Each is kept 30 days as an observation and never drawn from.
 - **Deciding.** Once a night (the date kept in `BotState`, since jobs also run at boot) the model may propose one change
-  for each member with something new. Code applies it only if two different people said it, or the subject did, or it is
-  one of at most two inventions of his own. It passes the same checks as a told change, and it leaves alone the subject's
-  own traits and any replacement told in the last 60 days.
+  for each member with something new: 40 members a night and 30 remarks each, the rest waiting for the next. Code
+  applies it only if two different people said it, or the subject did, or it is one of at most two inventions of his
+  own. It passes the same checks as a told change, and it leaves alone the subject's own traits and any replacement told
+  in the last 60 days.
 - **Fading.** What he noticed or invented is drawn for 60 days after it was last seen, then as a small nod for 30, then
   not. What he was told stays.
 
-Clean-up runs every night, switch or no switch: traits whose source message is gone, and members who left.
+What came from a message goes when the message is deleted, at once if he hears of it and that night if he did not. The
+clean-up runs every night, switch or no switch, and takes out members who left too.
 
 ## Drawing
 
@@ -92,7 +103,8 @@ Clean-up runs every night, switch or no switch: traits whose source message is g
 - The image model takes 14 references. What is attached already stays, emojis dropped first when there are too many; a
   photo takes the place of its owner's avatar; someone with no picture attached gets one while places are left, and
   their avatar in words after that.
-- Each drawing keeps the ids of its cast. In an edit, those people stay as drawn and only new ones get a cast line.
+- Each drawing keeps the ids of its cast, found again by its message or by the exact file posted anew. In an edit,
+  those people stay as drawn, also when it asks for nobody, and only new ones get a cast line.
   `ImageRules` win over looks.
 
 ## Seeing and controlling it
@@ -111,7 +123,9 @@ Simpfarmer.
 ## Safety of the routes
 
 Reads carry private data, and `apiAuth` lets GET requests through and lets everything through when no secret is set. The
-three routes (`routes/guild/LookRoutes.ts`) are POST and refuse when the secret is absent or the guild, requester, channel or source message is missing.
+three routes (`routes/guild/LookRoutes.ts`) are POST and refuse when the secret is absent or the guild, requester or
+channel is missing. A change needs the source message too; seeing a look and drawing do not, since a right-click ask was
+never posted and has none.
 
 ## Policy
 

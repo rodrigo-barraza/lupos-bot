@@ -19,8 +19,16 @@ import {
 } from "#root/services/looks/LookRecord.ts";
 import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
 
-/** "pending" while it is being decided; "expired" when that took too long. */
-export type LookOutcome = "pending" | "kept" | "refused" | "expired";
+/**
+ * "pending" while it is being decided, "expired" when that took too long;
+ * "writing" while the look is written.
+ */
+export type LookOutcome =
+  | "pending"
+  | "writing"
+  | "kept"
+  | "refused"
+  | "expired";
 
 export interface LookChange {
   _id: string;
@@ -34,7 +42,7 @@ export interface LookChange {
   channelId: string | null;
   action: string;
   part?: LookPart;
-  /** What it was to look like; gone once the look is erased. */
+  /** What it looks like: only while kept, and gone once that is erased. */
   look?: string;
   effect?: LookEffect;
   outcome: LookOutcome;
@@ -49,6 +57,8 @@ export interface LookObservation {
   messageId: string;
   channelId: string;
   remark: string;
+  /** When the message was posted. */
+  saidAt: Date;
   createdAt: Date;
   /** When a nightly change last weighed it. */
   consideredAt: Date | null;

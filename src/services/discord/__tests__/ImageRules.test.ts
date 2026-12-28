@@ -7,7 +7,9 @@ import {
   isImageRules,
   mergeRules,
   rulesFromToolResults,
+  rulesForUploads,
   sha256Of,
+  uploadHashesOf,
 } from "#root/services/discord/ImageRules.ts";
 
 const knight = {
@@ -104,5 +106,31 @@ describe("ImageRules", () => {
     expect(sha256Of(Buffer.from("png"))).toBe(
       sha256Of(new Uint8Array([112, 110, 103])),
     );
+  });
+
+  it("finds a posted picture again by the file somebody uploads", async () => {
+    const upload = (contentType: string, url: string, size = 3) => ({
+      contentType,
+      url,
+      size,
+    });
+    const message = {
+      attachments: new Map([
+        ["1", upload("video/mp4", "clip")],
+        ["2", upload("image/png", "huge", 1e9)],
+        ["3", upload("image/png", "gone")],
+        ["4", upload("image/png", "png")],
+      ]),
+    };
+    const hashes = await uploadHashesOf(message as never, async (url) =>
+      url === "gone" ? null : Buffer.from(url),
+    );
+    expect(hashes).toEqual([sha256Of(Buffer.from("png"))]);
+    const find = vi.fn(() => ({ toArray: async () => [record("1")] }));
+    const mongo = { db: () => ({ collection: () => ({ find }) }) } as never;
+    expect(await rulesForUploads(mongo, [])).toEqual([]);
+    expect(find).not.toHaveBeenCalled();
+    expect(await rulesForUploads(mongo, hashes)).toEqual([record("1")]);
+    expect(find).toHaveBeenCalledExactlyOnceWith({ sha256: { $in: hashes } });
   });
 });

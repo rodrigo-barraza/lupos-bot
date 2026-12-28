@@ -65,9 +65,12 @@ export function keepPostedPicture(
     ).catch(notKept("image rules"));
   }
   if (castUserIds.length) {
-    recordDrawingCast(mongo, carrier, castUserIds).catch(
-      notKept("who was drawn"),
-    );
+    recordDrawingCast(
+      mongo,
+      carrier,
+      castUserIds,
+      image as Buffer | null,
+    ).catch(notKept("who was drawn"));
   }
 }
 

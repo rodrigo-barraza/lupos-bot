@@ -48,6 +48,17 @@ export function firstPictureOf(message: Message): string | null {
   return firstShownPictureOf(message)?.url ?? null;
 }
 
+/** Whether there is a picture in it, even one that can't be shown. */
+export function hasPicture(message: Message): boolean {
+  return (
+    !!message.attachments?.some((a) =>
+      (a.contentType ?? "").startsWith("image/"),
+    ) ||
+    (message.stickers?.size ?? 0) > 0 ||
+    !!firstPictureOf(message)
+  );
+}
+
 function embeddedStillOf(message: Message): string | null {
   for (const embed of message.embeds ?? []) {
     const url =

@@ -252,7 +252,7 @@ async function buildPrompt(
   systemPrompt += describeEmojis(input.messagesEmojisCollection);
   const participantUserIds = participantUserIdsOf(message, input, session);
 
-  const { references, imageContext, imageRuleRecords, sourceIds } =
+  const { references, imageContext, imageRuleRecords, sources } =
     await collectReferences({
       message,
       botId: bot.id,
@@ -266,14 +266,14 @@ async function buildPrompt(
       localMongo,
       endStage,
     });
-  const cast = isDrawing
-    ? await castForTurn({
-        guild: message.guild,
-        userIds: castIdsOf(message, peopleToDraw, repliedTo),
-        sourceIds,
-        mongo: localMongo,
-      })
-    : null;
+  // "Make it night time" asks for no person, and is still an edit of a
+  // drawing whose people stay as they are.
+  const cast = await castForTurn({
+    guild: message.guild,
+    userIds: isDrawing ? castIdsOf(message, peopleToDraw, repliedTo) : [],
+    sources,
+    mongo: localMongo,
+  });
   const agentContext = await buildAgentContext({
     message,
     isAddressed: replyMode !== "ambient",

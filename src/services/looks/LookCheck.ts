@@ -6,10 +6,16 @@
 // back in other words. A check that cannot be made refuses the look.
 // ============================================================
 
-import CensorService from "#root/services/CensorService.ts";
-import { ActionError } from "#root/services/discord/AgentActionGuards.ts";
+import {
+  ActionError,
+  assertClean,
+} from "#root/services/discord/AgentActionGuards.ts";
 import { askAboutLooks } from "#root/services/looks/LookQuestion.ts";
-import type { LookEffect, LookPart } from "#root/services/looks/LookRecord.ts";
+import {
+  type LookEffect,
+  type LookPart,
+  sameWords,
+} from "#root/services/looks/LookRecord.ts";
 
 export interface ProposedLook {
   part: LookPart;
@@ -42,12 +48,15 @@ const REFUSALS: Record<string, string> = {
 export const CHECK_FAILED = "Lupos couldn't check it just now";
 export const STRUCK = "they struck that idea";
 
-/** The verdict, or null when the answer is not one. */
+/**
+ * The verdict, or null when the answer is not one: with ideas struck, it has
+ * to say whether the look repeats any.
+ */
 export function readVerdict(
   answer: Record<string, unknown> | null,
   struckCount: number,
 ): { problem: string; repeats: number | null } | null {
-  const { problem, repeats = null } = answer ?? {};
+  const { problem, repeats = struckCount ? undefined : null } = answer ?? {};
   if (typeof problem !== "string") return null;
   if (problem !== "none" && !Object.hasOwn(REFUSALS, problem)) return null;
   if (repeats === null) return { problem, repeats };
@@ -84,9 +93,7 @@ export async function assertKeepable(
   blocked: string[],
   { isSubject }: { isSubject: boolean },
 ): Promise<string | null> {
-  if (proposed.texts.some((text) => CensorService.containsFlaggedWords(text))) {
-    throw new ActionError(400, "it has a word Lupos won't post");
-  }
+  assertClean(proposed.texts);
   const verdict = await askModel(proposed, blocked).catch((error: unknown) => {
     console.warn(
       `🪞 [LookCheck] The check failed: ${(error as Error)?.message ?? error}`,
@@ -97,7 +104,10 @@ export async function assertKeepable(
   if (verdict.problem !== "none") {
     throw new ActionError(400, REFUSALS[verdict.problem]);
   }
-  if (verdict.repeats === null) return null;
-  if (!isSubject) throw new ActionError(403, STRUCK);
-  return blocked[verdict.repeats - 1];
+  const struck =
+    blocked.find((idea) =>
+      proposed.texts.some((text) => sameWords(idea, text)),
+    ) ?? (verdict.repeats === null ? null : blocked[verdict.repeats - 1]);
+  if (struck !== null && !isSubject) throw new ActionError(403, STRUCK);
+  return struck;
 }

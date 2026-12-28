@@ -81,8 +81,8 @@ interface AgentContextParts {
   message: Message;
   /** Somebody asked him, rather than him chiming in. */
   isAddressed: boolean;
-  /** Who a drawing shows; null when none is asked for. */
-  cast: TurnCast | null;
+  /** Who a drawing shows; nobody when none is asked for. */
+  cast: TurnCast;
   /** The description of the place and the people (PromptSections). */
   systemPrompt: string;
   serverContext: ServerLore[];
@@ -116,7 +116,7 @@ function platformContextOf({
     }
     platformContext.serverContext = serverContextText;
   }
-  const pictures = [imageContext, cast?.castContext].filter(Boolean);
+  const pictures = [imageContext, cast.castContext].filter(Boolean);
   if (pictures.length) {
     platformContext.imageContext = `\n${pictures.join("\n\n")}`;
   }
@@ -181,8 +181,8 @@ export async function buildAgentContext(
   if (parts.isAddressed && !isContextAsk(message)) {
     agentContext.sourceMessageId = message.id;
   }
-  if (cast?.castUserIds.length) agentContext.castUserIds = cast.castUserIds;
-  if (cast?.drawnUserIds.length) agentContext.drawnUserIds = cast.drawnUserIds;
+  if (cast.castUserIds.length) agentContext.castUserIds = cast.castUserIds;
+  if (cast.drawnUserIds.length) agentContext.drawnUserIds = cast.drawnUserIds;
   const turnImageRules = imageRulesContext(imageRuleRecords, messageText);
   if (turnImageRules) agentContext.imageRules = turnImageRules;
 

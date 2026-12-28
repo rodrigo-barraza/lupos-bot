@@ -22,6 +22,7 @@ import {
   type ImageRulesRecord,
   rulesForMessages,
   rulesForUploads,
+  uploadHashesOf,
 } from "#root/services/discord/ImageRules.ts";
 import {
   type PicturesByMessage,
@@ -35,6 +36,7 @@ import {
   referencesBlock,
 } from "#root/services/discord/ReferenceImages.ts";
 import type { ConversationPeople } from "#root/services/discord/ReplyTurnInput.ts";
+import type { DrawingSources } from "#root/services/looks/DrawingCasts.ts";
 
 // Canonical Lupos reference for self-portraits: a pinned still of the bot's
 // Discord profile avatar. Attaching it on self-portrait intent keeps him the
@@ -90,16 +92,12 @@ export function addSelfPortrait(references: ReferenceImage[], bot: User) {
  */
 async function imageRulesOf(
   localMongo: MongoClient,
-  ruledSourceIds: string[],
-  message: Message,
-  hasImageAttachments: boolean,
+  { sourceIds, uploadHashes }: DrawingSources,
 ): Promise<ImageRulesRecord[]> {
   try {
     return [
-      ...(await rulesForMessages(localMongo, ruledSourceIds)),
-      ...(hasImageAttachments
-        ? await rulesForUploads(localMongo, message)
-        : []),
+      ...(await rulesForMessages(localMongo, sourceIds)),
+      ...(await rulesForUploads(localMongo, uploadHashes)),
     ];
   } catch (error: unknown) {
     console.warn(
@@ -276,8 +274,8 @@ export async function collectReferences({
   references: ReferenceImage[];
   imageContext: string | null;
   imageRuleRecords: ImageRulesRecord[];
-  /** The messages whose pictures it starts from. */
-  sourceIds: string[];
+  /** The pictures it starts from. */
+  sources: DrawingSources;
 }> {
   // The message's own pictures, the one it replies to and the ones
   // further up the chain; avatars and emojis join the list below.
@@ -288,12 +286,11 @@ export async function collectReferences({
     history: recentMessages,
     botId,
   });
-  const imageRuleRecords = await imageRulesOf(
-    localMongo,
+  const sources = {
     sourceIds,
-    message,
-    hasImageAttachments,
-  );
+    uploadHashes: hasImageAttachments ? await uploadHashesOf(message) : [],
+  };
+  const imageRuleRecords = await imageRulesOf(localMongo, sources);
 
   // Caption attached/replied images and describe them in the context
   await lookUpReferences(references, localMongo, { askedBy: message });
@@ -316,5 +313,5 @@ export async function collectReferences({
   endStage("emoji");
   await addEmojis(references, emojisInMessage);
 
-  return { references, imageContext, imageRuleRecords, sourceIds };
+  return { references, imageContext, imageRuleRecords, sources };
 }
