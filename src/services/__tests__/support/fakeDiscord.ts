@@ -11,6 +11,7 @@ import { vi } from "vitest";
 import {
   ChannelType,
   Collection,
+  DiscordAPIError,
   PermissionFlagsBits,
   PermissionsBitField,
 } from "discord.js";
@@ -35,6 +36,7 @@ export const {
   CreatePublicThreads,
   ManageThreads,
   ChangeNickname,
+  PinMessages,
 } = PermissionFlagsBits;
 
 /** What a regular member can do in a normal text channel. */
@@ -58,8 +60,34 @@ const NON_TEXT_TYPES: number[] = [
   ChannelType.GuildMedia,
 ];
 
+/** Discord's own "no", as discord.js throws it. */
+export const discordRefusal = (
+  status: number,
+  code: number,
+  message = "Refused",
+) =>
+  new DiscordAPIError({ code, message }, code, status, "PUT", "/", {
+    body: undefined,
+    files: undefined,
+  });
+
+interface FakePinLogEntry {
+  executorId: string;
+  extra: { messageId: string };
+}
+
+/** As many pins as Discord lists at once. */
+const PINS_PAGE_SIZE = 50;
+
 export interface FakeMessage {
   id: string;
+  url: string;
+  content: string;
+  embeds: object[];
+  editedTimestamp: number | null;
+  system: boolean;
+  /** As of the last fetch, like discord.js. */
+  pinned: boolean;
   hasThread: boolean;
   thread: { url: string } | null;
   startThread: ReturnType<typeof vi.fn>;
@@ -71,11 +99,24 @@ export function makeMessage(
   {
     existingThreadUrl,
     authorId,
-  }: { existingThreadUrl?: string; authorId?: string } = {},
+    content = "hello",
+    system = false,
+  }: {
+    existingThreadUrl?: string;
+    authorId?: string;
+    content?: string;
+    system?: boolean;
+  } = {},
 ): FakeMessage {
   return {
     id,
+    url: `https://discord.com/channels/${GUILD_ID}/${CHANNEL_ID}/${id}`,
     ...(authorId && { author: { id: authorId } }),
+    content,
+    embeds: [],
+    editedTimestamp: null,
+    system,
+    pinned: false,
     hasThread: Boolean(existingThreadUrl),
     thread: existingThreadUrl ? { url: existingThreadUrl } : null,
     startThread: vi.fn(async ({ name }: { name: string }) => ({
@@ -109,8 +150,18 @@ export function makeChannel(options: FakeChannelOptions = {}) {
   const guildId = options.guildId ?? GUILD_ID;
   const type = options.type ?? ChannelType.GuildText;
   const messages = new Map((options.messages ?? []).map((m) => [m.id, m]));
+  /** message id → when it was pinned, as Discord lists them. */
+  const pins = new Map<string, number>();
+  const assertOpen = () => {
+    if (channel.archived) throw discordRefusal(400, 50083, "Archived thread");
+  };
   const channel = {
     id,
+    pins,
+    archived: false,
+    setArchived: vi.fn(async (archived: boolean) => {
+      channel.archived = archived;
+    }),
     name: options.name ?? "general",
     type,
     guildId,
@@ -133,16 +184,41 @@ export function makeChannel(options: FakeChannelOptions = {}) {
       url: `https://discord.com/channels/${guildId}/${id}/600000000000000001`,
     })),
     messages: {
-      fetch: vi.fn(async (messageId: unknown) => {
+      pin: vi.fn(async (messageId: string, _reason?: string) => {
+        assertOpen();
+        pins.set(messageId, Date.now());
+        channel.guild?.pinLog.unshift({
+          executorId: BOT_ID,
+          extra: { messageId },
+        });
+      }),
+      unpin: vi.fn(async (messageId: string, _reason?: string) => {
+        assertOpen();
+        pins.delete(messageId);
+      }),
+      fetchPins: vi.fn(async ({ before = Infinity }: { before?: number }) => {
+        const listed = [...pins]
+          .filter(([, pinnedTimestamp]) => pinnedTimestamp < before)
+          .sort(([, a], [, b]) => b - a);
+        return {
+          items: listed
+            .slice(0, PINS_PAGE_SIZE)
+            .map(([id, pinnedTimestamp]) => ({
+              message: { id },
+              pinnedTimestamp,
+            })),
+          hasMore: listed.length > PINS_PAGE_SIZE,
+        };
+      }),
+      fetch: vi.fn(async (wanted: unknown) => {
+        const messageId =
+          (wanted as { message?: string } | null)?.message ?? wanted;
         // A listing, `{ after, limit }`: nothing was posted.
         if (typeof messageId !== "string")
           return new Collection<string, never>();
         const message = messages.get(messageId);
-        if (!message)
-          throw Object.assign(new Error("Unknown Message"), {
-            code: 10008,
-            status: 404,
-          });
+        if (!message) throw discordRefusal(404, 10008, "Unknown Message");
+        message.pinned = pins.has(messageId);
         return message;
       }),
     },
@@ -209,19 +285,19 @@ export function makeGuild(options: FakeGuildOptions = {}) {
       ? makeMember({ id: BOT_ID, username: "Lupos" })
       : options.me;
   if (me) members.set(me.id, me);
+  const pinLog: FakePinLogEntry[] = [];
   const guild = {
     id,
     name: "Test Guild",
+    /** The audit log's pins, newest first. */
+    pinLog,
+    fetchAuditLogs: vi.fn(async (_options: object) => ({ entries: pinLog })),
     roles: { everyone: { id } },
     channels: {
       cache: channels,
       fetch: vi.fn(async (channelId: string) => {
         const channel = channels.get(channelId);
-        if (!channel)
-          throw Object.assign(new Error("Unknown Channel"), {
-            code: 10003,
-            status: 404,
-          });
+        if (!channel) throw discordRefusal(404, 10003, "Unknown Channel");
         return channel;
       }),
     },
@@ -231,11 +307,7 @@ export function makeGuild(options: FakeGuildOptions = {}) {
       me,
       fetch: vi.fn(async (userId: string) => {
         const member = members.get(userId);
-        if (!member)
-          throw Object.assign(new Error("Unknown Member"), {
-            code: 10007,
-            status: 404,
-          });
+        if (!member) throw discordRefusal(404, 10007, "Unknown Member");
         return member;
       }),
       fetchMe: vi.fn(async () => me),
@@ -264,11 +336,7 @@ export function makeClient(
       cache: guildCache,
       fetch: vi.fn(async (guildId: string) => {
         const guild = guildCache.get(guildId);
-        if (!guild)
-          throw Object.assign(new Error("Unknown Guild"), {
-            code: 10004,
-            status: 404,
-          });
+        if (!guild) throw discordRefusal(404, 10004, "Unknown Guild");
         return guild;
       }),
     },

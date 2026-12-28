@@ -8,6 +8,7 @@ import {
 } from "discord.js";
 import type { Guild, Message, PartialMessage } from "discord.js";
 import { sleep } from "@rodrigo-barraza/utilities-library";
+import { hasContent } from "#root/services/discord/MessageWords.ts";
 import type { DiscordClientEntry } from "#root/types/index.ts";
 
 const clients: DiscordClientEntry[] = [];
@@ -289,12 +290,7 @@ export function isMessageContentWithheld(
   if (hasGatewayIntent(message.client, GatewayIntentBits.MessageContent)) {
     return false;
   }
-  return (
-    !message.content &&
-    !message.attachments?.size &&
-    !message.embeds?.length &&
-    !message.poll
-  );
+  return !hasContent(message);
 }
 
 const DiscordWrapper = {

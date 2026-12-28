@@ -12,7 +12,7 @@ import BotSettingsService from "#root/services/BotSettingsService.ts";
 import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 import MongoService from "#root/services/MongoService.ts";
 import YouTubeService from "#root/services/YouTubeService.ts";
-import { mentionsBot } from "#root/services/discord/Addressee.ts";
+import { isAnswerBy, mentionsBot } from "#root/services/discord/Addressee.ts";
 import ArchiveCatchUp from "#root/services/discord/ArchiveCatchUp.ts";
 import { luposOnReady } from "#root/services/discord/BotReady.ts";
 import ButtonRouter from "#root/services/discord/ButtonRouter.ts";
@@ -133,6 +133,19 @@ async function luposOnMessageUpdateCloneMessage(
   await DiscordUtilityService.updateMessageInMongo(newMessage, localMongo);
 }
 
+/** Whether the update only pinned or unpinned the message. */
+function isPinChange(
+  oldMessage: Message | PartialMessage,
+  newMessage: Message | PartialMessage,
+): boolean {
+  return (
+    !oldMessage.partial &&
+    !newMessage.partial &&
+    oldMessage.pinned !== newMessage.pinned &&
+    oldMessage.editedTimestamp === newMessage.editedTimestamp
+  );
+}
+
 async function luposOnMessageUpdate(
   client: Client,
   {
@@ -145,6 +158,9 @@ async function luposOnMessageUpdate(
   oldMessage: Message | PartialMessage,
   newMessage: Message | PartialMessage,
 ) {
+  // Pinning changes none of the words: the session that pinned it stands.
+  if (isPinChange(oldMessage, newMessage)) return;
+
   // An edit inside a frozen piggyback session makes its bytes stale —
   // drop the session so the next trigger rebuilds from live history.
   ChannelSessionCache.invalidateIfContains(
@@ -194,10 +210,8 @@ async function luposOnMessageUpdate(
       },
     );
     if (!fetchedMessages) return;
-    const futureMessages = fetchedMessages.filter(
-      (message: Message) =>
-        message.author.id === client.user!.id &&
-        message.reference?.messageId === newMessage.id,
+    const futureMessages = fetchedMessages.filter((message: Message) =>
+      isAnswerBy(message, client.user!.id, newMessage.id),
     );
     if (futureMessages.size) return;
     await processMessage(

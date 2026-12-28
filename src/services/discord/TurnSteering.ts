@@ -44,6 +44,7 @@ import {
   quotedReplyOf,
 } from "#root/services/discord/MessageBodyParts.ts";
 import CensorService from "#root/services/CensorService.ts";
+import { visibleWords } from "#root/services/discord/MessageWords.ts";
 import { withLentContent } from "#root/services/discord/LentMessages.ts";
 import {
   firstPictureOf,
@@ -387,20 +388,7 @@ function replyToPartOf(
   const lent = withLentContent(quoted);
   // Words the content gate would refuse never reach the turn, however the
   // quoted message was found: it stays an id.
-  const quotedText = lent
-    ? [
-        lent.content,
-        ...(lent.embeds ?? []).flatMap((embed) => [
-          embed.author?.name,
-          embed.title,
-          embed.description,
-          embed.footer?.text,
-          ...(embed.fields ?? []).flatMap((f) => [f.name, f.value]),
-        ]),
-      ]
-        .filter(Boolean)
-        .join("\n")
-    : "";
+  const quotedText = lent ? visibleWords(lent).join("\n") : "";
   const target =
     quotedText && CensorService.containsFlaggedWords(quotedText)
       ? undefined

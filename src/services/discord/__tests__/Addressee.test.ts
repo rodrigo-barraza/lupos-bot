@@ -3,11 +3,29 @@ import { MessageType } from "discord.js";
 import type { Message, User } from "discord.js";
 import {
   isAddressedByName,
+  isAnswerBy,
   mentionsBot,
   repliesToUser,
   resolveAddressing,
   LUPOS_NAME_ALIASES,
 } from "../Addressee.ts";
+
+describe("isAnswerBy", () => {
+  const answer = (extra: object = {}) =>
+    ({
+      author: { id: "lupos" },
+      system: false,
+      reference: { messageId: "m1" },
+      ...extra,
+    }) as unknown as Message;
+
+  it("takes his answer to that message, not his pin notice about it", () => {
+    expect(isAnswerBy(answer(), "lupos", "m1")).toBe(true);
+    expect(isAnswerBy(answer({ system: true }), "lupos", "m1")).toBe(false);
+    expect(isAnswerBy(answer(), "lupos", "m2")).toBe(false);
+    expect(isAnswerBy(answer(), "someone", "m1")).toBe(false);
+  });
+});
 
 describe("isAddressedByName", () => {
   it.each([
@@ -39,6 +57,8 @@ describe("isAddressedByName", () => {
     "lupos thoughts?",
     "lupos judge this",
     "lupos poll those times",
+    "lupos pin this",
+    "lupos unpin that",
     "lupos remix that cat onto a throne",
     "lupos catch me up on #politics",
     "lupos fill me in",
