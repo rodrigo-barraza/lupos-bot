@@ -49,6 +49,11 @@ import {
   giveGold,
   mugGold,
 } from "#root/routes/guild/GoldRoutes.ts";
+import {
+  postLookCast,
+  postLookChange,
+  postLookManagement,
+} from "#root/routes/guild/LookRoutes.ts";
 import { listMembers } from "#root/routes/guild/MemberRoutes.ts";
 import { react } from "#root/routes/guild/ReactionRoutes.ts";
 import {
@@ -106,6 +111,9 @@ router.post("/guild/reminders", addReminder);
 router.get("/guild/reminders", listReminders);
 router.post("/guild/reminders/cancel", cancelReminder);
 router.post("/guild/nickname", changeNickname);
+router.post("/guild/look/change", postLookChange);
+router.post("/guild/look/manage", postLookManagement);
+router.post("/guild/look/cast", postLookCast);
 router.get("/bot/emotion-history", emotionHistory);
 router.get("/bot/stats", botStats);
 router.get("/bot/avatar/:key", botAvatar);

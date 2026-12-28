@@ -63,14 +63,19 @@ export interface FakeMessage {
   hasThread: boolean;
   thread: { url: string } | null;
   startThread: ReturnType<typeof vi.fn>;
+  author?: { id: string };
 }
 
 export function makeMessage(
   id = MESSAGE_ID,
-  { existingThreadUrl }: { existingThreadUrl?: string } = {},
+  {
+    existingThreadUrl,
+    authorId,
+  }: { existingThreadUrl?: string; authorId?: string } = {},
 ): FakeMessage {
   return {
     id,
+    ...(authorId && { author: { id: authorId } }),
     hasThread: Boolean(existingThreadUrl),
     thread: existingThreadUrl ? { url: existingThreadUrl } : null,
     startThread: vi.fn(async ({ name }: { name: string }) => ({
@@ -175,6 +180,7 @@ export function makeMember(options: FakeMemberOptions = {}) {
       bot: false,
     },
     nickname: options.nickname ?? null,
+    displayName: options.nickname ?? options.username ?? `user-${id.slice(-2)}`,
     permissions: new PermissionsBitField(options.guildFlags ?? []).freeze(),
     isCommunicationDisabled: () => options.timedOut ?? false,
     setNickname: vi.fn(async (nickname: string | null) => {

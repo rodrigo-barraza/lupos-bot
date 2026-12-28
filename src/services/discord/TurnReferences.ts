@@ -118,7 +118,10 @@ interface Avatar {
 interface AvatarSearch {
   message: Message;
   botId: string;
-  /** Who the message replies to: their avatar is not what it is about. */
+  /**
+   * Who the message replies to, unless they are to be drawn: the reply tags
+   * them by itself, and their avatar is not what it is about.
+   */
   repliedUserId: string | undefined;
   people: ConversationPeople;
 }
@@ -179,7 +182,7 @@ async function addAvatars(
   peopleToDraw: Set<string>,
   search: AvatarSearch,
 ) {
-  const { message, botId, repliedUserId } = search;
+  const { message, botId } = search;
   // Track which user IDs have already had their avatar added to prevent
   // duplicates across tagged mentions and untagged name-match paths.
   const avatarUserIdsAdded = new Set<string>();
@@ -203,8 +206,7 @@ async function addAvatars(
   for (const matchedId of peopleToDraw) {
     // Skip if already handled by @mention above
     if (avatarUserIdsAdded.has(matchedId)) continue;
-    // Skip bot and replied-to user
-    if (matchedId === botId || matchedId === repliedUserId) continue;
+    if (matchedId === botId) continue;
     const url = await avatarOfNamed(matchedId, search);
     if (url) named.push({ userId: matchedId, url });
   }
@@ -274,6 +276,8 @@ export async function collectReferences({
   references: ReferenceImage[];
   imageContext: string | null;
   imageRuleRecords: ImageRulesRecord[];
+  /** The messages whose pictures it starts from. */
+  sourceIds: string[];
 }> {
   // The message's own pictures, the one it replies to and the ones
   // further up the chain; avatars and emojis join the list below.
@@ -296,10 +300,14 @@ export async function collectReferences({
   const imageContext = referencesBlock(references);
   endStage("refs");
 
+  const repliedUserId = repliedTo?.author?.id;
   await addAvatars(references, peopleToDraw, {
     message,
     botId,
-    repliedUserId: repliedTo?.author?.id,
+    repliedUserId:
+      repliedUserId && !peopleToDraw.has(repliedUserId)
+        ? repliedUserId
+        : undefined,
     people,
   });
   endStage("avatars");
@@ -308,5 +316,5 @@ export async function collectReferences({
   endStage("emoji");
   await addEmojis(references, emojisInMessage);
 
-  return { references, imageContext, imageRuleRecords };
+  return { references, imageContext, imageRuleRecords, sourceIds };
 }

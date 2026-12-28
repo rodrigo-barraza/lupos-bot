@@ -276,6 +276,52 @@ function addAuthor(
   }
 }
 
+/** Words that mean whoever wrote the message being replied to. */
+const ITS_AUTHOR =
+  /\b(?:(?:this|that) (?:guy|girl|person|dude|user|member|clown|idiot)|(?:i'?m|i am) replying to|who(?:ever)? (?:said|wrote|posted|sent)|(?:the|its) (?:author|op|poster))\b/i;
+
+const hasPicture = ({ attachments, embeds }: Message) =>
+  Boolean(attachments?.size || embeds?.length);
+
+/**
+ * Adds whoever wrote the message being replied to, when the drawing is of
+ * them: they are tagged or named by their part in it, or nobody else and
+ * no picture is there for the drawing to be of ("draw this" on what they
+ * said).
+ */
+function addRepliedTo(
+  drawn: Set<string>,
+  message: Message,
+  repliedTo: Message | null,
+  botId: string,
+) {
+  const author = repliedTo?.author;
+  if (!repliedTo || !author || author.id === botId || author.bot) return;
+  const others = [...(message.mentions?.users?.keys() ?? [])].filter(
+    (id) => id !== botId && id !== author.id,
+  );
+  const isMeant =
+    new RegExp(`<@!?${author.id}>`).test(message.content ?? "") ||
+    ITS_AUTHOR.test(wordsOf(message)) ||
+    (!drawn.size && !others.length && !hasPicture(repliedTo));
+  if (isMeant) drawn.add(author.id);
+}
+
+/**
+ * Everyone the drawing is to show: those found here and those tagged. A
+ * reply tags whoever it answers by itself, which alone means nothing.
+ */
+export function castIdsOf(
+  message: Message,
+  peopleToDraw: ReadonlySet<string>,
+  repliedTo: Message | null,
+): string[] {
+  const tagged = [...(message.mentions?.users?.values() ?? [])]
+    .filter(({ id, bot }) => !bot && id !== repliedTo?.author?.id)
+    .map(({ id }) => id);
+  return [...new Set([...tagged, ...peopleToDraw])];
+}
+
 /**
  * The people an image request is about who were not tagged in it, by user
  * id. `repliedToBotImage`: it answers a picture Lupos posted.
@@ -285,17 +331,20 @@ export async function findPeopleToDraw({
   recentMessages,
   botId,
   people,
+  repliedTo,
   repliedToBotImage,
 }: {
   message: Message;
   recentMessages: Collection<string, Message>;
   botId: string;
   people: ConversationPeople;
+  repliedTo: Message | null;
   repliedToBotImage: boolean;
 }): Promise<Set<string>> {
   const drawn = new Set<string>();
   await addNamedPeople(drawn, message, botId, people);
   await addGroup(drawn, message, recentMessages, botId, people);
   addAuthor(drawn, message, repliedToBotImage);
+  addRepliedTo(drawn, message, repliedTo, botId);
   return drawn;
 }

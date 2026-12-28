@@ -16,6 +16,9 @@ const current = vi.hoisted(() => ({ clearTraceId: vi.fn() }));
 const confirmReaction = vi.hoisted(() => vi.fn());
 const keepRules = vi.hoisted(() => vi.fn(async () => {}));
 const post = vi.hoisted(() => vi.fn());
+const lookReceiptFor = vi.hoisted(() => vi.fn());
+const noticeLooks = vi.hoisted(() => vi.fn(async () => {}));
+const recordDrawingCast = vi.hoisted(() => vi.fn(async () => {}));
 
 vi.mock("#root/config.ts", () => ({
   default: { CHANNEL_IDS_JUKEBOX: [], GUILD_ID_GROBBULUS: "404" },
@@ -87,6 +90,12 @@ vi.mock("#root/services/discord/ReactionOnlyReply.ts", () => ({
 vi.mock("#root/services/discord/ImageRules.ts", () => ({
   recordImageRules: keepRules,
 }));
+vi.mock("#root/services/looks/LookReceipt.ts", () => ({
+  lookReceiptFor,
+  withoutReceipts: (text: string) => text,
+}));
+vi.mock("#root/services/looks/LookNoticing.ts", () => ({ noticeLooks }));
+vi.mock("#root/services/looks/DrawingCasts.ts", () => ({ recordDrawingCast }));
 vi.mock("#root/services/YouTubeService.ts", () => ({ default: {} }));
 vi.mock("#root/services/discord/ReactionHighlights.ts", () => ({
   default: {},
@@ -188,10 +197,13 @@ beforeEach(async () => {
   conversation.generate.mockReset().mockResolvedValue(reply());
   confirmReaction.mockReset();
   post.mockReset().mockResolvedValue({ sentMessages: [] });
+  lookReceiptFor.mockReset().mockResolvedValue(null);
   for (const mock of [
     ...Object.values(tracker),
     current.clearTraceId,
     keepRules,
+    noticeLooks,
+    recordDrawingCast,
     insertOne,
   ]) {
     mock.mockClear();
@@ -337,6 +349,7 @@ describe("a reply that is posted", () => {
         imagePrompt: "a wolf",
         imageRules: rules,
         imageRuleParentIds: ["90"],
+        castUserIds: ["8"],
       }),
     );
     const words = { id: "501", attachments: new Map() };
@@ -389,8 +402,49 @@ describe("a reply that is posted", () => {
       image,
       ["90"],
     );
+    expect(recordDrawingCast).toHaveBeenCalledExactlyOnceWith(
+      localMongo,
+      picture,
+      ["8"],
+    );
+    expect(noticeLooks).toHaveBeenCalledOnce();
     expect(tracker.finishSuccess).toHaveBeenCalledOnce();
     expect(current.clearTraceId).toHaveBeenCalledOnce();
+  });
+});
+
+describe("the line about a look", () => {
+  const LINE = "-# look kept: Vesper, body: a wooden log";
+  const small = expect.objectContaining({
+    content: LINE,
+    allowedMentions: expect.objectContaining({ repliedUser: false }),
+  });
+
+  beforeEach(() => lookReceiptFor.mockResolvedValue(LINE));
+
+  it("goes under his words, and is not remembered as his", async () => {
+    const recorded = vi.spyOn(ChannelSessionCache, "appendFrozenTurns");
+    const message = await answer();
+    expect(lookReceiptFor).toHaveBeenCalledExactlyOnceWith(message.id);
+    expect(post.mock.calls[0][2]).toBe(`here\n${LINE}`);
+    expect(message.reply).not.toHaveBeenCalled();
+    expect(JSON.stringify(recorded.mock.calls)).not.toContain("look kept");
+  });
+
+  it("stands alone when a reaction was the whole answer", async () => {
+    conversation.generate.mockResolvedValue(
+      reply({ generatedText: null, reactionOnly: true }),
+    );
+    confirmReaction.mockResolvedValue("reacted");
+    const message = await answer();
+    expect(message.reply).toHaveBeenCalledExactlyOnceWith(small);
+  });
+
+  it("still comes when the turn broke off with nothing to say", async () => {
+    conversation.generate.mockResolvedValue(reply({ generatedText: null }));
+    const message = await answer();
+    expect(message.reply).toHaveBeenCalledTimes(2);
+    expect(message.reply).toHaveBeenLastCalledWith(small);
   });
 });
 

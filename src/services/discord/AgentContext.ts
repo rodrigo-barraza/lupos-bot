@@ -12,11 +12,13 @@ import type { Collection, Message } from "discord.js";
 
 import config from "#root/config.ts";
 import { APRIL_FOOLS_MODE, MessageConstant } from "#root/constants.ts";
+import { isContextAsk } from "#root/services/discord/ContextAsk.ts";
 import {
   imageRulesContext,
   type ImageRulesRecord,
 } from "#root/services/discord/ImageRules.ts";
 import { presenceVisible } from "#root/services/discord/PresenceVisibility.ts";
+import type { TurnCast } from "#root/services/looks/TurnCast.ts";
 
 /** Something about the server he is told when the conversation calls for it. */
 export interface ServerLore {
@@ -77,6 +79,10 @@ export function serverLoreFor(
 
 interface AgentContextParts {
   message: Message;
+  /** Somebody asked him, rather than him chiming in. */
+  isAddressed: boolean;
+  /** Who a drawing shows; null when none is asked for. */
+  cast: TurnCast | null;
   /** The description of the place and the people (PromptSections). */
   systemPrompt: string;
   serverContext: ServerLore[];
@@ -93,6 +99,7 @@ function platformContextOf({
   systemPrompt,
   serverContext,
   imageContext,
+  cast,
 }: AgentContextParts): Record<string, unknown> {
   const messageGuildId = message.guildId || null;
   const messageChannelId = message.channelId || null;
@@ -109,7 +116,10 @@ function platformContextOf({
     }
     platformContext.serverContext = serverContextText;
   }
-  if (imageContext) platformContext.imageContext = `\n${imageContext}`;
+  const pictures = [imageContext, cast?.castContext].filter(Boolean);
+  if (pictures.length) {
+    platformContext.imageContext = `\n${pictures.join("\n\n")}`;
+  }
   if (messageGuildId) {
     let idsBlock = `# Discord IDs\n- Guild ID: ${messageGuildId}`;
     if (messageChannelId) idsBlock += `\n- Channel ID: ${messageChannelId}`;
@@ -151,7 +161,8 @@ async function listOfClocks(): Promise<string | null> {
 export async function buildAgentContext(
   parts: AgentContextParts,
 ): Promise<Record<string, unknown>> {
-  const { message, participantUserIds, imageRuleRecords, messageText } = parts;
+  const { message, participantUserIds, imageRuleRecords, messageText, cast } =
+    parts;
   const agentContext: Record<string, unknown> = {
     platform: "discord",
     guildId: message.guildId || null,
@@ -165,6 +176,13 @@ export async function buildAgentContext(
     aprilFoolsMode: APRIL_FOOLS_MODE,
     platformContext: platformContextOf(parts),
   };
+  // The message a look may be changed by: one somebody posted to him. A
+  // right-click ask was never posted, so it can change none.
+  if (parts.isAddressed && !isContextAsk(message)) {
+    agentContext.sourceMessageId = message.id;
+  }
+  if (cast?.castUserIds.length) agentContext.castUserIds = cast.castUserIds;
+  if (cast?.drawnUserIds.length) agentContext.drawnUserIds = cast.drawnUserIds;
   const turnImageRules = imageRulesContext(imageRuleRecords, messageText);
   if (turnImageRules) agentContext.imageRules = turnImageRules;
 

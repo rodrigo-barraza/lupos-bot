@@ -65,6 +65,7 @@ The owner picked six things after Discord's approval:
 - **Remix chains.** The first picture of each message above the replied-to one, up to `REPLY_CHAIN_DEPTH` links, rides as a reference image labelled EARLIER IN THE REPLY CHAIN (`ReplyChainImages.ts`), so a remix of a remix keeps the whole gag.
 - **Catch me up.** `catch_up_discord_channel` (tools-service) → `GET /guild/channel-recap` (`ChannelRecap.ts`): a channel's messages since the asker last spoke there, or the last N hours, read live from Discord, at most 300 messages and 72 hours, only a channel the asker can read.
 - **Right-click "Wolf Verdict" and "Lupos: Draw This".** `commands/context/wolfVerdict.ts` and `drawThis.ts` turn the right-click into the reply the member would have typed (`ContextAsk.ts`) and send it through `processMessage`, so every gate holds; his answer replies to the right-clicked message. "Show Lupos" stays registered as the fallback should Message Content ever be withdrawn.
+- **Right-click "Lupos: This Is Me"** (`commands/context/thisIsMe.ts`) works without Message Content: Discord sends a message command its target in full. Noticing looks (`services/looks/LookNoticing.ts`) does need it, and stops by itself without it, since other people's messages are then blank. See [person-looks.md](person-looks.md).
 
 ## What the review asks for
 

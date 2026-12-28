@@ -201,6 +201,15 @@ export class FakeCollection {
     return { deletedCount: index >= 0 ? 1 : 0 };
   }
 
+  async deleteMany(filter: Filter) {
+    const kept = this.documents.filter(
+      (document) => !matches(document, filter),
+    );
+    const deletedCount = this.documents.length - kept.length;
+    this.documents = kept;
+    return { deletedCount };
+  }
+
   async distinct(path: string, filter: Filter = {}) {
     const found = this.documents.filter((document) =>
       matches(document, filter),

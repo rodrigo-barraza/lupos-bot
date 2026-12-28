@@ -14,44 +14,61 @@ import CurrentService from "#root/services/CurrentService.ts";
 import PrismService from "#root/services/PrismService.ts";
 import ChannelSessionCache from "#root/services/discord/ChannelSessionCache.ts";
 import type { extractContentFromMessages } from "#root/services/discord/ConversationExtractor.ts";
-import {
-  type ImageRules,
-  recordImageRules,
-} from "#root/services/discord/ImageRules.ts";
+import { recordImageRules } from "#root/services/discord/ImageRules.ts";
 import {
   buildMemoryParticipants,
   isVisibleToEveryone,
 } from "#root/services/discord/MemoryExtraction.ts";
 import { buildMessageAnnotation } from "#root/services/discord/MessageEnvelope.ts";
 import type { AttachmentPart } from "#root/services/discord/MessageEnvelope.ts";
-import type { TurnUsage } from "#root/services/discord/GeneratedReply.ts";
+import type {
+  GeneratedReply,
+  TurnUsage,
+} from "#root/services/discord/GeneratedReply.ts";
+import { recordDrawingCast } from "#root/services/looks/DrawingCasts.ts";
 import type { TransformedPrismResponse } from "#root/types/prism.ts";
 
 /**
- * Keep the in-world rules of the picture this reply posted, keyed to the
- * message that carries it. Fire-and-forget: a failed write loses the
- * rules of one picture, never the reply.
+ * Keep what a later edit of the picture this reply posted must know: its
+ * in-world rules and who is in it, keyed to the message that carries it.
+ * Fire-and-forget: a failed write loses that for one picture, never the
+ * reply.
  */
-export function keepPostedImageRules(
+export function keepPostedPicture(
   mongo: MongoClient,
   sentMessages: Message[],
-  rules: ImageRules | null,
-  imageBytes: Buffer | null,
-  parentMessageIds: string[],
+  {
+    imageRules,
+    image,
+    imageRuleParentIds = [],
+    castUserIds = [],
+  }: GeneratedReply,
 ): void {
-  if (!rules) return;
+  if (!imageRules && !castUserIds.length) return;
   const carrier = sentMessages.find((sentMessage) =>
     sentMessage.attachments?.some((attachment) =>
       Boolean(attachment.contentType?.startsWith("image/")),
     ),
   );
   if (!carrier) return;
-  recordImageRules(mongo, carrier, rules, imageBytes, parentMessageIds).catch(
-    (error: unknown) =>
-      console.warn(
-        `⚠️ [DiscordService] Could not keep image rules for ${carrier.id}: ${(error as Error)?.message ?? error}`,
-      ),
-  );
+  const notKept = (what: string) => (error: unknown) =>
+    console.warn(
+      `⚠️ [DiscordService] Could not keep ${what} for ${carrier.id}: ${(error as Error)?.message ?? error}`,
+    );
+  if (imageRules) {
+    recordImageRules(
+      mongo,
+      carrier,
+      imageRules,
+      image as Buffer | null,
+      imageRuleParentIds,
+    ).catch(notKept("image rules"));
+  }
+  if (castUserIds.length) {
+    recordDrawingCast(mongo, carrier, castUserIds).catch(
+      notKept("who was drawn"),
+    );
+  }
 }
 
 /**
