@@ -4,12 +4,15 @@
 import {
   askAboutLooks,
   CHANNEL_ID,
+  deleteMessages,
   GUILD_ID,
   keepLook,
   lookOf,
   VESPER,
   YAMZ,
 } from "./support/lookScene.ts";
+
+import { crc32 } from "node:zlib";
 
 import { Collection } from "discord.js";
 import sharp from "sharp";
@@ -23,8 +26,6 @@ vi.mock("#root/utilities/GuardedFetch.ts", () => ({
 
 const { giveLuposMyPicture } =
   await import("#root/commands/context/thisIsMe.ts");
-
-const { withdrawMessages } = await import("../LookUpkeep.ts");
 
 const attached = (contentType: string, name = "me") => ({
   url: `https://cdn.test/${name}`,
@@ -110,29 +111,45 @@ describe("giving him a picture", () => {
     expect((await sharp(bytes).metadata()).width).toBe(768);
   });
 
-  it("passes over a PNG that moves", async () => {
-    const chunk = Buffer.from(
-      "\0\0\0\x08acTL\0\0\0\x02\0\0\0\0\0\0\0\0",
-      "latin1",
-    );
+  it("tells a PNG that moves by its chunks, not by the words in it", async () => {
     const still = guardedFetch.getMockImplementation()!;
     const png = Buffer.from(await (await still()).arrayBuffer());
-    const afterHeader = 33;
-    const moving = Buffer.concat([
-      png.subarray(0, afterHeader),
-      chunk,
-      png.subarray(afterHeader),
-    ]);
-    guardedFetch.mockImplementation(
-      async () => new Response(new Uint8Array(moving)),
+    const withChunk = (type: string, data: string) => {
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(data.length);
+      const body = Buffer.from(type + data, "latin1");
+      const checksum = Buffer.alloc(4);
+      checksum.writeUInt32BE(crc32(body));
+      const header = 33;
+      return Buffer.concat([
+        png.subarray(0, header),
+        Buffer.concat([length, body, checksum]),
+        png.subarray(header),
+      ]);
+    };
+    const pictures: Record<string, Buffer> = {
+      moving: withChunk("acTL", "\0\0\0\x02\0\0\0\0"),
+      hidden: withChunk("acTL", "IDAT\0\0\0\0"),
+      wordy: withChunk("tEXt", "Comment\0acTL"),
+    };
+    guardedFetch.mockImplementation(async (url: string) => {
+      const picture = pictures[url.split("/").at(-1)!];
+      return new Response(new Uint8Array(picture));
+    });
+    const [moving, hidden, wordy] = Object.keys(pictures).map((name) =>
+      attached("image/png", name),
     );
-    expect(await give(VESPER)).toContain("no still picture");
+    expect(await give(VESPER, "", [moving, hidden])).toContain(
+      "no still picture",
+    );
     expect(askAboutLooks).not.toHaveBeenCalled();
+    expect(await give(VESPER, "", [moving, wordy])).toContain("will draw you");
+    expect(guardedFetch).toHaveBeenLastCalledWith(wordy.url, expect.anything());
   });
 
   it("keeps nothing of a message deleted while it is checked", async () => {
     askAboutLooks.mockImplementationOnce(async () => {
-      await withdrawMessages(["56"]);
+      await deleteMessages("56");
       return { problem: "none" };
     });
     expect(await give(VESPER, "image/png", undefined, "56")).toContain(

@@ -173,12 +173,35 @@ async function repliedToReference(
   return embeddedReference(reference.embeds ?? [], label);
 }
 
+/** A message some of the turn's pictures came from. */
+export interface SourceMessage {
+  messageId: string;
+  /** Those of its pictures that may be a drawing of his posted anew. */
+  uploads: Attachment[];
+}
+
+/** Where the pictures at `urls` came from: never the ones beside them. */
+function sourceOf(
+  carrier: Message,
+  urls: string[],
+  botId: string,
+): SourceMessage {
+  const files =
+    carrier.author?.id === botId
+      ? []
+      : [...(carrier.attachments?.values() ?? [])];
+  return {
+    messageId: carrier.id,
+    uploads: files.filter(({ url }) => urls.includes(url)),
+  };
+}
+
 /**
  * The pictures the message brings itself: its own, the one it replies to,
  * and the ones further up the reply chain, so a remix of a remix can
- * combine every image of the gag. `sourceIds` are the messages the last
- * two came from, whose in-world rules this turn must keep, and `uploads`
- * those of anyone but Lupos: a drawing of his may be posted anew in one.
+ * combine every image of the gag. `sources` say where each came from, for
+ * the in-world rules this turn must keep, those that win first: the picture
+ * replied to, the ones above it, then the message's own.
  */
 export async function messageReferences({
   message,
@@ -194,33 +217,38 @@ export async function messageReferences({
   botId: string;
 }): Promise<{
   references: ReferenceImage[];
-  sourceIds: string[];
-  uploads: Message[];
+  sources: SourceMessage[];
 }> {
   const references: ReferenceImage[] = [];
   const add = (reference: ReferenceImage) =>
     addReference(references, reference);
   const repliedToId = message.reference?.messageId;
-  const sourceIds = repliedToId ? [repliedToId] : [];
-  const carriers = [message];
-  ownReferences(message, pictures).forEach(add);
+  const sources: SourceMessage[] = [];
+  const addSource = (carrier: Message, urls: string[]) =>
+    sources.push(sourceOf(carrier, urls, botId));
+  const own = ownReferences(message, pictures);
+  own.forEach(add);
   if (repliedTo) {
     const replied = await repliedToReference(repliedTo, pictures, botId);
     if (replied) add(replied);
-    carriers.push(repliedTo);
+    addSource(repliedTo, replied ? [replied.url] : []);
     for (const { carrier, ...picture } of await earlierChainImages(
       repliedTo,
       botId,
       history,
       pictures,
     )) {
-      sourceIds.push(carrier.id);
-      carriers.push(carrier);
+      addSource(carrier, [picture.url]);
       add(picture);
     }
+  } else if (repliedToId) {
+    sources.push({ messageId: repliedToId, uploads: [] });
   }
-  const uploads = carriers.filter(({ author }) => author?.id !== botId);
-  return { references, sourceIds, uploads };
+  addSource(
+    message,
+    own.map(({ url }) => url),
+  );
+  return { references, sources };
 }
 
 /**

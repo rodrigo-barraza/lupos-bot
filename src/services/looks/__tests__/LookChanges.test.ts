@@ -5,6 +5,7 @@ import {
   askAboutLooks,
   askedBy,
   DAY,
+  deleteMessages,
   keepLook,
   kept,
   lookOf,
@@ -23,7 +24,6 @@ import type { PersonLook } from "#root/services/looks/LookRecord.ts";
 
 const { changeLook, manageLook } = await import("../LookChanges.ts");
 const { lookReceiptFor } = await import("../LookReceipt.ts");
-const { withdrawMessages } = await import("../LookUpkeep.ts");
 const { lookLine } = await import("../LookWords.ts");
 
 const log = {
@@ -161,9 +161,9 @@ describe("telling him", () => {
     expect(lookOf(VESPER)?.traits[0].sources).toMatchObject([
       { messageId: "71" },
     ]);
-    await withdrawMessages(["72", say(YAMZ, 1)]);
+    await deleteMessages("72", say(YAMZ, 1));
     expect(texts()).toEqual(["a wooden log"]);
-    await withdrawMessages(["71"]);
+    await deleteMessages("71");
     expect(texts()).toEqual([]);
   });
 
@@ -177,9 +177,9 @@ describe("telling him", () => {
       return changeLook(server().client, askedBy(YAMZ, what));
     };
     await both();
-    await withdrawMessages(["71"]);
+    await deleteMessages("71");
     expect(texts()).toEqual(["a red hat"]);
-    await withdrawMessages([say(YAMZ, 1)]);
+    await deleteMessages(say(YAMZ, 1));
     expect(texts()).toEqual([]);
   });
 });
@@ -264,12 +264,30 @@ describe("what he refuses", () => {
 
   it("is a look whose message is deleted while he checks it", async () => {
     askAboutLooks.mockImplementationOnce(async () => {
-      await withdrawMessages([say(MARIN, 5)]);
+      await deleteMessages(say(MARIN, 5));
       return { problem: "none", repeats: null };
     });
     await expect(tell(MARIN, log, 5)).rejects.toThrow("was deleted");
     expect(lookOf(VESPER)).toBeUndefined();
   });
+
+  it.each(["before he keeps it", "while he checks it"])(
+    "is a look whose follow-up is deleted %s",
+    async (when) => {
+      startTurn(YAMZ, 1, "lupos, hi", [
+        { id: "81", content: "vesper is a wooden log" },
+      ]);
+      const checked = async () => {
+        await deleteMessages("81");
+        return { problem: "none", repeats: null };
+      };
+      if (when.startsWith("before")) await checked();
+      else askAboutLooks.mockImplementationOnce(checked);
+      const telling = changeLook(server().client, askedBy(YAMZ, log));
+      await expect(telling).rejects.toThrow("was deleted");
+      expect(lookOf(VESPER)).toBeUndefined();
+    },
+  );
 
   it("is a look that is locked, or switched off", async () => {
     await manage(VESPER, { userId: VESPER, action: "lock" });

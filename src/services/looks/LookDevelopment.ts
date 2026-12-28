@@ -27,12 +27,12 @@ import {
   withOwnTrait,
 } from "#root/services/looks/LookRecord.ts";
 import {
+  assertStillPosted,
   type LookObservation,
   lookObservations,
   readLook,
   updateLook,
 } from "#root/services/looks/LookStore.ts";
-import { assertStillPosted } from "#root/services/looks/LookWithdrawals.ts";
 import { plainWords } from "#root/services/looks/LookWords.ts";
 
 /** The most people one night considers, and the remarks weighed for each. */

@@ -20,8 +20,8 @@ import {
 } from "#root/services/discord/ConversationExtractor.ts";
 import {
   type ImageRulesRecord,
-  rulesForMessages,
-  rulesForUploads,
+  type PictureSource,
+  rulesOf,
   uploadHashesOf,
 } from "#root/services/discord/ImageRules.ts";
 import {
@@ -36,7 +36,6 @@ import {
   referencesBlock,
 } from "#root/services/discord/ReferenceImages.ts";
 import type { ConversationPeople } from "#root/services/discord/ReplyTurnInput.ts";
-import type { DrawingSources } from "#root/services/looks/DrawingCasts.ts";
 
 // Canonical Lupos reference for self-portraits: a pinned still of the bot's
 // Discord profile avatar. Attaching it on self-portrait intent keeps him the
@@ -92,13 +91,10 @@ export function addSelfPortrait(references: ReferenceImage[], bot: User) {
  */
 async function imageRulesOf(
   localMongo: MongoClient,
-  { sourceIds, uploadHashes }: DrawingSources,
+  sources: PictureSource[],
 ): Promise<ImageRulesRecord[]> {
   try {
-    return [
-      ...(await rulesForMessages(localMongo, sourceIds)),
-      ...(await rulesForUploads(localMongo, uploadHashes)),
-    ];
+    return await rulesOf(localMongo, sources);
   } catch (error: unknown) {
     console.warn(
       `⚠️ [PromptBuilder] Image rules lookup failed: ${(error as Error)?.message ?? error}`,
@@ -273,23 +269,23 @@ export async function collectReferences({
   imageContext: string | null;
   imageRuleRecords: ImageRulesRecord[];
   /** The pictures it starts from. */
-  sources: DrawingSources;
+  sources: PictureSource[];
 }> {
   // The message's own pictures, the one it replies to and the ones
   // further up the chain; avatars and emojis join the list below.
-  const { references, sourceIds, uploads } = await messageReferences({
+  const { references, sources: carriers } = await messageReferences({
     message,
     repliedTo,
     pictures,
     history: recentMessages,
     botId,
   });
-  const sources = {
-    sourceIds,
-    uploadHashes: (
-      await Promise.all(uploads.map((upload) => uploadHashesOf(upload)))
-    ).flat(),
-  };
+  const sources = await Promise.all(
+    carriers.map(async ({ messageId, uploads }) => ({
+      messageId,
+      sha256s: await uploadHashesOf(uploads),
+    })),
+  );
   const imageRuleRecords = await imageRulesOf(localMongo, sources);
 
   // Caption attached/replied images and describe them in the context

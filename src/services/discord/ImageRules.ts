@@ -16,7 +16,7 @@
 
 import { createHash } from "node:crypto";
 
-import type { Message } from "discord.js";
+import type { Attachment, Message } from "discord.js";
 import type { MongoClient } from "mongodb";
 
 import { MONGO_DB_NAME } from "#root/constants.ts";
@@ -47,6 +47,14 @@ export interface ImageRulesRecord {
   rules: ImageRules;
   parentMessageIds: string[];
   createdAt: Date;
+}
+
+/** A picture an edit starts from: what is kept of it is found by either. */
+export interface PictureSource {
+  /** The message that carries it. */
+  messageId: string;
+  /** Its files' fingerprints, when it may be a drawing posted anew. */
+  sha256s: string[];
 }
 
 /** What a turn tells Prism about the pictures it may draw or edit. */
@@ -131,48 +139,44 @@ export function rulesFromToolResults(
   return found;
 }
 
-/** The records of these messages, in the order the ids were given. */
-export async function rulesForMessages(
+/** Matches what is kept of these pictures, by either of its keys. */
+export const keptOf = (sources: PictureSource[]) => ({
+  $or: [
+    { messageId: { $in: sources.map(({ messageId }) => messageId) } },
+    { sha256: { $in: sources.flatMap(({ sha256s }) => sha256s) } },
+  ],
+});
+
+/** The records of these pictures, in the order the pictures are given. */
+export async function rulesOf(
   mongo: MongoClient | null | undefined,
-  messageIds: string[],
+  sources: PictureSource[],
 ): Promise<ImageRulesRecord[]> {
-  const ids = [...new Set(messageIds.filter(Boolean))];
-  if (!mongo || ids.length === 0) return [];
-  const records = await collection(mongo)
-    .find({ messageId: { $in: ids } })
-    .toArray();
-  const byId = new Map(records.map((record) => [record.messageId, record]));
-  return ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : []));
+  if (!mongo || !sources.length) return [];
+  const records = await collection(mongo).find(keptOf(sources)).toArray();
+  const inOrder = sources
+    .flatMap(({ messageId, sha256s }) => [messageId, ...sha256s])
+    .flatMap((key) =>
+      records.filter(
+        ({ messageId, sha256 }) => messageId === key || sha256 === key,
+      ),
+    );
+  return [...new Set(inOrder)];
 }
 
-/** The fingerprints of the pictures uploaded with a message. */
+/** The fingerprints of pictures somebody uploaded. */
 export async function uploadHashesOf(
-  message: Message,
+  uploads: Attachment[],
   fetchBytes: (url: string) => Promise<Buffer | null> = fetchUploadBytes,
 ): Promise<string[]> {
-  const uploads = [...(message.attachments?.values() ?? [])]
-    .filter((attachment) => attachment.contentType?.startsWith("image/"))
-    .filter(
-      (attachment) => !attachment.size || attachment.size <= MAX_UPLOAD_BYTES,
-    )
-    .slice(0, MAX_UPLOADS_HASHED);
-  const hashes: string[] = [];
-  for (const upload of uploads) {
-    const bytes = await fetchBytes(upload.url);
-    if (bytes) hashes.push(sha256Of(bytes));
-  }
-  return hashes;
-}
-
-/** The records of pictures whose exact file was uploaded again. */
-export async function rulesForUploads(
-  mongo: MongoClient | null | undefined,
-  hashes: string[],
-): Promise<ImageRulesRecord[]> {
-  if (!mongo || hashes.length === 0) return [];
-  return collection(mongo)
-    .find({ sha256: { $in: hashes } })
-    .toArray();
+  const files = await Promise.all(
+    uploads
+      .filter(({ contentType }) => contentType?.startsWith("image/"))
+      .filter(({ size }) => !size || size <= MAX_UPLOAD_BYTES)
+      .slice(0, MAX_UPLOADS_HASHED)
+      .map(({ url }) => fetchBytes(url)),
+  );
+  return files.flatMap((bytes) => (bytes ? [sha256Of(bytes)] : []));
 }
 
 async function fetchUploadBytes(url: string): Promise<Buffer | null> {

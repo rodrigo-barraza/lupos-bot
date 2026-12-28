@@ -5,10 +5,8 @@
 import type { Guild } from "discord.js";
 import type { MongoClient } from "mongodb";
 
-import {
-  drawnIn,
-  type DrawingSources,
-} from "#root/services/looks/DrawingCasts.ts";
+import type { PictureSource } from "#root/services/discord/ImageRules.ts";
+import { drawnIn } from "#root/services/looks/DrawingCasts.ts";
 import { castBlock, castOf } from "#root/services/looks/LookCast.ts";
 
 export interface TurnCast {
@@ -33,7 +31,7 @@ export async function castForTurn({
 }: {
   guild: Guild | null;
   userIds: string[];
-  sources: DrawingSources;
+  sources: PictureSource[];
   mongo: MongoClient;
 }): Promise<TurnCast> {
   const drawnUserIds = await drawnIn(mongo, sources);

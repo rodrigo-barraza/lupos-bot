@@ -279,15 +279,14 @@ export class SteerableTurn {
       }));
   }
 
-  /** The follow-ups the model has read so far, but for the deleted ones. */
+  /**
+   * The follow-ups the model has read so far, deleted ones too: what he does
+   * next may still come from one, and is not to be put down to another.
+   */
   readFollowUps(): Message[] {
     const { read } = this.run;
     return this.folds
-      .filter(
-        ({ inputId, message }) =>
-          read.has(inputId ?? "") &&
-          !DiscordState.isMessageCancelled(message.id),
-      )
+      .filter(({ inputId }) => read.has(inputId ?? ""))
       .map(({ message }) => message);
   }
 

@@ -10,6 +10,8 @@
 import type { Collection, Document } from "mongodb";
 
 import MongoService from "#root/services/MongoService.ts";
+import { ActionError } from "#root/services/discord/AgentActionGuards.ts";
+import DiscordState from "#root/services/discord/DiscordState.ts";
 import {
   emptyLook,
   isBlankLook,
@@ -73,6 +75,16 @@ export const looks = () => collection<PersonLook>("PersonLooks");
 export const lookChanges = () => collection<LookChange>("PersonLookChanges");
 export const lookObservations = () =>
   collection<LookObservation>("PersonLookObservations");
+
+/**
+ * Refuses what came from a message deleted while it was checked: what is
+ * kept already is taken out as that happens (LookUpkeep), and this isn't yet.
+ */
+export function assertStillPosted(messageIds: string[]): void {
+  if (messageIds.some((id) => DiscordState.isMessageCancelled(id))) {
+    throw new ActionError(410, "the message it came from was deleted");
+  }
+}
 
 const lookOf = (found: (PersonLook & Document) | null) => {
   if (!found) return null;

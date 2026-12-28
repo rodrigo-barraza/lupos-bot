@@ -17,6 +17,7 @@ import type { Collection, Message } from "discord.js";
 import BotSettingsService from "#root/services/BotSettingsService.ts";
 import CensorService from "#root/services/CensorService.ts";
 import { mayBeRepeated } from "#root/services/discord/ChannelVisibility.ts";
+import DiscordState from "#root/services/discord/DiscordState.ts";
 import { askAboutLooks } from "#root/services/looks/LookQuestion.ts";
 import { DAY_MS, erased } from "#root/services/looks/LookRecord.ts";
 import {
@@ -25,7 +26,6 @@ import {
   readLooks,
   updateLook,
 } from "#root/services/looks/LookStore.ts";
-import { isWithdrawn } from "#root/services/looks/LookWithdrawals.ts";
 import { plainWords } from "#root/services/looks/LookWords.ts";
 import BoundedMap from "#root/utilities/BoundedMap.ts";
 import { hasGatewayIntent } from "#root/wrappers/DiscordWrapper.ts";
@@ -138,7 +138,7 @@ async function keepRemarks(guildId: string, remarks: NoticedRemark[]) {
     const { off, erasedAt } = looks.get(aboutUserId) ?? {};
     const saidAt = new Date(message.createdTimestamp);
     if (off || (erasedAt && saidAt <= erasedAt)) continue;
-    if (isWithdrawn(message.id)) continue;
+    if (DiscordState.isMessageCancelled(message.id)) continue;
     await lookObservations().updateOne(
       { guildId, aboutUserId, messageId: message.id } as never,
       {

@@ -654,7 +654,7 @@ describe("a reply during its author's running turn", () => {
 });
 
 describe("the follow-ups he has read", () => {
-  it("are those the model saw, but for the deleted ones", async () => {
+  it("are those the model saw, one deleted since too", async () => {
     const { turn } = streamingTurn();
     const followUps = [fakeMessage(), fakeMessage(), fakeMessage()];
     for (const [index, followUp] of followUps.entries()) {
@@ -666,6 +666,6 @@ describe("the follow-ups he has read", () => {
       turn.observe({ type: "turn_input", id, boundary: "after_tools" });
     }
     DiscordState.markCancelled(followUps[1].id);
-    expect(turn.readFollowUps()).toEqual([followUps[0]]);
+    expect(turn.readFollowUps()).toEqual(followUps.slice(0, 2));
   });
 });

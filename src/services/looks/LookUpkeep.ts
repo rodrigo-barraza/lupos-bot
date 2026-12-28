@@ -22,7 +22,6 @@ import {
   looks,
   updateLook,
 } from "#root/services/looks/LookStore.ts";
-import { noteWithdrawn } from "#root/services/looks/LookWithdrawals.ts";
 
 /** Which of these messages were deleted on Discord. */
 async function deletedAmong(messageIds: string[]): Promise<Set<string>> {
@@ -135,7 +134,6 @@ async function forgetDeletedRemarks(): Promise<void> {
  * the night takes out what this could not.
  */
 export async function withdrawMessages(messageIds: string[]): Promise<void> {
-  noteWithdrawn(messageIds);
   try {
     await forgetRemarksIn(messageIds);
     const among = { $in: messageIds };

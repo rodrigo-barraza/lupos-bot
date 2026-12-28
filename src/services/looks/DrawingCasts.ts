@@ -12,7 +12,11 @@ import type { MongoClient } from "mongodb";
 
 import { MONGO_DB_NAME } from "#root/constants.ts";
 import { isSnowflake } from "#root/services/discord/AgentActionGuards.ts";
-import { sha256Of } from "#root/services/discord/ImageRules.ts";
+import {
+  keptOf,
+  type PictureSource,
+  sha256Of,
+} from "#root/services/discord/ImageRules.ts";
 
 interface DrawingCast {
   messageId: string;
@@ -26,29 +30,14 @@ interface DrawingCast {
 const collection = (mongo: MongoClient) =>
   mongo.db(MONGO_DB_NAME).collection<DrawingCast>("DrawingCasts");
 
-/** The drawings an edit starts from. */
-export interface DrawingSources {
-  /** The messages that carry them. */
-  sourceIds: string[];
-  /** The fingerprints of files uploaded with the request, or it replies to. */
-  uploadHashes: string[];
-}
-
 /** Everyone in these drawings. */
 export async function drawnIn(
   mongo: MongoClient | null | undefined,
-  { sourceIds, uploadHashes }: DrawingSources,
+  sources: PictureSource[],
 ): Promise<string[]> {
-  if (!mongo || (!sourceIds.length && !uploadHashes.length)) return [];
+  if (!mongo || !sources.length) return [];
   try {
-    const casts = await collection(mongo)
-      .find({
-        $or: [
-          { messageId: { $in: sourceIds } },
-          { sha256: { $in: uploadHashes } },
-        ],
-      })
-      .toArray();
+    const casts = await collection(mongo).find(keptOf(sources)).toArray();
     return [...new Set(casts.flatMap(({ userIds }) => userIds))];
   } catch (error: unknown) {
     console.warn(

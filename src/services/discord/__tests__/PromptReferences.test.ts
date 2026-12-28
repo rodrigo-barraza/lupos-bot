@@ -396,20 +396,23 @@ describe("the rules of the pictures being edited", () => {
 
   it("know a drawing of his somebody posted anew, when it is replied to", async () => {
     vi.stubGlobal("fetch", async () => new Response("a drawing"));
-    const find = (query: object) => ({
-      toArray: async () =>
-        JSON.stringify(query).includes(sha256Of(Buffer.from("a drawing")))
-          ? [{ messageId: "0", userIds: [BOB_ID] }]
-          : [],
+    onTestFinished(() => vi.unstubAllGlobals());
+    const sha256 = sha256Of(Buffer.from("a drawing"));
+    const collection = (name: string) => ({
+      findOne: async () => null,
+      find: (query: object) => ({
+        toArray: async () =>
+          name === "DrawingCasts" && JSON.stringify(query).includes(sha256)
+            ? [{ messageId: "0", userIds: [BOB_ID] }]
+            : [],
+      }),
     });
-    const collection = () => ({ findOne: async () => null, find });
     await buildAndGenerateReply(
       turn(asked("make it bigger", { reference: { messageId: "1" } }), {
         before: [said("1", carol, "look", picture())],
         localMongo: { db: () => ({ collection }) },
       }),
     );
-    vi.unstubAllGlobals();
     expect(sent().agentContext).toMatchObject({ drawnUserIds: [BOB_ID] });
   });
 

@@ -11,6 +11,7 @@ import { PermissionFlagsBits } from "discord.js";
 
 import {
   asClient,
+  CHANNEL_ID,
   conversationBody,
   GUILD_ID,
   makeChannel,
@@ -24,9 +25,9 @@ import {
   createFakeDb,
   type FakeCollection,
 } from "#root/services/__tests__/support/fakeMongo.ts";
+import DiscordState from "#root/services/discord/DiscordState.ts";
 import type { LookTrait, PersonLook } from "#root/services/looks/LookRecord.ts";
 import { openLookTurn } from "#root/services/looks/LookTurns.ts";
-import { forgetWithdrawals } from "#root/services/looks/LookWithdrawals.ts";
 
 const db = vi.hoisted(() => ({ current: null as unknown }));
 const askAboutLooks = vi.hoisted(() => vi.fn());
@@ -43,6 +44,10 @@ vi.mock("#root/services/CensorService.ts", () => ({
     containsFlaggedWords: (text: string) => /slurword/i.test(text),
   },
 }));
+
+const { forgetDeletedMessage } =
+  await import("#root/services/discord/DeletedMessageLogger.ts");
+const { withdrawMessages } = await import("#root/services/looks/LookUpkeep.ts");
 
 export { askAboutLooks };
 export {
@@ -135,6 +140,12 @@ export function server({ isPublic = true } = {}) {
   return { client: asClient(makeClient([guild])), guild, channel };
 }
 
+/** Discord tells that these messages were deleted. */
+export async function deleteMessages(...ids: string[]): Promise<void> {
+  for (const id of ids) forgetDeletedMessage(CHANNEL_ID, id);
+  await withdrawMessages(ids);
+}
+
 /**
  * He starts answering a member's message, which `words` are the text of;
  * the follow-ups are what they add while he does.
@@ -162,7 +173,7 @@ export const askedBy = (
   });
 
 beforeEach(() => {
-  forgetWithdrawals();
+  DiscordState.cancelledMessageIds.clear();
   fakeDb = createFakeDb();
   db.current = fakeDb;
   kept("PersonLooks").uniqueIndexes.push(["guildId", "userId"]);

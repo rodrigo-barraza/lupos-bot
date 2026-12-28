@@ -46,12 +46,12 @@ import {
   withPart,
 } from "#root/services/looks/LookRecord.ts";
 import {
+  assertStillPosted,
   forgetTracesOf,
   readLook,
   updateLook,
 } from "#root/services/looks/LookStore.ts";
 import { messageTelling } from "#root/services/looks/LookTurns.ts";
-import { assertStillPosted } from "#root/services/looks/LookWithdrawals.ts";
 import { plainWords } from "#root/services/looks/LookWords.ts";
 
 interface LookRequest extends ActionContext {
@@ -180,6 +180,8 @@ export async function changeLook(
     },
     async () => {
       const texts = readTexts(body.look, part);
+      // Now, before a follow-up he hasn't read can seem to have said it.
+      const toldIn = texts.map((text) => messageTelling(sourceMessageId, text));
       if (!(await mayBeRepeated(channel))) {
         throw new ActionError(403, "looks only change in public channels");
       }
@@ -192,7 +194,7 @@ export async function changeLook(
       const broughtBack = texts.length
         ? await assertKeepable({ part, texts, effect }, before.blocked, asker)
         : null;
-      const told = texts.map((text): LookTrait => {
+      const told = texts.map((text, index): LookTrait => {
         const now = new Date();
         return {
           part,
@@ -202,12 +204,7 @@ export async function changeLook(
           by: requester.id,
           held: asker.isSubject,
           invented: false,
-          sources: [
-            {
-              messageId: messageTelling(sourceMessageId, text),
-              channelId: channel.id,
-            },
-          ],
+          sources: [{ messageId: toldIn[index], channelId: channel.id }],
           setAt: now,
           lastSeenAt: now,
         };

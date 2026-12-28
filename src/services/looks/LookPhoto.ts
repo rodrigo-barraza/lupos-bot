@@ -16,8 +16,10 @@ import {
   assertStillHolds,
   type LookPhoto,
 } from "#root/services/looks/LookRecord.ts";
-import { updateLook } from "#root/services/looks/LookStore.ts";
-import { assertStillPosted } from "#root/services/looks/LookWithdrawals.ts";
+import {
+  assertStillPosted,
+  updateLook,
+} from "#root/services/looks/LookStore.ts";
 import { guardedFetch, readCapped } from "#root/utilities/GuardedFetch.ts";
 
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
@@ -38,6 +40,10 @@ const PHOTO_REFUSALS: Record<string, string> = {
   document: "That picture has personal details in it, so Lupos won't keep it.",
   nobody: "Lupos can't see anybody in that picture.",
 };
+
+const PNG_SIGNATURE_BYTES = 8;
+/** A chunk's length, type and checksum, around its data. */
+const PNG_CHUNK_FRAME_BYTES = 12;
 
 const CHECK_FAILED =
   "Lupos couldn't check that picture just now. Try again in a minute.";
@@ -63,12 +69,18 @@ async function download({ url }: Attachment): Promise<Buffer> {
 
 /**
  * Whether a PNG moves: only then is there an acTL chunk before the picture's
- * data. Sharp reads the first frame of one and calls it still.
+ * data. Sharp reads the first frame of one and calls it still. The chunks
+ * are walked by their lengths, since a text in one may say anything.
  */
 function isAnimatedPng(picture: Buffer): boolean {
   if (picture.toString("latin1", 1, 4) !== "PNG") return false;
-  const control = picture.indexOf("acTL");
-  return control >= 0 && control < picture.indexOf("IDAT");
+  let chunk = PNG_SIGNATURE_BYTES;
+  while (chunk + 8 <= picture.length) {
+    const type = picture.toString("latin1", chunk + 4, chunk + 8);
+    if (type === "acTL" || type === "IDAT") return type === "acTL";
+    chunk += picture.readUInt32BE(chunk) + PNG_CHUNK_FRAME_BYTES;
+  }
+  return false;
 }
 
 /** The first picture that doesn't move: its type won't say whether it does. */

@@ -13,8 +13,7 @@ import {
 } from "./support/lookScene.ts";
 
 import { ChannelType } from "discord.js";
-
-import type { DrawingSources } from "#root/services/looks/DrawingCasts.ts";
+import type { PictureSource } from "#root/services/discord/ImageRules.ts";
 
 const captionImages = vi.hoisted(() => vi.fn());
 vi.mock("#root/services/AIService.ts", () => ({ default: { captionImages } }));
@@ -115,12 +114,12 @@ describe("a turn that draws", () => {
       Buffer.from("a drawing"),
     );
     const { guild } = await scene();
-    const castFrom = (sources: DrawingSources, userIds = [VESPER, YAMZ]) =>
+    const castFrom = (sources: PictureSource[], userIds = [VESPER, YAMZ]) =>
       castForTurn({ guild: guild as never, userIds, sources, mongo });
     // The message that carries it, or its exact file posted anew.
     for (const sources of [
-      { sourceIds: ["77"], uploadHashes: [] },
-      { sourceIds: [], uploadHashes: [sha256Of(Buffer.from("a drawing"))] },
+      [{ messageId: "77", sha256s: [] }],
+      [{ messageId: "78", sha256s: [sha256Of(Buffer.from("a drawing"))] }],
     ]) {
       const cast = await castFrom(sources);
       expect(cast).toMatchObject({
@@ -147,7 +146,7 @@ describe("a turn that draws", () => {
       castForTurn({
         guild: guild as never,
         userIds: [YAMZ],
-        sources: { sourceIds: [], uploadHashes: [] },
+        sources: [],
         mongo,
       }),
     ).resolves.toEqual({

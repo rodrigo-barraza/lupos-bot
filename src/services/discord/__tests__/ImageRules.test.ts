@@ -7,7 +7,7 @@ import {
   isImageRules,
   mergeRules,
   rulesFromToolResults,
-  rulesForUploads,
+  rulesOf,
   sha256Of,
   uploadHashesOf,
 } from "#root/services/discord/ImageRules.ts";
@@ -108,29 +108,46 @@ describe("ImageRules", () => {
     );
   });
 
-  it("finds a posted picture again by the file somebody uploads", async () => {
+  it("fingerprints the pictures somebody uploaded, those it can read", async () => {
     const upload = (contentType: string, url: string, size = 3) => ({
       contentType,
       url,
       size,
     });
-    const message = {
-      attachments: new Map([
-        ["1", upload("video/mp4", "clip")],
-        ["2", upload("image/png", "huge", 1e9)],
-        ["3", upload("image/png", "gone")],
-        ["4", upload("image/png", "png")],
-      ]),
-    };
-    const hashes = await uploadHashesOf(message as never, async (url) =>
-      url === "gone" ? null : Buffer.from(url),
+    const hashes = await uploadHashesOf(
+      [
+        upload("video/mp4", "clip"),
+        upload("image/png", "huge", 1e9),
+        upload("image/png", "gone"),
+        upload("image/png", "png"),
+      ] as never,
+      async (url) => (url === "gone" ? null : Buffer.from(url)),
     );
     expect(hashes).toEqual([sha256Of(Buffer.from("png"))]);
-    const find = vi.fn(() => ({ toArray: async () => [record("1")] }));
+  });
+
+  it("gives rules in the order of the pictures, by message or by file", async () => {
+    const older = record("10", dragon);
+    const reposted = { ...record("20"), sha256: "file" };
+    const find = vi.fn(() => ({ toArray: async () => [older, reposted] }));
     const mongo = { db: () => ({ collection: () => ({ find }) }) } as never;
-    expect(await rulesForUploads(mongo, [])).toEqual([]);
+    expect(await rulesOf(mongo, [])).toEqual([]);
     expect(find).not.toHaveBeenCalled();
-    expect(await rulesForUploads(mongo, hashes)).toEqual([record("1")]);
-    expect(find).toHaveBeenCalledExactlyOnceWith({ sha256: { $in: hashes } });
+    const found = await rulesOf(mongo, [
+      { messageId: "30", sha256s: ["file"] },
+      { messageId: "10", sha256s: [] },
+      { messageId: "20", sha256s: [] },
+    ]);
+    expect(found).toEqual([reposted, older]);
+    expect(imageRulesContext(found, "")).toMatchObject({
+      rules: { creatorUserId: knight.creatorUserId },
+      sourceMessageIds: ["20", "10"],
+    });
+    expect(find).toHaveBeenCalledExactlyOnceWith({
+      $or: [
+        { messageId: { $in: ["30", "10", "20"] } },
+        { sha256: { $in: ["file"] } },
+      ],
+    });
   });
 });

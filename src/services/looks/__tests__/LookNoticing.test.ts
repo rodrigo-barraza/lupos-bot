@@ -16,8 +16,11 @@ import {
   YAMZ,
 } from "./support/lookScene.ts";
 
+import { EventEmitter } from "node:events";
+
 import {
   Collection,
+  Events,
   GatewayIntentBits,
   IntentsBitField,
   type Message,
@@ -31,6 +34,8 @@ vi.mock("#root/services/BotSettingsService.ts", () => ({
   default: { get: () => settings.guildIds },
 }));
 
+const { default: DeletedMessageLogger } =
+  await import("#root/services/discord/DeletedMessageLogger.ts");
 const { forgetWhatWasRead, noticeLooks } = await import("../LookNoticing.ts");
 
 const names: Record<string, string> = {
@@ -125,6 +130,31 @@ describe("noticing", () => {
       { remark: "a fox", saidAt: new Date(NOW) },
     ]);
   });
+
+  it.each(["one by one", "in a purge"])(
+    "notes nothing of messages deleted %s while he reads",
+    async (how) => {
+      const client = new EventEmitter();
+      DeletedMessageLogger.forgetOnDelete(client as never);
+      const messages = [said(YAMZ, "vesper is a log"), said(YAMZ, "a big one")];
+      askAboutLooks.mockImplementationOnce(async () => {
+        if (how === "in a purge") {
+          const purged = new Map(messages.map((each) => [each.id, each]));
+          client.emit(Events.MessageBulkDelete, purged, { id: CHANNEL_ID });
+        } else {
+          for (const each of messages) client.emit(Events.MessageDelete, each);
+        }
+        return {
+          remarks: [
+            { message: 1, about: YAMZ, remark: "a log" },
+            { message: 2, about: YAMZ, remark: "a big log" },
+          ],
+        };
+      });
+      await read(messages);
+      expect(remarks()).toEqual([]);
+    },
+  );
 
   it("drops remarks on people or messages it wasn't given, and slurs", async () => {
     askAboutLooks.mockResolvedValue({
