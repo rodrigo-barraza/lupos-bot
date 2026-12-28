@@ -125,13 +125,36 @@ describe("messageReferences", () => {
       attachments: [png("own")],
       repliesTo: repliedTo.id,
     });
-    const { references, sourceIds } = await referencesOf(message, repliedTo);
+    const { references, sources } = await referencesOf(message, repliedTo);
     expect(references.map(({ url }) => url)).toEqual([
       `${CDN}/own.png`,
       `${CDN}/theirs.png`,
     ]);
     expect(references[1].label).toContain("THE IMAGE BEING DISCUSSED");
-    expect(sourceIds).toEqual([repliedTo.id]);
+    expect(sources).toMatchObject([
+      { messageId: repliedTo.id, uploads: [{ url: `${CDN}/theirs.png` }] },
+      { messageId: message.id, uploads: [{ url: `${CDN}/own.png` }] },
+    ]);
+  });
+
+  it("says where only the pictures it shows came from", async () => {
+    const above = said({ attachments: [png("above"), png("beside-it")] });
+    const repliedTo = said({
+      attachments: [png("gone"), png("shown"), png("unshown")],
+      repliesTo: above.id,
+    });
+    const message = said({ repliesTo: repliedTo.id });
+    const { sources } = await referencesOf(
+      message,
+      repliedTo,
+      lookedUp([
+        [repliedTo, [{ url: `${CDN}/gone.png`, outcome: "unreadable" }]],
+      ]),
+      new Map([[above.id, above]]),
+    );
+    expect(sources.map(({ uploads }) => uploads.map(({ url }) => url))).toEqual(
+      [[`${CDN}/shown.png`], [`${CDN}/above.png`], []],
+    );
   });
 
   it("never hands Prism an embedded video whose address is not public", async () => {

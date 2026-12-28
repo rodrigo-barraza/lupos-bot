@@ -91,19 +91,27 @@ export interface FakeMessage {
   hasThread: boolean;
   thread: { url: string } | null;
   startThread: ReturnType<typeof vi.fn>;
+  author?: { id: string };
 }
 
 export function makeMessage(
   id = MESSAGE_ID,
   {
     existingThreadUrl,
+    authorId,
     content = "hello",
     system = false,
-  }: { existingThreadUrl?: string; content?: string; system?: boolean } = {},
+  }: {
+    existingThreadUrl?: string;
+    authorId?: string;
+    content?: string;
+    system?: boolean;
+  } = {},
 ): FakeMessage {
   return {
     id,
     url: `https://discord.com/channels/${GUILD_ID}/${CHANNEL_ID}/${id}`,
+    ...(authorId && { author: { id: authorId } }),
     content,
     embeds: [],
     editedTimestamp: null,
@@ -248,6 +256,7 @@ export function makeMember(options: FakeMemberOptions = {}) {
       bot: false,
     },
     nickname: options.nickname ?? null,
+    displayName: options.nickname ?? options.username ?? `user-${id.slice(-2)}`,
     permissions: new PermissionsBitField(options.guildFlags ?? []).freeze(),
     isCommunicationDisabled: () => options.timedOut ?? false,
     setNickname: vi.fn(async (nickname: string | null) => {

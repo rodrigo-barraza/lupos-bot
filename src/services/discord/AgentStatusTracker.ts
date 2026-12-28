@@ -52,6 +52,8 @@ const TOOL_STATUS_LABELS: Record<string, string> = {
   search_reddit: "👽 Trawling Reddit…",
   search_youtube: "📺 Scouring YouTube…",
   get_weather: "🌦️ Checking the sky…",
+  change_discord_look: "🪞 Picturing somebody anew…",
+  manage_discord_look: "🪞 Looking somebody up and down…",
   think: "🤔 Thinking…",
 };
 

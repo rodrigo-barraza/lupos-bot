@@ -46,7 +46,10 @@ import {
 import CensorService from "#root/services/CensorService.ts";
 import { visibleWords } from "#root/services/discord/MessageWords.ts";
 import { withLentContent } from "#root/services/discord/LentMessages.ts";
-import { firstPictureOf } from "#root/services/discord/ReplyChainImages.ts";
+import {
+  firstPictureOf,
+  hasPicture,
+} from "#root/services/discord/ReplyChainImages.ts";
 import {
   buildDiscordMessageEnvelope,
   toIsoTime,
@@ -277,6 +280,17 @@ export class SteerableTurn {
   }
 
   /**
+   * The follow-ups the model has read so far, deleted ones too: what he does
+   * next may still come from one, and is not to be put down to another.
+   */
+  readFollowUps(): Message[] {
+    const { read } = this.run;
+    return this.folds
+      .filter(({ inputId }) => read.has(inputId ?? ""))
+      .map(({ message }) => message);
+  }
+
+  /**
    * Close the turn, wait for any fold still being posted, and return the
    * folds Prism took but this turn's delivered reply did not answer —
    * the caller queues those as their own turns.
@@ -335,16 +349,6 @@ function attachmentPartsOf(message: Message): {
 }
 
 /** The message a follow-up replies to, as the channel cache holds it. */
-function hasPicture(message: Message): boolean {
-  return (
-    !!message.attachments?.some((a) =>
-      (a.contentType ?? "").startsWith("image/"),
-    ) ||
-    (message.stickers?.size ?? 0) > 0 ||
-    !!firstPictureOf(message)
-  );
-}
-
 function cachedQuoteOf(message: Message): Message | undefined {
   const referenceId = message.reference?.messageId;
   if (!referenceId) return undefined;

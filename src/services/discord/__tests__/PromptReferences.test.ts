@@ -33,6 +33,8 @@ const DiscordUtilityService = (
 ).default;
 const { buildAndGenerateReply } = await import("../PromptBuilder.ts");
 
+const { sha256Of } = await import("../ImageRules.ts");
+
 const PICTURE = "https://cdn.discordapp.com/attachments/1/2/a.png";
 const picture = () => ({
   attachments: new Collection([
@@ -261,6 +263,67 @@ describe("Lupos himself", () => {
   });
 });
 
+describe("whoever wrote the message being replied to", () => {
+  const theirs = said("1", bob, "I am the king of soup");
+  const reply = (content: string, before = [theirs], extra: object = {}) =>
+    turn(asked(content, { reference: { messageId: "1" }, ...extra }), {
+      before,
+      participantsMembersCollection: collectionOf(memberOf(bob)),
+    });
+
+  it.each(["draw this", "draw this guy", `draw <@${BOB_ID}> as a king`])(
+    "is drawn when the drawing is of them: %s",
+    async (words) => {
+      await buildAndGenerateReply(reply(words));
+      expect(picturesSent()).toEqual([avatarOf(bob)]);
+      expect(sent().agentContext).toMatchObject({ castUserIds: [BOB_ID] });
+    },
+  );
+
+  it("is not when it is of their picture, or of somebody else", async () => {
+    await buildAndGenerateReply(
+      reply("draw this", [said("1", bob, "my cat", picture())]),
+    );
+    expect(picturesSent()).toEqual([PICTURE]);
+    expect(sent().agentContext).not.toHaveProperty("castUserIds");
+  });
+
+  it("is not when the drawing has nothing to do with them", async () => {
+    await buildAndGenerateReply(reply("draw a castle"));
+    expect(picturesSent()).toEqual([]);
+    expect(sent().agentContext).not.toHaveProperty("castUserIds");
+  });
+
+  it.each([
+    ["hugs", []],
+    ["and I hug", [BOB_ID]],
+  ])("gives way to the people it tags: %s", async (words, author) => {
+    const about = said("1", bob, `<@${CAROL_ID}> ${words} <@${DAVE_ID}>`, {
+      mentions: { users: collectionOf(carol, dave) },
+    });
+    await buildAndGenerateReply(reply("draw this", [about]));
+    expect(sent().agentContext.castUserIds).toEqual([
+      CAROL_ID,
+      DAVE_ID,
+      ...author,
+    ]);
+  });
+});
+
+describe("the message a look may be changed by", () => {
+  it("is the one that asked him", async () => {
+    await buildAndGenerateReply(turn(asked("bobby is a log from now on")));
+    expect(sent().agentContext).toMatchObject({ sourceMessageId: TRIGGER_ID });
+  });
+
+  it("is none when nobody asked, or nobody posted it", async () => {
+    await buildAndGenerateReply(
+      turn(asked("bobby is a log"), { replyMode: "ambient" }),
+    );
+    expect(sent().agentContext).not.toHaveProperty("sourceMessageId");
+  });
+});
+
 describe("the order of the pictures", () => {
   it("is the message's own, the tagged, the named, then the emojis", async () => {
     const EMOJI_ID = "111111111111111111";
@@ -320,6 +383,37 @@ describe("the rules of the pictures being edited", () => {
       imageRules: { mode: "edit", sourceMessageIds: ["1"] },
     });
     expect(reply.imageRuleParentIds).toEqual(["1"]);
+  });
+
+  it("go with who was drawn, when the edit asks for nobody", async () => {
+    const rules = { creatorUserId: null, subjects: [] };
+    await buildAndGenerateReply(
+      edit(mongoWith(() => [{ messageId: "1", userIds: [BOB_ID], rules }])),
+    );
+    expect(sent().agentContext).toMatchObject({ drawnUserIds: [BOB_ID] });
+    expect(sent().agentContext).not.toHaveProperty("castUserIds");
+  });
+
+  it("know a drawing of his somebody posted anew, when it is replied to", async () => {
+    vi.stubGlobal("fetch", async () => new Response("a drawing"));
+    onTestFinished(() => vi.unstubAllGlobals());
+    const sha256 = sha256Of(Buffer.from("a drawing"));
+    const collection = (name: string) => ({
+      findOne: async () => null,
+      find: (query: object) => ({
+        toArray: async () =>
+          name === "DrawingCasts" && JSON.stringify(query).includes(sha256)
+            ? [{ messageId: "0", userIds: [BOB_ID] }]
+            : [],
+      }),
+    });
+    await buildAndGenerateReply(
+      turn(asked("make it bigger", { reference: { messageId: "1" } }), {
+        before: [said("1", carol, "look", picture())],
+        localMongo: { db: () => ({ collection }) },
+      }),
+    );
+    expect(sent().agentContext).toMatchObject({ drawnUserIds: [BOB_ID] });
   });
 
   it("are left out when they can't be read", async () => {

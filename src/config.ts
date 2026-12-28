@@ -170,6 +170,16 @@ const config = {
   // Mongo-backed CHANNEL_IDS_AMBIENT list once (BotSettingsService);
   // after that it is edited through /bot/settings. Unset ⇒ off everywhere.
   CHANNEL_IDS_AMBIENT: parseCommaSeparated("CHANNEL_IDS_AMBIENT"),
+  // ── Looks ─────────────────────────────────────────────────────
+  // Servers where Lupos notices how members say they look and develops
+  // his picture of them himself (services/looks). Seeds the Mongo-backed
+  // list once; after that it is edited through /bot/settings, and taking
+  // a server out switches it off there. Set but empty ⇒ off everywhere.
+  GUILD_IDS_LOOKS_NOTICED: parseCommaSeparated(
+    process.env.GUILD_IDS_LOOKS_NOTICED === undefined
+      ? "GUILD_ID_PRIMARY"
+      : "GUILD_IDS_LOOKS_NOTICED",
+  ),
   // The "should he chime in?" classifier's provider type (OPENAI,
   // GOOGLE, …) and model. Unset ⇒ the cheapest configured model
   // (LANGUAGE_MODEL_OPENAI_LOW on OpenAI, else the type's fast model).

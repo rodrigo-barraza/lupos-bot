@@ -20,8 +20,9 @@ import {
 } from "#root/services/discord/ConversationExtractor.ts";
 import {
   type ImageRulesRecord,
-  rulesForMessages,
-  rulesForUploads,
+  type PictureSource,
+  rulesOf,
+  uploadHashesOf,
 } from "#root/services/discord/ImageRules.ts";
 import {
   type PicturesByMessage,
@@ -90,17 +91,10 @@ export function addSelfPortrait(references: ReferenceImage[], bot: User) {
  */
 async function imageRulesOf(
   localMongo: MongoClient,
-  ruledSourceIds: string[],
-  message: Message,
-  hasImageAttachments: boolean,
+  sources: PictureSource[],
 ): Promise<ImageRulesRecord[]> {
   try {
-    return [
-      ...(await rulesForMessages(localMongo, ruledSourceIds)),
-      ...(hasImageAttachments
-        ? await rulesForUploads(localMongo, message)
-        : []),
-    ];
+    return await rulesOf(localMongo, sources);
   } catch (error: unknown) {
     console.warn(
       `⚠️ [PromptBuilder] Image rules lookup failed: ${(error as Error)?.message ?? error}`,
@@ -118,7 +112,10 @@ interface Avatar {
 interface AvatarSearch {
   message: Message;
   botId: string;
-  /** Who the message replies to: their avatar is not what it is about. */
+  /**
+   * Who the message replies to, unless they are to be drawn: the reply tags
+   * them by itself, and their avatar is not what it is about.
+   */
   repliedUserId: string | undefined;
   people: ConversationPeople;
 }
@@ -179,7 +176,7 @@ async function addAvatars(
   peopleToDraw: Set<string>,
   search: AvatarSearch,
 ) {
-  const { message, botId, repliedUserId } = search;
+  const { message, botId } = search;
   // Track which user IDs have already had their avatar added to prevent
   // duplicates across tagged mentions and untagged name-match paths.
   const avatarUserIdsAdded = new Set<string>();
@@ -203,8 +200,7 @@ async function addAvatars(
   for (const matchedId of peopleToDraw) {
     // Skip if already handled by @mention above
     if (avatarUserIdsAdded.has(matchedId)) continue;
-    // Skip bot and replied-to user
-    if (matchedId === botId || matchedId === repliedUserId) continue;
+    if (matchedId === botId) continue;
     const url = await avatarOfNamed(matchedId, search);
     if (url) named.push({ userId: matchedId, url });
   }
@@ -252,7 +248,6 @@ export async function collectReferences({
   people,
   peopleToDraw,
   pictures,
-  hasImageAttachments,
   emojisInMessagePromise,
   localMongo,
   endStage,
@@ -265,7 +260,6 @@ export async function collectReferences({
   /** Those found by name, group or self-reference (PeopleToDraw). */
   peopleToDraw: Set<string>;
   pictures: PicturesByMessage;
-  hasImageAttachments: boolean;
   /** Started before the prompt was; its captions depend on nothing here. */
   emojisInMessagePromise: Promise<MessageEmojis>;
   localMongo: MongoClient;
@@ -274,32 +268,39 @@ export async function collectReferences({
   references: ReferenceImage[];
   imageContext: string | null;
   imageRuleRecords: ImageRulesRecord[];
+  /** The pictures it starts from. */
+  sources: PictureSource[];
 }> {
   // The message's own pictures, the one it replies to and the ones
   // further up the chain; avatars and emojis join the list below.
-  const { references, sourceIds } = await messageReferences({
+  const { references, sources: carriers } = await messageReferences({
     message,
     repliedTo,
     pictures,
     history: recentMessages,
     botId,
   });
-  const imageRuleRecords = await imageRulesOf(
-    localMongo,
-    sourceIds,
-    message,
-    hasImageAttachments,
+  const sources = await Promise.all(
+    carriers.map(async ({ messageId, uploads }) => ({
+      messageId,
+      sha256s: await uploadHashesOf(uploads),
+    })),
   );
+  const imageRuleRecords = await imageRulesOf(localMongo, sources);
 
   // Caption attached/replied images and describe them in the context
   await lookUpReferences(references, localMongo, { askedBy: message });
   const imageContext = referencesBlock(references);
   endStage("refs");
 
+  const repliedUserId = repliedTo?.author?.id;
   await addAvatars(references, peopleToDraw, {
     message,
     botId,
-    repliedUserId: repliedTo?.author?.id,
+    repliedUserId:
+      repliedUserId && !peopleToDraw.has(repliedUserId)
+        ? repliedUserId
+        : undefined,
     people,
   });
   endStage("avatars");
@@ -308,5 +309,5 @@ export async function collectReferences({
   endStage("emoji");
   await addEmojis(references, emojisInMessage);
 
-  return { references, imageContext, imageRuleRecords };
+  return { references, imageContext, imageRuleRecords, sources };
 }

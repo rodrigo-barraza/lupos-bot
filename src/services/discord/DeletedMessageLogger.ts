@@ -6,7 +6,8 @@
 // 2. Marking it as cancelled for in-flight processing
 // 3. Soft-deleting it in MongoDB (isDeleted + deletedAt) so the
 //    Messages collection retains a full audit trail
-// 4. Reporting it in the #deleted-messages audit channel
+// 4. Taking what came from it out of the looks (LookUpkeep)
+// 5. Reporting it in the #deleted-messages audit channel
 //    (DeletedMessageAudit)
 //
 // Every step works from the id alone: Discord sends no more than that for
@@ -41,6 +42,7 @@ import DeletedMessageAudit, {
   deletedFromMessage,
 } from "#root/services/discord/DeletedMessageAudit.ts";
 import { errorMessage } from "#root/services/discord/errors.ts";
+import { withdrawMessages } from "#root/services/looks/LookUpkeep.ts";
 
 /**
  * Forget a deleted message in this process, by its id alone: its queued
@@ -120,6 +122,7 @@ function isAudited(guildId: string | null, channelId: string): boolean {
  * - Removes from pending queue
  * - Marks as cancelled for in-flight processing
  * - Soft-deletes in MongoDB (sets isDeleted + deletedAt)
+ * - Takes what came from it out of the looks
  * - Posts audit embed in #deleted-messages, from the archive's copy when
  *   this process no longer holds the message
  */
@@ -130,6 +133,7 @@ async function handleMessageDelete(
 ) {
   forgetDeletedMessage(message.channelId, message.id);
   await markDeleted(mongo, [message.id]);
+  await withdrawMessages([message.id]);
 
   if (!isAudited(message.guildId, message.channelId)) return;
   const deleted = message.partial
@@ -151,6 +155,7 @@ async function handleMessageBulkDelete(
   const messageIds = [...messages.keys()];
   for (const id of messageIds) forgetDeletedMessage(channel.id, id);
   await markDeleted(mongo, messageIds);
+  await withdrawMessages(messageIds);
   if (isAudited(channel.guildId, channel.id)) {
     DeletedMessageAudit.reportCount(client, channel.id, messageIds.length);
   }

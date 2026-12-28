@@ -35,6 +35,7 @@ import {
 } from "#root/services/discord/ImageIntent.ts";
 import type { PicturesByMessage } from "#root/services/discord/MessagePictures.ts";
 import {
+  castIdsOf,
   findPeopleToDraw,
   wordsOf,
 } from "#root/services/discord/PeopleToDraw.ts";
@@ -55,6 +56,7 @@ import {
   addSelfPortrait,
   collectReferences,
 } from "#root/services/discord/TurnReferences.ts";
+import { castForTurn } from "#root/services/looks/TurnCast.ts";
 import { prefetch } from "#root/utilities/PromiseMemo.ts";
 
 /**
@@ -158,6 +160,7 @@ async function readDrawing({
   /** The people it is about who were not tagged, by user id. */
   peopleToDraw: Set<string>;
   isBotSelfPortraitRequest: boolean;
+  isDrawing: boolean;
 }> {
   const repliedToBotImage = isBotImage(repliedTo, botId);
 
@@ -176,6 +179,7 @@ async function readDrawing({
         recentMessages,
         botId,
         people,
+        repliedTo,
         repliedToBotImage,
       })
     : new Set<string>();
@@ -189,12 +193,16 @@ async function readDrawing({
   // the reason isBotImage gives: the replied-to image is the subject.
   const isBotSelfPortraitRequest =
     !repliedToBotImage && hasBotSelfPortraitRegex(wordsOf(message));
-  return { peopleToDraw, isBotSelfPortraitRequest };
+  return {
+    peopleToDraw,
+    isBotSelfPortraitRequest,
+    isDrawing: isLikelyImageRequest,
+  };
 }
 
 /** What the agent is sent, and what reading its answer needs of the prompt. */
 async function buildPrompt(
-  input: Omit<ReplyTurnInput, "replyMode" | "timings">,
+  { replyMode, ...input }: Omit<ReplyTurnInput, "timings">,
   bot: User,
   emojisInMessagePromise: ReturnType<typeof extractEmojisFromAllMessage>,
   endStage: (stage: string) => void,
@@ -229,21 +237,22 @@ async function buildPrompt(
   endStage("dossier");
 
   const repliedTo = await repliedToMessage(message, recentMessages);
-  const { peopleToDraw, isBotSelfPortraitRequest } = await readDrawing({
-    message,
-    messageText,
-    hasImageAttachments,
-    recentMessages,
-    repliedTo,
-    botId: bot.id,
-    people: input,
-  });
+  const { peopleToDraw, isBotSelfPortraitRequest, isDrawing } =
+    await readDrawing({
+      message,
+      messageText,
+      hasImageAttachments,
+      recentMessages,
+      repliedTo,
+      botId: bot.id,
+      people: input,
+    });
 
   systemPrompt += describeOthers(message, recentMessages, input);
   systemPrompt += describeEmojis(input.messagesEmojisCollection);
   const participantUserIds = participantUserIdsOf(message, input, session);
 
-  const { references, imageContext, imageRuleRecords } =
+  const { references, imageContext, imageRuleRecords, sources } =
     await collectReferences({
       message,
       botId: bot.id,
@@ -252,13 +261,22 @@ async function buildPrompt(
       people: input,
       peopleToDraw,
       pictures: input.messagesImagesCollection as unknown as PicturesByMessage,
-      hasImageAttachments,
       emojisInMessagePromise,
       localMongo,
       endStage,
     });
+  // "Make it night time" asks for no person, and is still an edit of a
+  // drawing whose people stay as they are.
+  const cast = await castForTurn({
+    guild: message.guild,
+    userIds: isDrawing ? castIdsOf(message, peopleToDraw, repliedTo) : [],
+    sources,
+    mongo: localMongo,
+  });
   const agentContext = await buildAgentContext({
     message,
+    isAddressed: replyMode !== "ambient",
+    cast,
     systemPrompt,
     serverContext,
     imageContext,
@@ -335,7 +353,7 @@ export async function buildAndGenerateReply({
   emojisInMessagePromise.catch(() => {}); // surfaces at its await
   try {
     const prompt = await buildPrompt(
-      input,
+      { ...input, replyMode },
       bot,
       emojisInMessagePromise,
       endStage,

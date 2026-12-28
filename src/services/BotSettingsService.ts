@@ -29,6 +29,9 @@ export const MANAGED_LIST_KEYS = [
   // Channels where Lupos may interject without being addressed (seeded
   // empty ⇒ off everywhere) — see AmbientInterjection.
   "CHANNEL_IDS_AMBIENT",
+  // Servers where he notices looks himself and develops them at night —
+  // see LookNoticing.
+  "GUILD_IDS_LOOKS_NOTICED",
 ] as const;
 export type ManagedListKey = (typeof MANAGED_LIST_KEYS)[number];
 

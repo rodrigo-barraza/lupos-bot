@@ -11,6 +11,7 @@ import {
   type ImageRules,
   rulesFromToolResults,
 } from "#root/services/discord/ImageRules.ts";
+import { castFromToolResults } from "#root/services/looks/DrawingCasts.ts";
 import { extractDisplayMediaUrl } from "#root/services/discord/TurnMedia.ts";
 
 /** What an answer took, as Prism's reply states it. */
@@ -43,6 +44,8 @@ export interface GeneratedReply {
   imageRules?: ImageRules | null;
   /** The ruled pictures' messages this turn's picture was drawn from. */
   imageRuleParentIds?: string[];
+  /** The members drawn in the posted picture (DrawingCasts). */
+  castUserIds?: string[];
   /** The model, tokens and cost of the turn, for the reply's metrics. */
   spent?: TurnUsage;
   /**
@@ -112,7 +115,10 @@ export function extractGenerateImagePrompt(
  */
 export function pictureOf(
   response: Pick<AgentResponse, "images" | "toolCalls" | "toolResults">,
-): Pick<GeneratedReply, "image" | "imageUrl" | "imagePrompt" | "imageRules"> {
+): Pick<
+  GeneratedReply,
+  "image" | "imageUrl" | "imagePrompt" | "imageRules" | "castUserIds"
+> {
   const last = response.images?.at(-1);
   // A streamed picture is a minio:// reference, resolved as it is posted.
   const image = last?.data ? Buffer.from(last.data, "base64") : null;
@@ -138,5 +144,6 @@ export function pictureOf(
       extractGenerateImagePrompt(drawings) ??
       extractGenerateImagePrompt(response.toolCalls),
     imageRules: rulesFromToolResults(drawings),
+    castUserIds: castFromToolResults(drawings),
   };
 }

@@ -18,6 +18,7 @@ import DiscordUtilityService from "#root/services/DiscordUtilityService.ts";
 // Importing BirthdayOnboarding also registers its "birthday-month-" button handler
 import BirthdayOnboarding from "#root/services/discord/BirthdayOnboarding.ts";
 import { generateRolesEmbedMessage } from "#root/services/discord/RolePicker.ts";
+import { forgetPerson } from "#root/services/looks/LookStore.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 
 // Whenever a new member joins the server
@@ -121,6 +122,12 @@ export async function luposOnGuildMemberRemove(
   mongo: MongoClient,
   member: GuildMember,
 ) {
+  // The nightly upkeep forgets them too, should this fail.
+  await forgetPerson(member.guild.id, member.id).catch((error: unknown) =>
+    console.warn(
+      `🪞 [luposOnGuildMemberRemove] The look of ${member.id} was not forgotten yet: ${(error as Error)?.message ?? error}`,
+    ),
+  );
   if (member.guild.id === (config.GUILD_ID_PRIMARY as string)) {
     if (config.CHANNEL_ID_LEAVERS) {
       const leaversLogChannel = DiscordUtilityService.getChannelById(

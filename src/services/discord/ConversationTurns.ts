@@ -39,6 +39,7 @@ import {
   REPLY_CHAIN_DEPTH,
 } from "#root/services/discord/ReplyChainImages.ts";
 import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
+import { withoutReceipts } from "#root/services/looks/LookReceipt.ts";
 
 /** What a member's message says, and what it replies to. */
 interface CollectedParts {
@@ -189,11 +190,13 @@ function botTurnsOf(
   // attachment context), and prism's harness strips empty assistant
   // turns on some iterations but not others, which mutates history
   // bytes mid-session and busts the provider prompt cache.
-  if (recentMessage.content?.trim()) {
+  // A look's receipt is the code's line, not something he said.
+  const said = withoutReceipts(recentMessage.content ?? "");
+  if (said.trim()) {
     turns.push({
       role: "assistant",
       name: DiscordUtilityService.getUsernameNoSpaces(recentMessage),
-      content: recentMessage.content,
+      content: said,
     });
   }
 

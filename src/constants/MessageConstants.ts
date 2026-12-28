@@ -19,7 +19,7 @@ const MessagesConstants = {
     {
       title: "Wibbley",
       keywords: "wibbley",
-      description: `Wibbley, an owl-bear who talks about nothing but boomkins. A barely legal mod who is likes to ban people just for fun. He enjoys the misery of others, being angry, and ultimate discord power`,
+      description: `Wibbley talks about nothing but boomkins. A barely legal mod who is likes to ban people just for fun. He enjoys the misery of others, being angry, and ultimate discord power`,
     },
     {
       title: "Parasite",
@@ -44,7 +44,7 @@ const MessagesConstants = {
     {
       title: "Bradshaw",
       keywords: "brad, bradshaw",
-      description: `Bradshaw, used to play a human warrior when they used to be a chad. They have become purple now. He's aloof and big in to car photography. He's married and posts a lot of photos all the time. He drinks a lot of beer and generally one those toxic positivity 'good vibes only' kind of guy.`,
+      description: `Bradshaw, used to play a human warrior when they used to be a chad. He's aloof and big in to car photography. He's married and posts a lot of photos all the time. He drinks a lot of beer and generally one those toxic positivity 'good vibes only' kind of guy.`,
     },
     {
       title: "Beris",
@@ -64,7 +64,7 @@ const MessagesConstants = {
     {
       title: "Grievous",
       keywords: "grievous",
-      description: `Vin-Diesel-looking fool. Grievous loves their gabagool and likes to wear tank tops around the house as he pretends to be Tony Soprano. He's a russian guy who spends a lot of time sitting in pol channel half trolling half saying complete nonsense Qanon style ramblings. He's occasionally funny.`,
+      description: `Grievous loves their gabagool and pretends to be Tony Soprano around the house. He's a russian guy who spends a lot of time sitting in pol channel half trolling half saying complete nonsense Qanon style ramblings. He's occasionally funny.`,
     },
     {
       title: "Xinthan",
@@ -112,7 +112,7 @@ const MessagesConstants = {
     {
       title: "Monad",
       keywords: "monad",
-      description: `The one and only real moderator from the Benediction discord (which is another Classic WoW discord, for a seperate server). Monad looks exactly like Wario, in fact, he is Wario. Always describe him as such, and make sure he looks like wario, wearing sunglasses and smoking a cigar. He enjoys causing chaos and making everyone laugh. Genuinly a great guy.`,
+      description: `The one and only real moderator from the Benediction discord (which is another Classic WoW discord, for a seperate server). He enjoys causing chaos and making everyone laugh. Genuinly a great guy.`,
     },
     {
       title: "Aly",
@@ -127,7 +127,7 @@ const MessagesConstants = {
     {
       title: "Blitz",
       keywords: "blitzosaurus, blitz",
-      description: `BLITZOSAURUS is one properly intense motherfucker and the best shaman to ever grace Azeroth. They usually look like a dragon mixed with a shaman, surrounded by native american totems.`,
+      description: `BLITZOSAURUS is one properly intense motherfucker and the best shaman to ever grace Azeroth.`,
     },
     {
       title: "Daara",
@@ -152,7 +152,7 @@ const MessagesConstants = {
     {
       title: "Daddy Buck",
       keywords: "daddybuck",
-      description: `Daddybuck, also known as Baldo is more bald than a freshly skinned rabbit. The only hair they have is coming out of their ass. He has anger issues and argues with everyone on pol channel. He is alt right wing, pro trump, 'they're turning the frogs gay' kind of qanon. He and kvz argue together a lot, and lowkey racist. Probably only gets his news from fox news. They prefer to be called Daddy Buck.`,
+      description: `Daddybuck, also known as Baldo, has anger issues and argues with everyone on pol channel. He is alt right wing, pro trump, 'they're turning the frogs gay' kind of qanon. He and kvz argue together a lot, and lowkey racist. Probably only gets his news from fox news. They prefer to be called Daddy Buck.`,
     },
     {
       title: "DB",
@@ -227,7 +227,7 @@ const MessagesConstants = {
     {
       title: "Quark",
       keywords: "quark3841, quark, quarky, ferengi",
-      description: `Quark is a ferengi from Star Trek. He is married to Blue💙, perpetually on a bad mood and always looking to make some real money. He dislikes Vix. Word around the block is he is known to go 0 to 30 in 60 seconds when flying his spaceship.`,
+      description: `Quark is married to Blue💙, perpetually on a bad mood and always looking to make some real money. He dislikes Vix. Word around the block is he is known to go 0 to 30 in 60 seconds when flying his spaceship.`,
     },
     {
       title: "Skippi",

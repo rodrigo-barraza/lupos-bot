@@ -39,6 +39,30 @@ const GAME_INDEXES: Record<string, IndexDefinition[]> = {
   ActiveStreamers: [[{ userId: 1 }, { unique: true }]],
 };
 
+const DAY_SECONDS = 24 * 60 * 60;
+
+/** Indexes of what he keeps of how members look (services/looks). */
+const LOOK_INDEXES: Record<string, IndexDefinition[]> = {
+  PersonLooks: [[{ guildId: 1, userId: 1 }, { unique: true }]],
+  PersonLookChanges: [
+    [{ sourceMessageId: 1 }],
+    [{ requesterUserId: 1, createdAt: -1 }],
+    [{ guildId: 1, userId: 1 }],
+    [{ createdAt: 1 }, { expireAfterSeconds: 90 * DAY_SECONDS }],
+  ],
+  // The remarks he noticed go after 30 days, as the privacy page says.
+  PersonLookObservations: [
+    [{ guildId: 1, aboutUserId: 1, messageId: 1 }, { unique: true }],
+    [{ guildId: 1, authorId: 1 }],
+    [{ createdAt: 1 }, { expireAfterSeconds: 30 * DAY_SECONDS }],
+  ],
+  DrawingCasts: [
+    [{ messageId: 1 }, { unique: true }],
+    [{ sha256: 1 }],
+    [{ createdAt: 1 }, { expireAfterSeconds: 180 * DAY_SECONDS }],
+  ],
+};
+
 async function ensureIndexes(
   collection: Collection<Document>,
   name: string,
@@ -70,7 +94,10 @@ export async function ensureBotIndexes(db: Db): Promise<void> {
   await ensureIndexes(messages, "Messages", [
     [{ isDeleted: 1 }, { partialFilterExpression: { isDeleted: true } }],
   ]);
-  for (const [name, definitions] of Object.entries(GAME_INDEXES)) {
+  for (const [name, definitions] of Object.entries({
+    ...GAME_INDEXES,
+    ...LOOK_INDEXES,
+  })) {
     await ensureIndexes(db.collection(name), name, definitions);
   }
   try {

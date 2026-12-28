@@ -652,3 +652,20 @@ describe("a reply during its author's running turn", () => {
     expect(turn.quoteChanged).toBe(true);
   });
 });
+
+describe("the follow-ups he has read", () => {
+  it("are those the model saw, one deleted since too", async () => {
+    const { turn } = streamingTurn();
+    const followUps = [fakeMessage(), fakeMessage(), fakeMessage()];
+    for (const [index, followUp] of followUps.entries()) {
+      vi.mocked(PrismService.postAgentInput).mockResolvedValue(`in-${index}`);
+      await tryFoldIntoRunningTurn(followUp, "mention");
+    }
+    expect(turn.readFollowUps()).toEqual([]);
+    for (const id of ["in-0", "in-1"]) {
+      turn.observe({ type: "turn_input", id, boundary: "after_tools" });
+    }
+    DiscordState.markCancelled(followUps[1].id);
+    expect(turn.readFollowUps()).toEqual(followUps.slice(0, 2));
+  });
+});

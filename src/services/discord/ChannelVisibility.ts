@@ -89,6 +89,20 @@ export function canRead(
 }
 
 /**
+ * canRead, asking Discord about a private thread: the cache knows few of
+ * the members. When it can't say, they can't.
+ */
+export async function isReader(
+  channel: GuildTextBasedChannel,
+  member: GuildMember,
+): Promise<boolean> {
+  if (canRead(channel, member)) return true;
+  if (channel.type !== ChannelType.PrivateThread) return false;
+  if (!channel.permissionsFor(member)?.has(READ_FLAGS)) return false;
+  return channel.members.fetch(member.id).then(Boolean, () => false);
+}
+
+/**
  * `channelIds`: non-thread message channels where `member` — or, when
  * null, the @everyone role — has ViewChannel and ReadMessageHistory.
  * `threadIds`: cached threads (active, and archived ones in the cache)

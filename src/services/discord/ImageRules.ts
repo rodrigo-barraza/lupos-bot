@@ -16,7 +16,7 @@
 
 import { createHash } from "node:crypto";
 
-import type { Message } from "discord.js";
+import type { Attachment, Message } from "discord.js";
 import type { MongoClient } from "mongodb";
 
 import { MONGO_DB_NAME } from "#root/constants.ts";
@@ -49,6 +49,14 @@ export interface ImageRulesRecord {
   createdAt: Date;
 }
 
+/** A picture an edit starts from: what is kept of it is found by either. */
+export interface PictureSource {
+  /** The message that carries it. */
+  messageId: string;
+  /** Its files' fingerprints, when it may be a drawing posted anew. */
+  sha256s: string[];
+}
+
 /** What a turn tells Prism about the pictures it may draw or edit. */
 export type ImageRulesContext =
   | { mode: "create"; creatorWords: string }
@@ -58,7 +66,7 @@ export type ImageRulesContext =
 // service applies; the first sources (the replied-to picture) win.
 const MAX_SUBJECTS = 4;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-const MAX_UPLOADS_HASHED = 4;
+const UPLOADS_READ_AT_ONCE = 4;
 const UPLOAD_FETCH_TIMEOUT_MS = 8_000;
 
 export function sha256Of(bytes: Buffer | Uint8Array): string {
@@ -131,43 +139,49 @@ export function rulesFromToolResults(
   return found;
 }
 
-/** The records of these messages, in the order the ids were given. */
-export async function rulesForMessages(
+/** Matches what is kept of these pictures, by either of its keys. */
+export const keptOf = (sources: PictureSource[]) => ({
+  $or: [
+    { messageId: { $in: sources.map(({ messageId }) => messageId) } },
+    { sha256: { $in: sources.flatMap(({ sha256s }) => sha256s) } },
+  ],
+});
+
+/** The records of these pictures, in the order the pictures are given. */
+export async function rulesOf(
   mongo: MongoClient | null | undefined,
-  messageIds: string[],
+  sources: PictureSource[],
 ): Promise<ImageRulesRecord[]> {
-  const ids = [...new Set(messageIds.filter(Boolean))];
-  if (!mongo || ids.length === 0) return [];
-  const records = await collection(mongo)
-    .find({ messageId: { $in: ids } })
-    .toArray();
-  const byId = new Map(records.map((record) => [record.messageId, record]));
-  return ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : []));
+  if (!mongo || !sources.length) return [];
+  const records = await collection(mongo).find(keptOf(sources)).toArray();
+  const inOrder = sources
+    .flatMap(({ messageId, sha256s }) => [messageId, ...sha256s])
+    .flatMap((key) =>
+      records.filter(
+        ({ messageId, sha256 }) => messageId === key || sha256 === key,
+      ),
+    );
+  return [...new Set(inOrder)];
 }
 
-/** The records of pictures whose exact file was uploaded again. */
-export async function rulesForUploads(
-  mongo: MongoClient | null | undefined,
-  message: Message,
+/** The fingerprints of pictures somebody uploaded. */
+export async function uploadHashesOf(
+  uploads: Attachment[],
   fetchBytes: (url: string) => Promise<Buffer | null> = fetchUploadBytes,
-): Promise<ImageRulesRecord[]> {
-  if (!mongo) return [];
-  const uploads = [...(message.attachments?.values() ?? [])]
-    .filter((attachment) => attachment.contentType?.startsWith("image/"))
-    .filter(
-      (attachment) => !attachment.size || attachment.size <= MAX_UPLOAD_BYTES,
-    )
-    .slice(0, MAX_UPLOADS_HASHED);
-  if (uploads.length === 0) return [];
+): Promise<string[]> {
+  const pictures = uploads
+    .filter(({ contentType }) => contentType?.startsWith("image/"))
+    .filter(({ size }) => !size || size <= MAX_UPLOAD_BYTES);
   const hashes: string[] = [];
-  for (const upload of uploads) {
-    const bytes = await fetchBytes(upload.url);
-    if (bytes) hashes.push(sha256Of(bytes));
+  for (let next = 0; next < pictures.length; next += UPLOADS_READ_AT_ONCE) {
+    const files = await Promise.all(
+      pictures
+        .slice(next, next + UPLOADS_READ_AT_ONCE)
+        .map(({ url }) => fetchBytes(url)),
+    );
+    hashes.push(...files.flatMap((bytes) => (bytes ? [sha256Of(bytes)] : [])));
   }
-  if (hashes.length === 0) return [];
-  return collection(mongo)
-    .find({ sha256: { $in: hashes } })
-    .toArray();
+  return hashes;
 }
 
 async function fetchUploadBytes(url: string): Promise<Buffer | null> {

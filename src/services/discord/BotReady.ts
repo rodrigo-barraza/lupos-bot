@@ -160,6 +160,13 @@ function startSharedWork(client: Client, mongo: MongoClient) {
     return RemindersJob.startJob(client);
   });
 
+  // How he pictures the members: tidied and developed once a night.
+  startIndependently("LooksJob", async () => {
+    const { default: LooksJob } =
+      await import("#root/jobs/scheduled/LooksJob.ts");
+    return LooksJob.startJob(client);
+  });
+
   if (config.EMOJI_ID_FLAG && config.ROLE_ID_FLAG) {
     startIndependently("ReactJob", () => EventReactJob.startJob(client));
   }

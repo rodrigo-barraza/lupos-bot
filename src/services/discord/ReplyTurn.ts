@@ -33,6 +33,10 @@ import ChannelSessionCache from "#root/services/discord/ChannelSessionCache.ts";
 import { extractContentFromMessages } from "#root/services/discord/ConversationExtractor.ts";
 import type { ExtractContentOptions } from "#root/services/discord/ConversationExtractor.ts";
 import DiscordState from "#root/services/discord/DiscordState.ts";
+import {
+  deliveryTargetOf,
+  isContextAsk,
+} from "#root/services/discord/ContextAsk.ts";
 import { applyLends } from "#root/services/discord/LentMessages.ts";
 import PrepTimings from "#root/services/discord/PrepTimings.ts";
 import {
@@ -41,17 +45,23 @@ import {
 } from "#root/services/discord/PromptBuilder.ts";
 import { confirmReactionOnly } from "#root/services/discord/ReactionOnlyReply.ts";
 import {
-  keepPostedImageRules,
+  keepPostedPicture,
   recordReplyMetrics,
   recordSessionReplyPosts,
   rememberConversation,
 } from "#root/services/discord/ReplyBookkeeping.ts";
+import { replyChunks } from "#root/services/discord/ReplyChunks.ts";
+import { NO_PING } from "#root/services/discord/ReplyDelivery.ts";
+import { MESSAGE_MAX_CHARS } from "#root/services/discord/ReplyMedia.ts";
 import {
   reportFailure,
   stopTypingIfChannelIdle,
 } from "#root/services/discord/ReplyQueue.ts";
 import { isTargetGone } from "#root/services/discord/ReplySender.ts";
 import type { SteerableTurn } from "#root/services/discord/TurnSteering.ts";
+import { noticeLooks } from "#root/services/looks/LookNoticing.ts";
+import { lookReceiptFor } from "#root/services/looks/LookReceipt.ts";
+import { closeLookTurn, openLookTurn } from "#root/services/looks/LookTurns.ts";
 import utilities from "#root/utilities.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 import { traceIdOf } from "#root/utilities/traceIds.ts";
@@ -393,13 +403,7 @@ async function postReply(
     );
     if (steering) steering.delivered = true;
     recordSessionReplyPosts(channelId, sentMessages);
-    keepPostedImageRules(
-      localMongo,
-      sentMessages,
-      reply.imageRules ?? null,
-      reply.image as Buffer | null,
-      reply.imageRuleParentIds ?? [],
-    );
+    keepPostedPicture(localMongo, sentMessages, reply);
     // Reply landed — replace the live status with the persistent recap.
     statusTracker.finishSuccess();
     return true;
@@ -420,7 +424,7 @@ async function postReply(
 
 /** Everything that follows a posted reply. */
 function closeAnsweredTurn(
-  { message, guild, localMongo, startedAt }: ReplyTurn,
+  { queued, message, guild, localMongo, startedAt }: ReplyTurn,
   { conversation, extracted }: TurnHistory,
   { generatedText, spent }: GeneratedReply,
 ): void {
@@ -428,6 +432,11 @@ function closeAnsweredTurn(
   CurrentService.setEndTime(Date.now());
 
   rememberConversation(message, conversation, extracted);
+  noticeLooks(message, queued.recentMessages).catch((error: unknown) =>
+    console.warn(
+      `🪞 [DiscordService] No looks noticed around ${message.id}: ${(error as Error)?.message ?? error}`,
+    ),
+  );
 
   const duration = performance.now() - startedAt;
   if (guild) {
@@ -450,6 +459,23 @@ function closeAnsweredTurn(
 
   void recordReplyMetrics(localMongo, message, spent);
   CurrentService.clearTraceId();
+}
+
+/** The receipt on its own, when no words of his can carry it. */
+async function postReceipt(message: Message, receipt: string): Promise<void> {
+  try {
+    for (const content of replyChunks(receipt, MESSAGE_MAX_CHARS)) {
+      await deliveryTargetOf(message).reply({
+        content,
+        failIfNotExists: false,
+        ...NO_PING,
+      });
+    }
+  } catch (error: unknown) {
+    console.warn(
+      `🪞 [DiscordService] The look receipt for ${message.id} was not posted: ${(error as Error)?.message ?? error}`,
+    );
+  }
 }
 
 /** Bring a generated reply to the channel, or end the turn without one. */
@@ -479,8 +505,14 @@ async function deliver(
     !reply.videoUrl &&
     !reply.imageUrl;
 
+  // What the turn did to anyone's look, however it ended: read from the
+  // database, so a turn that broke off still says what was kept.
+  const receipt =
+    replyMode === "ambient" ? null : await lookReceiptFor(message.id);
+
   if (reply.reactionOnly) {
     await endWithReaction(turn, reply);
+    if (receipt) await postReceipt(message, receipt);
     return;
   }
 
@@ -494,14 +526,24 @@ async function deliver(
     statusTracker.finishCancelled();
     stopTypingIfChannelIdle(channelId);
     CurrentService.clearTraceId();
+    if (receipt) await postReceipt(message, receipt);
     return;
   }
 
   if (nothingToPost) {
     await endWithNothing(turn);
+    if (receipt) await postReceipt(message, receipt);
     return;
   }
-  if (await postReply(turn, reply)) closeAnsweredTurn(turn, history, reply);
+  const posted = receipt
+    ? {
+        ...reply,
+        generatedText: [reply.generatedText, receipt]
+          .filter(Boolean)
+          .join("\n"),
+      }
+    : reply;
+  if (await postReply(turn, posted)) closeAnsweredTurn(turn, history, reply);
 }
 
 /** Answer one queued message. */
@@ -551,5 +593,13 @@ export async function replyMessage(
     return;
   }
 
-  await deliver(turn, history, await generateReply(turn, history));
+  // A right-click ask was never posted, so no look changes by it.
+  if (replyMode !== "ambient" && !isContextAsk(message)) {
+    openLookTurn(message, () => steering?.readFollowUps() ?? []);
+  }
+  try {
+    await deliver(turn, history, await generateReply(turn, history));
+  } finally {
+    closeLookTurn(message.id);
+  }
 }

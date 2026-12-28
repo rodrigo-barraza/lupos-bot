@@ -7,7 +7,9 @@ import {
   isImageRules,
   mergeRules,
   rulesFromToolResults,
+  rulesOf,
   sha256Of,
+  uploadHashesOf,
 } from "#root/services/discord/ImageRules.ts";
 
 const knight = {
@@ -104,5 +106,49 @@ describe("ImageRules", () => {
     expect(sha256Of(Buffer.from("png"))).toBe(
       sha256Of(new Uint8Array([112, 110, 103])),
     );
+  });
+
+  it("fingerprints the pictures somebody uploaded, those it can read", async () => {
+    const upload = (contentType: string, url: string, size = 3) => ({
+      contentType,
+      url,
+      size,
+    });
+    const shown = ["one", "two", "three", "four", "a drawing of his"];
+    const hashes = await uploadHashesOf(
+      [
+        upload("video/mp4", "clip"),
+        upload("image/png", "huge", 1e9),
+        upload("image/png", "gone"),
+        ...shown.map((name) => upload("image/png", name)),
+      ] as never,
+      async (url) => (url === "gone" ? null : Buffer.from(url)),
+    );
+    expect(hashes).toEqual(shown.map((name) => sha256Of(Buffer.from(name))));
+  });
+
+  it("gives rules in the order of the pictures, by message or by file", async () => {
+    const older = record("10", dragon);
+    const reposted = { ...record("20"), sha256: "file" };
+    const find = vi.fn(() => ({ toArray: async () => [older, reposted] }));
+    const mongo = { db: () => ({ collection: () => ({ find }) }) } as never;
+    expect(await rulesOf(mongo, [])).toEqual([]);
+    expect(find).not.toHaveBeenCalled();
+    const found = await rulesOf(mongo, [
+      { messageId: "30", sha256s: ["file"] },
+      { messageId: "10", sha256s: [] },
+      { messageId: "20", sha256s: [] },
+    ]);
+    expect(found).toEqual([reposted, older]);
+    expect(imageRulesContext(found, "")).toMatchObject({
+      rules: { creatorUserId: knight.creatorUserId },
+      sourceMessageIds: ["20", "10"],
+    });
+    expect(find).toHaveBeenCalledExactlyOnceWith({
+      $or: [
+        { messageId: { $in: ["30", "10", "20"] } },
+        { sha256: { $in: ["file"] } },
+      ],
+    });
   });
 });

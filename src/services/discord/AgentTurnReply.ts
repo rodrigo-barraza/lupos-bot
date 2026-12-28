@@ -43,6 +43,7 @@ import {
   carriesMedia,
   extractDisplayMediaUrl,
 } from "#root/services/discord/TurnMedia.ts";
+import { withoutReceipts } from "#root/services/looks/LookReceipt.ts";
 import utilities from "#root/utilities.ts";
 import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
 
@@ -253,6 +254,8 @@ export async function runReplyTurn(
   // teaches future turns that it's a valid reply shape. Scrubbed-empty
   // text with media still posts as a media-only reply downstream.
   generatedText = stripScaffoldingTags(generatedText);
+  // The line about a look is written from the database, never by him.
+  generatedText = withoutReceipts(generatedText);
   // …and reads like a regular's: no em-dash tells (ChatVoice).
   generatedText = withoutEmDashes(generatedText);
 
