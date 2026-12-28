@@ -11,9 +11,20 @@ describe("visibleWords", () => {
       footer: { text: "footer" },
       fields: [{ name: "name", value: "value" }],
     };
+    const container = {
+      type: 17,
+      components: [
+        {
+          type: 9,
+          components: [{ content: "text" }],
+          accessory: { label: "button", url: "https://x" },
+        },
+      ],
+    };
     const message = {
       content: "",
       embeds: [embed],
+      components: [{ toJSON: () => container }],
       poll: { question: { text: "question" }, answers: [{ text: "answer" }] },
       messageSnapshots: new Map([["1", { content: "forwarded", embeds: [] }]]),
     };
@@ -23,6 +34,8 @@ describe("visibleWords", () => {
       "footer",
       "name",
       "value",
+      "text",
+      "button",
       "question",
       "answer",
       "forwarded",

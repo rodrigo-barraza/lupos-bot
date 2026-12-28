@@ -101,6 +101,16 @@ const unpin = (scene: Scene, extra: object = {}) =>
 /** The moderator's pin of the message in the other channel. */
 const pinElsewhere = (scene: Scene) =>
   pin(scene, ELSEWHERE_ID, { ...asModerator, channelId: OTHER_CHANNEL_ID });
+/** Discord does it, and its answer is lost. */
+const loseAnswer = (scene: Scene) =>
+  scene.here.messages.pin.mockImplementationOnce(async (id: string) => {
+    pinAs(scene, BOT_ID, id);
+    throw new Error("aborted");
+  });
+const pinAs = (scene: Scene, executorId: string, messageId: string) => {
+  scene.here.pins.set(messageId, Date.now());
+  scene.guild.pinLog.unshift({ executorId, extra: { messageId } });
+};
 const pinnedIds = (scene: Scene) => [
   ...scene.here.pins.keys(),
   ...scene.other.pins.keys(),
@@ -148,8 +158,11 @@ describe("pinMessage", () => {
       scene.here.pins.set(id, Date.now());
     });
     const result = await pin(scene, MESSAGE_ID);
-    expect(result.body.replacedPrevious).toBe(true);
+    // The old one was elsewhere, where others here may not see.
+    expect(result.body.replacedPrevious).toBe(false);
     expect(pinnedIds(scene)).toEqual([MESSAGE_ID]);
+    const again = await pin(scene, SECOND_ID, asModerator);
+    expect(again.body.replacedPrevious).toBe(true);
   });
 
   it("leaves one pin when two are asked for at once", async () => {
@@ -216,7 +229,7 @@ describe("pinMessage", () => {
     );
     const result = await pin(scene, SECOND_ID, asModerator);
     expect(result.status).toBe(400);
-    expect(result.body.error).toMatch(/Maximum number of pins.*back up/);
+    expect(result.body.error).toMatch(/Maximum number of pins.*as they were/);
     expect(pinnedIds(scene)).toEqual([MESSAGE_ID]);
     // …and it is still known as his.
     await pin(scene, SECOND_ID, asModerator);
@@ -229,7 +242,7 @@ describe("pinMessage", () => {
     scene.other.archived = true;
     scene.here.messages.pin.mockRejectedValueOnce(discordRefusal(400, 30003));
     const result = await pin(scene, MESSAGE_ID);
-    expect(result.body.error).toMatch(/back up/);
+    expect(result.body.error).toMatch(/as they were/);
     expect(pinnedIds(scene)).toEqual([ELSEWHERE_ID]);
     expect(scene.other.archived).toBe(true);
   });
@@ -249,10 +262,7 @@ describe("pinMessage", () => {
 
   it("takes a pin Discord made for made, though its answer was lost", async () => {
     const scene = makePinScene();
-    scene.here.messages.pin.mockImplementationOnce(async (id: string) => {
-      scene.here.pins.set(id, Date.now());
-      throw new Error("aborted");
-    });
+    loseAnswer(scene);
     expect((await pin(scene, MESSAGE_ID)).status).toBe(200);
     await pin(scene, SECOND_ID, asModerator);
     expect(pinnedIds(scene)).toEqual([SECOND_ID]);
@@ -260,15 +270,66 @@ describe("pinMessage", () => {
 
   it("finds his pin later, and counts the wait, when nothing could be learnt", async () => {
     const scene = makePinScene();
-    scene.here.messages.pin.mockImplementationOnce(async (id: string) => {
-      scene.here.pins.set(id, Date.now());
-      throw new Error("aborted");
-    });
+    loseAnswer(scene);
     scene.here.messages.fetchPins.mockRejectedValueOnce(new Error("aborted"));
     expect((await pin(scene, MESSAGE_ID)).status).toBe(502);
     expect((await pin(scene, SECOND_ID)).status).toBe(429);
     await pin(scene, SECOND_ID, asModerator);
     expect(pinnedIds(scene)).toEqual([SECOND_ID]);
+  });
+
+  it("leaves a pin alone that somebody made again before he learnt his own time", async () => {
+    const scene = makePinScene();
+    scene.here.messages.fetchPins.mockRejectedValueOnce(new Error("aborted"));
+    await pin(scene, MESSAGE_ID, asModerator);
+    pinAs(scene, MODERATOR_ID, MESSAGE_ID);
+    expect((await pin(scene, MESSAGE_ID, asModerator)).status).toBe(409);
+    await pin(scene, SECOND_ID, asModerator);
+    expect(pinnedIds(scene)).toEqual([MESSAGE_ID, SECOND_ID]);
+  });
+
+  it("claims no pin Discord refused him, once somebody else makes it", async () => {
+    const scene = makePinScene();
+    scene.here.messages.pin.mockRejectedValueOnce(discordRefusal(400, 30003));
+    expect((await pin(scene, MESSAGE_ID)).status).toBe(400);
+    expect(fakeDb.collection("LuposPins").documents).toEqual([
+      { _id: GUILD_ID, pins: [] },
+    ]);
+  });
+
+  it("counts the wait when Discord does not say whether the old pin is back", async () => {
+    const scene = makePinScene();
+    await pin(scene, MESSAGE_ID, asModerator);
+    scene.here.messages.pin.mockRejectedValueOnce(discordRefusal(400, 30003));
+    loseAnswer(scene);
+    const { fetchPins } = scene.here.messages;
+    const list = fetchPins.getMockImplementation()!;
+    fetchPins
+      .mockImplementationOnce(list)
+      .mockRejectedValueOnce(new Error("aborted"));
+    const result = await pin(scene, SECOND_ID);
+    expect(result.status).toBe(502);
+    expect(result.body.error).toMatch(/didn't answer whether/);
+    expect((await pin(scene, SECOND_ID)).status).toBe(429);
+    await pin(scene, SECOND_ID, asModerator);
+    expect(pinnedIds(scene)).toEqual([SECOND_ID]);
+  });
+
+  it("needs his pin permission in the old channel only while the pin stands", async () => {
+    const scene = makePinScene();
+    await pinElsewhere(scene);
+    scene.other.grants[BOT_ID] = MEMBER_FLAGS;
+    expect((await pin(scene, MESSAGE_ID)).status).toBe(403);
+    scene.other.pins.clear();
+    expect((await pin(scene, MESSAGE_ID)).status).toBe(200);
+  });
+
+  it("takes no pin down for someone who cannot read the channel's history", async () => {
+    const scene = makePinScene();
+    await pin(scene, MESSAGE_ID, asModerator);
+    scene.here.grants[REQUESTER_ID] = [ViewChannel, SendMessages];
+    expect((await unpin(scene)).status).toBe(404);
+    expect(pinnedIds(scene)).toEqual([MESSAGE_ID]);
   });
 
   it("touches nothing when Mongo cannot take it down first", async () => {

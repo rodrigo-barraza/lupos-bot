@@ -1,5 +1,25 @@
 import type { Embed, Message } from "discord.js";
 
+/** The fields of a message component that are shown as text. */
+const COMPONENT_TEXTS = new Set([
+  "content",
+  "label",
+  "description",
+  "placeholder",
+]);
+
+/** Components nest: a container holds sections, which hold texts. */
+function componentWords(data: unknown): string[] {
+  if (!data || typeof data !== "object") return [];
+  return Object.entries(data).flatMap(([key, value]) =>
+    typeof value === "string"
+      ? COMPONENT_TEXTS.has(key)
+        ? [value]
+        : []
+      : componentWords(value),
+  );
+}
+
 function embedWords(embed: Embed): (string | null | undefined)[] {
   return [
     embed.author?.name,
@@ -11,14 +31,16 @@ function embedWords(embed: Embed): (string | null | undefined)[] {
 }
 
 /**
- * Every text a reader sees in a message: its own, its embeds', its poll's
- * and those of a message it forwards. What the content filter reads.
+ * Every text a reader sees in a message: its own, its embeds', its
+ * components', its poll's and those of a message it forwards. What the
+ * content filter reads.
  */
 export function visibleWords(message: Message): string[] {
   return [message, ...(message.messageSnapshots?.values() ?? [])]
-    .flatMap(({ content, embeds, poll }) => [
+    .flatMap(({ content, embeds, components, poll }) => [
       content,
       ...(embeds ?? []).flatMap(embedWords),
+      ...(components ?? []).flatMap((part) => componentWords(part.toJSON())),
       poll?.question?.text,
       ...(poll?.answers?.map((answer) => answer.text) ?? []),
     ])

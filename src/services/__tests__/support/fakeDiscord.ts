@@ -71,6 +71,11 @@ export const discordRefusal = (
     files: undefined,
   });
 
+interface FakePinLogEntry {
+  executorId: string;
+  extra: { messageId: string };
+}
+
 /** As many pins as Discord lists at once. */
 const PINS_PAGE_SIZE = 50;
 
@@ -174,6 +179,10 @@ export function makeChannel(options: FakeChannelOptions = {}) {
       pin: vi.fn(async (messageId: string, _reason?: string) => {
         assertOpen();
         pins.set(messageId, Date.now());
+        channel.guild?.pinLog.unshift({
+          executorId: BOT_ID,
+          extra: { messageId },
+        });
       }),
       unpin: vi.fn(async (messageId: string, _reason?: string) => {
         assertOpen();
@@ -267,9 +276,13 @@ export function makeGuild(options: FakeGuildOptions = {}) {
       ? makeMember({ id: BOT_ID, username: "Lupos" })
       : options.me;
   if (me) members.set(me.id, me);
+  const pinLog: FakePinLogEntry[] = [];
   const guild = {
     id,
     name: "Test Guild",
+    /** The audit log's pins, newest first. */
+    pinLog,
+    fetchAuditLogs: vi.fn(async (_options: object) => ({ entries: pinLog })),
     roles: { everyone: { id } },
     channels: {
       cache: channels,

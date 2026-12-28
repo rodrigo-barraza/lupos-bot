@@ -31,6 +31,8 @@ interface Lend {
   attachments: Attachment[];
   embeds: Embed[];
   poll: Message["poll"];
+  /** For the content filter: nothing else reads them. */
+  components: Message["components"];
   /** The message's edit stamp when it was shown; a later edit makes the lend stale. */
   editedTimestamp: number | null;
   lentAtMs: number;
@@ -69,6 +71,7 @@ export function lendMessage(
     attachments,
     embeds,
     poll,
+    components: [...(message.components ?? [])],
     editedTimestamp: message.editedTimestamp ?? null,
     lentAtMs: nowMs,
   });
@@ -105,6 +108,7 @@ export function withLentContent(
   );
   lent.embeds = [...lend.embeds];
   lent.poll = lend.poll;
+  lent.components = [...lend.components];
   return lent;
 }
 
