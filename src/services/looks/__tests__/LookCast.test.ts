@@ -68,24 +68,13 @@ describe("POST /guild/look/cast", () => {
     ]);
   });
 
-  it("describes the avatar of somebody whose picture has no place", async () => {
-    captionImages.mockResolvedValue({ images: ["a red fox"] });
-    const { client } = await scene();
-    const { cast } = await resolveCast(
-      client,
-      askedBy(YAMZ, { userIds: [VESPER, YAMZ], places: 1 }),
-    );
-    expect(cast[0]).toMatchObject({ picture: { kind: "avatar" } });
-    expect(cast[1]).toMatchObject({ picture: null, appearance: "a red fox" });
-  });
-
-  it("describes the avatar of a photo's owner too, never the photo", async () => {
+  it("puts the avatar in words when asked, never the photo", async () => {
     captionImages.mockResolvedValue({ images: ["a red fox"] });
     keepLook(VESPER, { photo });
     const { client } = await scene();
     const { cast } = await resolveCast(
       client,
-      askedBy(YAMZ, { userIds: [VESPER], places: 0 }),
+      askedBy(YAMZ, { userIds: [VESPER], inWords: true }),
     );
     expect(cast).toEqual([
       expect.objectContaining({ picture: null, appearance: "a red fox" }),

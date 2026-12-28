@@ -96,7 +96,7 @@ export function castBlock(cast: CastMember[]): string | null {
   ].join("\n");
 }
 
-/** An avatar in words, for somebody whose picture has no place left. */
+/** An avatar in words, for somebody whose picture had no place left. */
 async function appearanceOf({ avatarUrl }: CastMember): Promise<string | null> {
   const mongo = MongoService.getClient("local");
   if (!avatarUrl || !mongo) return null;
@@ -110,33 +110,26 @@ async function appearanceOf({ avatarUrl }: CastMember): Promise<string | null> {
 
 /**
  * The people generate_image draws, by member id: POST /guild/look/cast.
- * The first `places` who have a picture are given it, the others a
- * description of their avatar. An id that is no member's returns nothing.
+ * With `inWords`, their avatar is described in place of their picture. An
+ * id that is no member's returns nothing.
  */
 export async function resolveCast(
   client: Client,
   body: ActionBody,
 ): Promise<{ cast: Record<string, unknown>[] }> {
   const { guild } = await resolveActionContext(client, body);
-  const { userIds, places } = body;
+  const { userIds, inWords } = body;
   if (!Array.isArray(userIds) || !userIds.every(isSnowflake)) {
     throw new ActionError(400, "userIds must be a list of Discord ids.");
   }
-  let placesLeft = Number.isInteger(places) ? (places as number) : CAST_LIMIT;
   const cast = await castOf(guild, userIds);
   return {
     cast: await Promise.all(
       cast.map(async (person) => {
         const { avatarUrl: _avatarUrl, ...known } = person;
-        if (person.picture && placesLeft > 0) {
-          placesLeft -= 1;
-          return known;
-        }
-        return {
-          ...known,
-          picture: null,
-          appearance: await appearanceOf(person),
-        };
+        return inWords === true
+          ? { ...known, picture: null, appearance: await appearanceOf(person) }
+          : known;
       }),
     ),
   };

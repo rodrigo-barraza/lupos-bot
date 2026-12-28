@@ -100,9 +100,10 @@ clean-up runs every night, switch or no switch, and takes out members who left t
   of late is covered.
 - tools-service writes one cast line per person, with the number of their reference or none. The "ONLY" rule becomes:
   this request's words, the cast line, the photo, the avatar.
-- The image model takes 14 references. What is attached already stays, emojis dropped first when there are too many; a
-  photo takes the place of its owner's avatar; someone with no picture attached gets one while places are left, and
-  their avatar in words after that.
+- The image model takes 14 references. What is attached already stays, bound to its owner by the member id in an
+  avatar's address, else by a name only one of them has. A photo takes the place of its owner's avatar; whoever has no
+  picture attached gets one while places are left, before any emoji; the rest are described by their avatar in words (a
+  second request, `inWords`).
 - Each drawing keeps the ids of its cast, found again by its message or by the exact file posted anew. In an edit,
   those people stay as drawn, also when it asks for nobody, and only new ones get a cast line.
   `ImageRules` win over looks.
