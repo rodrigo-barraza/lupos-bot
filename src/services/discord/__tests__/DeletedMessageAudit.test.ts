@@ -31,6 +31,10 @@ vi.mock("#root/services/discord/ContextAsk.ts", () => ({
   deliveryTargetOf: (message: unknown) => message,
 }));
 
+vi.mock("#root/services/looks/LookUpkeep.ts", () => ({
+  withdrawMessages: async () => {},
+}));
+
 const DiscordState = (await import("../DiscordState.ts")).default;
 const { default: DeletedMessageLogger } =
   await import("../DeletedMessageLogger.ts");
