@@ -134,6 +134,8 @@ const IMPERATIVES = [
   "decide",
   "rule",
   "poll",
+  "pin",
+  "unpin",
   "remix",
   "redraw",
   "edit",
@@ -237,6 +239,22 @@ export function isAddressedByName(
   const { leading, trailing } = patternsFor(aliases);
   const trimmed = text.trim();
   return leading.test(trimmed) || trailing.test(trimmed);
+}
+
+/**
+ * Whether the message is `userId`'s answer to `messageId`. A pin notice
+ * refers to the message it pinned as an answer does, and answers nothing.
+ */
+export function isAnswerBy(
+  message: Message,
+  userId: string,
+  messageId: string,
+): boolean {
+  return (
+    message.author?.id === userId &&
+    !message.system &&
+    message.reference?.messageId === messageId
+  );
 }
 
 /**

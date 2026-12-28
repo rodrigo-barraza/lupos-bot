@@ -42,6 +42,7 @@ import {
   readDueAt,
 } from "#root/services/ReminderText.ts";
 import { historyPermissions } from "#root/services/discord/ArchivableChannels.ts";
+import { KeyedQueue } from "#root/utilities/KeyedQueue.ts";
 import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
 import {
   ActionError,
@@ -50,6 +51,7 @@ import {
   assertRequesterCan,
   assertScope,
   fetchMember,
+  findGuildChannel,
   readOptionalSnowflake,
   readSnowflake,
   readText,
@@ -186,23 +188,7 @@ export function toPublicReminder(reminder: ReminderDocument): PublicReminder {
 
 // ─── Per-guild lock (keeps the pending caps exact) ─────────────────────
 
-const guildLocks = new Map<string, Promise<unknown>>();
-
-/** Runs `task` after every earlier task for `guildId` has settled. */
-async function withGuildLock<Result>(
-  guildId: string,
-  task: () => Promise<Result>,
-): Promise<Result> {
-  const previous = guildLocks.get(guildId) ?? Promise.resolve();
-  const run = previous.then(task);
-  const settled = run.catch(() => undefined);
-  guildLocks.set(guildId, settled);
-  try {
-    return await run;
-  } finally {
-    if (guildLocks.get(guildId) === settled) guildLocks.delete(guildId);
-  }
-}
+const guildQueue = new KeyedQueue();
 
 // ─── Schedule ─────────────────────────────────────────────────────────
 
@@ -317,7 +303,7 @@ export async function createReminder(
   assertClean([text]);
 
   const reminders = collection();
-  return withGuildLock(guild.id, async () => {
+  return guildQueue.run(guild.id, async () => {
     await assertRoomForOne(guild, requester, target);
 
     const document: ReminderDocument = {
@@ -594,16 +580,6 @@ async function markFailed(
   return "failed";
 }
 
-/** The channel, or null when Discord says there is no such channel. */
-async function fetchChannel(guild: Guild, channelId: string) {
-  try {
-    return await guild.channels.fetch(channelId);
-  } catch (error: unknown) {
-    if (errorCode(error) === RESTJSONErrorCodes.UnknownChannel) return null;
-    throw error;
-  }
-}
-
 /**
  * Where to post, or why this reminder can never be delivered. Throws when
  * Discord could not be asked: that says nothing about the channel.
@@ -614,9 +590,7 @@ async function resolveDeliveryChannel(
 ): Promise<GuildTextBasedChannel | string> {
   const guild = client.guilds.cache.get(reminder.guildId);
   if (!guild) return "Lupos is no longer in that server.";
-  const channel =
-    guild.channels.cache.get(reminder.channelId) ??
-    (await fetchChannel(guild, reminder.channelId));
+  const channel = await findGuildChannel(guild, reminder.channelId);
   if (!channel || !channel.isTextBased() || !channel.isSendable()) {
     return "The channel no longer exists.";
   }

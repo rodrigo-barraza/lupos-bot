@@ -18,6 +18,8 @@
 import { Collection } from "discord.js";
 import type { Attachment, Embed, Message } from "discord.js";
 
+import { isAnswerBy } from "#root/services/discord/Addressee.ts";
+import { hasContent } from "#root/services/discord/MessageWords.ts";
 import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
 
 /** How long a shown message stays readable to Lupos. */
@@ -29,6 +31,10 @@ interface Lend {
   content: string;
   attachments: Attachment[];
   embeds: Embed[];
+  poll: Message["poll"];
+  /** These two are for the content filter. */
+  components: Message["components"];
+  messageSnapshots: Message["messageSnapshots"];
   /** The message's edit stamp when it was shown; a later edit makes the lend stale. */
   editedTimestamp: number | null;
   lentAtMs: number;
@@ -48,7 +54,7 @@ function liveLend(messageId: string, nowMs: number): Lend | null {
 
 /**
  * Keep what Discord sent with a "Show Lupos" interaction. Returns false
- * when the message holds nothing to lend (no text, files or embeds).
+ * when the message holds nothing to lend (no text, files, embeds, components, poll or forward).
  */
 export function lendMessage(
   message: Message,
@@ -56,13 +62,17 @@ export function lendMessage(
 ): boolean {
   const attachments = [...(message.attachments?.values() ?? [])];
   const embeds = [...(message.embeds ?? [])];
-  if (!message.content && !attachments.length && !embeds.length) return false;
+  const poll = message.poll ?? null;
+  if (!hasContent(message)) return false;
   // Re-showing a message moves it to the newest end of the eviction order.
   lends.delete(message.id);
   lends.set(message.id, {
     content: message.content ?? "",
     attachments,
     embeds,
+    poll,
+    components: [...(message.components ?? [])],
+    messageSnapshots: new Collection(message.messageSnapshots ?? []),
     editedTimestamp: message.editedTimestamp ?? null,
     lentAtMs: nowMs,
   });
@@ -86,6 +96,8 @@ export function withLentContent(
   nowMs: number = Date.now(),
 ): Message | null | undefined {
   if (!message || lends.size === 0) return message;
+  // The update event may not have come yet, or was missed.
+  forgetLendIfEdited(message.id, message.editedTimestamp ?? null);
   const lend = liveLend(message.id, nowMs);
   if (!lend || !isMessageContentWithheld(message)) return message;
   // The same shallow clone discord.js's own _clone makes: getters such as
@@ -96,6 +108,9 @@ export function withLentContent(
     lend.attachments.map((attachment) => [attachment.id, attachment]),
   );
   lent.embeds = [...lend.embeds];
+  lent.poll = lend.poll;
+  lent.components = [...lend.components];
+  lent.messageSnapshots = lend.messageSnapshots;
   return lent;
 }
 
@@ -161,10 +176,8 @@ export function findAnsweredAsk(
     .sort((a, b) => b.createdTimestamp - a.createdTimestamp);
   const ask = asks[0];
   if (!ask) return null;
-  const answered = recent.some(
-    (candidate) =>
-      candidate.author?.id === luposId &&
-      candidate.reference?.messageId === ask.id,
+  const answered = recent.some((candidate) =>
+    isAnswerBy(candidate, luposId, ask.id),
   );
   return answered ? ask : null;
 }

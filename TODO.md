@@ -13,7 +13,6 @@ Most reacts by user in the last x time period
   - Bot sends a message
   - Bot edits a message
   - Bot deletes a message
-  - Bot pins a message
 - Reactions
   - Bot adds a reaction to a message
   - Bot removes a reaction from a message

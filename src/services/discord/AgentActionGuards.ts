@@ -23,10 +23,12 @@ import { PermissionFlagsBits, PermissionsBitField } from "discord.js";
 import type {
   Client,
   Guild,
+  GuildBasedChannel,
   GuildMember,
   GuildTextBasedChannel,
 } from "discord.js";
 import CensorService from "#root/services/CensorService.ts";
+import { isGone } from "#root/services/discord/ReadErrors.ts";
 import { DISCORD_SNOWFLAKE_PATTERN } from "#root/constants/DiscordActionConstants.ts";
 
 /** The contract's wording for a guild outside the conversation. */
@@ -138,6 +140,21 @@ export async function resolveTextChannel(
     throw new ActionError(400, "That channel doesn't take messages.");
   }
   return channel;
+}
+
+/** A channel or thread of the guild; null when Discord says it is gone. */
+export async function findGuildChannel(
+  guild: Guild,
+  channelId: string,
+): Promise<GuildBasedChannel | null> {
+  const cached = guild.channels.cache.get(channelId);
+  if (cached) return cached;
+  try {
+    return await guild.channels.fetch(channelId);
+  } catch (error: unknown) {
+    if (isGone(error)) return null;
+    throw error;
+  }
 }
 
 export async function fetchMember(

@@ -25,6 +25,7 @@ const {
   lendMessage,
   withLentContent,
 } = await import("../LentMessages.ts");
+const { visibleWords } = await import("../MessageWords.ts");
 
 const LUPOS_ID = "1198099566088699904";
 const ASKER_ID = "166745313258897409";
@@ -262,5 +263,39 @@ describe("findAnsweredAsk", () => {
         answer(),
       ]),
     ).toBeNull();
+  });
+});
+
+describe("what a lend holds", () => {
+  it("is dropped by an edit no event told of", () => {
+    lendMessage(
+      new FakeMessage("77", { content: "clean" }) as unknown as Message,
+    );
+    const edited = new FakeMessage("77", { editedTimestamp: 9 });
+    expect(withLentContent(edited as unknown as Message).content).toBe("");
+  });
+
+  it("may be components alone, whose texts the filter then reads", () => {
+    const components = [{ toJSON: () => ({ type: 10, content: "news" }) }];
+    const shown = Object.assign(new FakeMessage("79"), { components });
+    expect(lendMessage(shown as unknown as Message)).toBe(true);
+    const blank = new FakeMessage("79") as unknown as Message;
+    expect(visibleWords(withLentContent(blank))).toEqual(["news"]);
+  });
+
+  it("may be a forward alone, whose text the filter then reads", () => {
+    const messageSnapshots = new Collection([["1", { content: "news" }]]);
+    const shown = Object.assign(new FakeMessage("80"), { messageSnapshots });
+    expect(lendMessage(shown as unknown as Message)).toBe(true);
+    const blank = new FakeMessage("80") as unknown as Message;
+    expect(visibleWords(withLentContent(blank))).toEqual(["news"]);
+  });
+
+  it("includes a poll", () => {
+    const poll = { question: { text: "Pizza?" } };
+    const shown = Object.assign(new FakeMessage("78"), { poll });
+    expect(lendMessage(shown as unknown as Message)).toBe(true);
+    const blank = new FakeMessage("78") as unknown as Message;
+    expect(withLentContent(blank).poll).toEqual(poll);
   });
 });

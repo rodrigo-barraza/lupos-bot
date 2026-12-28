@@ -387,6 +387,9 @@ describe("intent checks", () => {
         message(withoutContent, { attachments: new Map([["1", {}]]) }),
       ),
     ).toBe(false);
+    expect(
+      isMessageContentWithheld(message(withoutContent, { components: [{}] })),
+    ).toBe(false);
     // With the intent nothing is withheld, empty or not.
     expect(
       isMessageContentWithheld(message(clientWith([1, MESSAGE_CONTENT]))),

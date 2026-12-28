@@ -12,7 +12,9 @@ import type { Request, Response, NextFunction } from "express";
 import DiscordWrapper from "#root/wrappers/DiscordWrapper.ts";
 import {
   postPoll,
+  unpin,
   openThread,
+  pin,
   addReminder,
   listReminders,
   cancelReminder,
@@ -106,6 +108,8 @@ router.post("/guild/reminders", addReminder);
 router.get("/guild/reminders", listReminders);
 router.post("/guild/reminders/cancel", cancelReminder);
 router.post("/guild/nickname", changeNickname);
+router.post("/guild/pin", pin);
+router.post("/guild/unpin", unpin);
 router.get("/bot/emotion-history", emotionHistory);
 router.get("/bot/stats", botStats);
 router.get("/bot/avatar/:key", botAvatar);
