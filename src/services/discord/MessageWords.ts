@@ -1,4 +1,4 @@
-import type { Embed, Message } from "discord.js";
+import type { Embed, Message, PartialMessage } from "discord.js";
 
 /** The fields of a message component that are shown as text. */
 const COMPONENT_TEXTS = new Set([
@@ -45,4 +45,15 @@ export function visibleWords(message: Message): string[] {
       ...(poll?.answers?.map((answer) => answer.text) ?? []),
     ])
     .filter((text): text is string => Boolean(text));
+}
+
+/** Whether a message has anything in it that can be read or looked at. */
+export function hasContent(message: Message | PartialMessage): boolean {
+  return Boolean(
+    message.content ||
+    message.attachments?.size ||
+    message.embeds?.length ||
+    message.components?.length ||
+    message.poll,
+  );
 }

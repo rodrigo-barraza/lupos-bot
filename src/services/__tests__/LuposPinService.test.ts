@@ -229,7 +229,7 @@ describe("pinMessage", () => {
     );
     const result = await pin(scene, SECOND_ID, asModerator);
     expect(result.status).toBe(400);
-    expect(result.body.error).toMatch(/Maximum number of pins.*as they were/);
+    expect(result.body.error).toMatch(/Maximum number of pins.*back up/);
     expect(pinnedIds(scene)).toEqual([MESSAGE_ID]);
     // …and it is still known as his.
     await pin(scene, SECOND_ID, asModerator);
@@ -242,7 +242,7 @@ describe("pinMessage", () => {
     scene.other.archived = true;
     scene.here.messages.pin.mockRejectedValueOnce(discordRefusal(400, 30003));
     const result = await pin(scene, MESSAGE_ID);
-    expect(result.body.error).toMatch(/as they were/);
+    expect(result.body.error).not.toMatch(/before/);
     expect(pinnedIds(scene)).toEqual([ELSEWHERE_ID]);
     expect(scene.other.archived).toBe(true);
   });
@@ -286,6 +286,46 @@ describe("pinMessage", () => {
     expect((await pin(scene, MESSAGE_ID, asModerator)).status).toBe(409);
     await pin(scene, SECOND_ID, asModerator);
     expect(pinnedIds(scene)).toEqual([MESSAGE_ID, SECOND_ID]);
+  });
+
+  it("moves nothing while he can't tell whose pin it is", async () => {
+    const scene = makePinScene();
+    scene.here.messages.fetchPins.mockRejectedValueOnce(new Error("aborted"));
+    await pin(scene, MESSAGE_ID, asModerator);
+    const { fetchAuditLogs } = scene.guild;
+    fetchAuditLogs.mockRejectedValueOnce(discordRefusal(403, 50013));
+    const refused = await pin(scene, SECOND_ID, asModerator);
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toContain(MESSAGE_ID);
+    // …nor when the log has no entry for it.
+    fetchAuditLogs.mockResolvedValueOnce({ entries: [] });
+    expect((await pin(scene, SECOND_ID, asModerator)).status).toBe(409);
+    expect(pinnedIds(scene)).toEqual([MESSAGE_ID]);
+    await pin(scene, SECOND_ID, asModerator);
+    expect(pinnedIds(scene)).toEqual([SECOND_ID]);
+  });
+
+  it("says nothing of a pin in another channel that would not go back up", async () => {
+    const refusal = discordRefusal(400, 30003, "Maximum number of pins");
+    const none = makePinScene();
+    none.here.messages.pin.mockRejectedValueOnce(refusal);
+    const expected = await pin(none, MESSAGE_ID);
+
+    fakeDb.reset();
+    const lost = makePinScene();
+    await pinElsewhere(lost);
+    lost.here.messages.pin.mockRejectedValueOnce(refusal);
+    lost.other.messages.pin.mockRejectedValueOnce(discordRefusal(403, 50013));
+    expect(await pin(lost, MESSAGE_ID)).toEqual(expected);
+
+    fakeDb.reset();
+    const unsure = makePinScene();
+    await pinElsewhere(unsure);
+    unsure.here.messages.pin.mockRejectedValueOnce(refusal);
+    unsure.other.messages.pin.mockRejectedValueOnce(new Error("aborted"));
+    const result = await pin(unsure, MESSAGE_ID);
+    expect(result.status).toBe(502);
+    expect(result.body.error).not.toMatch(/before is|had before/);
   });
 
   it("claims no pin Discord refused him, once somebody else makes it", async () => {

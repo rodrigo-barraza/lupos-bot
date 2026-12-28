@@ -19,6 +19,7 @@ import { Collection } from "discord.js";
 import type { Attachment, Embed, Message } from "discord.js";
 
 import { isAnswerBy } from "#root/services/discord/Addressee.ts";
+import { hasContent } from "#root/services/discord/MessageWords.ts";
 import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
 
 /** How long a shown message stays readable to Lupos. */
@@ -52,7 +53,7 @@ function liveLend(messageId: string, nowMs: number): Lend | null {
 
 /**
  * Keep what Discord sent with a "Show Lupos" interaction. Returns false
- * when the message holds nothing to lend (no text, files, embeds or poll).
+ * when the message holds nothing to lend (no text, files, embeds, components or poll).
  */
 export function lendMessage(
   message: Message,
@@ -61,9 +62,7 @@ export function lendMessage(
   const attachments = [...(message.attachments?.values() ?? [])];
   const embeds = [...(message.embeds ?? [])];
   const poll = message.poll ?? null;
-  if (!message.content && !attachments.length && !embeds.length && !poll) {
-    return false;
-  }
+  if (!hasContent(message)) return false;
   // Re-showing a message moves it to the newest end of the eviction order.
   lends.delete(message.id);
   lends.set(message.id, {

@@ -25,6 +25,7 @@ const {
   lendMessage,
   withLentContent,
 } = await import("../LentMessages.ts");
+const { visibleWords } = await import("../MessageWords.ts");
 
 const LUPOS_ID = "1198099566088699904";
 const ASKER_ID = "166745313258897409";
@@ -272,6 +273,14 @@ describe("what a lend holds", () => {
     );
     const edited = new FakeMessage("77", { editedTimestamp: 9 });
     expect(withLentContent(edited as unknown as Message).content).toBe("");
+  });
+
+  it("may be components alone, whose texts the filter then reads", () => {
+    const components = [{ toJSON: () => ({ type: 10, content: "news" }) }];
+    const shown = Object.assign(new FakeMessage("79"), { components });
+    expect(lendMessage(shown as unknown as Message)).toBe(true);
+    const blank = new FakeMessage("79") as unknown as Message;
+    expect(visibleWords(withLentContent(blank))).toEqual(["news"]);
   });
 
   it("includes a poll", () => {
