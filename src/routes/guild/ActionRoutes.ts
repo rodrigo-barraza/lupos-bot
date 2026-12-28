@@ -1,13 +1,14 @@
 // ============================================================
-// Agent actions — polls, threads, reminders, nickname
+// Agent actions — polls, threads, reminders, nickname, his pin
 // ============================================================
 // Consumed by tools-service's Discord action tools
 // (create_discord_poll, create_discord_thread,
-// schedule/list/cancel_discord_reminder, set_discord_nickname). Bodies
+// schedule/list/cancel_discord_reminder, set_discord_nickname,
+// pin_discord_message, unpin_discord_message). Bodies
 // carry the conversation's trusted context — guildId, channelId,
 // requesterUserId, scopeGuildId — never the model's choice of place.
 // Every check lives in DiscordActionService / RemindersService /
-// AgentActionGuards; these routes are thin adapters.
+// LuposPinService / AgentActionGuards; these routes are thin adapters.
 //
 // Returns: 200 { ok: true, ... } | 4xx/5xx { ok: false, error }
 // ============================================================
@@ -26,6 +27,7 @@ import {
   createThread,
   setOwnNickname,
 } from "#root/services/DiscordActionService.ts";
+import { pinMessage, unpinMessage } from "#root/services/LuposPinService.ts";
 import RemindersService from "#root/services/RemindersService.ts";
 
 export function sendAction(res: Response, { status, body }: ActionResponse) {
@@ -121,3 +123,29 @@ export const changeNickname = asyncHandler(
     );
   },
 );
+
+// ─── POST /guild/pin ────────────────────────────────────────────
+// Body: { guildId, channelId, requesterUserId, scopeGuildId, messageId }
+// → { ok, messageId, url, replacedPrevious, unchanged? }
+export const pin = asyncHandler(async (req: Request, res: Response) => {
+  const client = DiscordWrapper.getClient("lupos");
+  sendAction(
+    res,
+    await runAgentAction("guild/pin", () =>
+      pinMessage(client, actionBody(req)),
+    ),
+  );
+});
+
+// ─── POST /guild/unpin ──────────────────────────────────────────
+// Body: { guildId, channelId, requesterUserId, scopeGuildId }
+// → { ok, unpinned }
+export const unpin = asyncHandler(async (req: Request, res: Response) => {
+  const client = DiscordWrapper.getClient("lupos");
+  sendAction(
+    res,
+    await runAgentAction("guild/unpin", () =>
+      unpinMessage(client, actionBody(req)),
+    ),
+  );
+});

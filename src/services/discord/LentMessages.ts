@@ -18,6 +18,7 @@
 import { Collection } from "discord.js";
 import type { Attachment, Embed, Message } from "discord.js";
 
+import { isAnswerBy } from "#root/services/discord/Addressee.ts";
 import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
 
 /** How long a shown message stays readable to Lupos. */
@@ -161,10 +162,8 @@ export function findAnsweredAsk(
     .sort((a, b) => b.createdTimestamp - a.createdTimestamp);
   const ask = asks[0];
   if (!ask) return null;
-  const answered = recent.some(
-    (candidate) =>
-      candidate.author?.id === luposId &&
-      candidate.reference?.messageId === ask.id,
+  const answered = recent.some((candidate) =>
+    isAnswerBy(candidate, luposId, ask.id),
   );
   return answered ? ask : null;
 }

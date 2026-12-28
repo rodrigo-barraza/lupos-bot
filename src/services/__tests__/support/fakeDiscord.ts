@@ -35,6 +35,7 @@ export const {
   CreatePublicThreads,
   ManageThreads,
   ChangeNickname,
+  PinMessages,
 } = PermissionFlagsBits;
 
 /** What a regular member can do in a normal text channel. */
@@ -60,6 +61,11 @@ const NON_TEXT_TYPES: number[] = [
 
 export interface FakeMessage {
   id: string;
+  url: string;
+  content: string;
+  system: boolean;
+  /** As of the last fetch, like discord.js. */
+  pinned: boolean;
   hasThread: boolean;
   thread: { url: string } | null;
   startThread: ReturnType<typeof vi.fn>;
@@ -67,10 +73,18 @@ export interface FakeMessage {
 
 export function makeMessage(
   id = MESSAGE_ID,
-  { existingThreadUrl }: { existingThreadUrl?: string } = {},
+  {
+    existingThreadUrl,
+    content = "hello",
+    system = false,
+  }: { existingThreadUrl?: string; content?: string; system?: boolean } = {},
 ): FakeMessage {
   return {
     id,
+    url: `https://discord.com/channels/${GUILD_ID}/${CHANNEL_ID}/${id}`,
+    content,
+    system,
+    pinned: false,
     hasThread: Boolean(existingThreadUrl),
     thread: existingThreadUrl ? { url: existingThreadUrl } : null,
     startThread: vi.fn(async ({ name }: { name: string }) => ({
@@ -104,8 +118,15 @@ export function makeChannel(options: FakeChannelOptions = {}) {
   const guildId = options.guildId ?? GUILD_ID;
   const type = options.type ?? ChannelType.GuildText;
   const messages = new Map((options.messages ?? []).map((m) => [m.id, m]));
+  /** message id → when it was pinned, as Discord lists them. */
+  const pins = new Map<string, number>();
   const channel = {
     id,
+    pins,
+    archived: false,
+    setArchived: vi.fn(async (archived: boolean) => {
+      channel.archived = archived;
+    }),
     name: options.name ?? "general",
     type,
     guildId,
@@ -128,7 +149,21 @@ export function makeChannel(options: FakeChannelOptions = {}) {
       url: `https://discord.com/channels/${guildId}/${id}/600000000000000001`,
     })),
     messages: {
-      fetch: vi.fn(async (messageId: unknown) => {
+      pin: vi.fn(async (messageId: string, _reason?: string) => {
+        pins.set(messageId, Date.now());
+      }),
+      unpin: vi.fn(async (messageId: string, _reason?: string) => {
+        pins.delete(messageId);
+      }),
+      fetchPins: vi.fn(async ({ before = Infinity }: { before?: number }) => ({
+        items: [...pins]
+          .filter(([, pinnedAt]) => pinnedAt < before)
+          .map(([messageId]) => ({ message: { id: messageId } })),
+        hasMore: false,
+      })),
+      fetch: vi.fn(async (wanted: unknown) => {
+        const messageId =
+          (wanted as { message?: string } | null)?.message ?? wanted;
         // A listing, `{ after, limit }`: nothing was posted.
         if (typeof messageId !== "string")
           return new Collection<string, never>();
@@ -138,6 +173,7 @@ export function makeChannel(options: FakeChannelOptions = {}) {
             code: 10008,
             status: 404,
           });
+        message.pinned = pins.has(messageId);
         return message;
       }),
     },

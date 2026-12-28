@@ -30,6 +30,7 @@ import {
   GUILD_ID,
   MEMBER_FLAGS,
   MESSAGE_ID,
+  PinMessages,
   OTHER_GUILD_ID,
   REQUESTER_ID,
   STRANGER_ID,
@@ -45,6 +46,7 @@ let currentClient: unknown = null;
 
 vi.mock("../../wrappers/DiscordWrapper.ts", () => ({
   default: { getClient: () => currentClient },
+  isMessageContentWithheld: () => false,
 }));
 vi.mock("../../config.ts", () => ({
   default: {
@@ -72,6 +74,7 @@ vi.mock("../../commands/utility/gold/luposAgentGold.ts", () => ({
 const { default: guildRoutes } = await import("#root/routes/GuildRoutes.ts");
 const { resetActionCooldowns } =
   await import("#root/services/DiscordActionService.ts");
+const { resetPinCooldown } = await import("#root/services/LuposPinService.ts");
 const { default: DiscordUtilityService } =
   await import("#root/services/DiscordUtilityService.ts");
 
@@ -94,6 +97,7 @@ afterAll(async () => {
 beforeEach(() => {
   fakeDb.reset();
   resetActionCooldowns();
+  resetPinCooldown();
   luposGiveGold.mockReset();
   luposMugGold.mockReset();
   vi.spyOn(console, "log").mockImplementation(() => {});
@@ -414,6 +418,29 @@ describe("agent action routes", () => {
         threadId: "500000000000000002",
         url: expect.any(String),
       },
+    });
+  });
+
+  it("POST /guild/pin and /guild/unpin → 200", async () => {
+    useScene(makeScene({ botFlags: [...MEMBER_FLAGS, PinMessages] }));
+    expect(
+      await call(
+        "POST",
+        "/guild/pin",
+        conversationBody({ messageId: MESSAGE_ID }),
+      ),
+    ).toEqual({
+      status: 200,
+      body: {
+        ok: true,
+        messageId: MESSAGE_ID,
+        url: expect.any(String),
+        replacedPrevious: false,
+      },
+    });
+    expect(await call("POST", "/guild/unpin", conversationBody())).toEqual({
+      status: 200,
+      body: { ok: true, unpinned: true },
     });
   });
 

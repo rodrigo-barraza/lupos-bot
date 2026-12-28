@@ -1,7 +1,7 @@
 /**
  * DiscordActionConstants — limits for the Discord actions the Lupos
  * agent can take through tools-service (polls, threads, reminders, his
- * own nickname).
+ * one pin, his own nickname).
  *
  * These are the numbers of the cross-repo contract: tools-service
  * advertises the same bounds to the model in its tool definitions, so a
@@ -60,6 +60,13 @@ export const REMINDER_CLAIM_TTL_MS = 5 * 60_000;
 export const REMINDER_MAX_DELIVERY_ATTEMPTS = 5;
 /** Deliveries per tick, so a backlog after downtime drains in steps. */
 export const REMINDER_DELIVERIES_PER_TICK = 25;
+
+// ─── His pin ──────────────────────────────────────────────────────────
+export const LUPOS_PINS_COLLECTION = "LuposPins";
+/** At most one change of his pin per guild in this window. */
+export const PIN_COOLDOWN_MS = TEN_MINUTES_MS;
+/** How far apart this machine's clock and Discord's may be. */
+export const PIN_CLOCK_TOLERANCE_MS = 2 * 60_000;
 
 // ─── Reading back ─────────────────────────────────────────────────────
 /** The most messages, or reactors, Discord lists in one request. */

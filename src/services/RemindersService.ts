@@ -42,6 +42,7 @@ import {
   readDueAt,
 } from "#root/services/ReminderText.ts";
 import { historyPermissions } from "#root/services/discord/ArchivableChannels.ts";
+import { KeyedQueue } from "#root/utilities/KeyedQueue.ts";
 import { isDuplicateKeyError } from "#root/utilities/MongoErrors.ts";
 import {
   ActionError,
@@ -186,23 +187,7 @@ export function toPublicReminder(reminder: ReminderDocument): PublicReminder {
 
 // ─── Per-guild lock (keeps the pending caps exact) ─────────────────────
 
-const guildLocks = new Map<string, Promise<unknown>>();
-
-/** Runs `task` after every earlier task for `guildId` has settled. */
-async function withGuildLock<Result>(
-  guildId: string,
-  task: () => Promise<Result>,
-): Promise<Result> {
-  const previous = guildLocks.get(guildId) ?? Promise.resolve();
-  const run = previous.then(task);
-  const settled = run.catch(() => undefined);
-  guildLocks.set(guildId, settled);
-  try {
-    return await run;
-  } finally {
-    if (guildLocks.get(guildId) === settled) guildLocks.delete(guildId);
-  }
-}
+const guildQueue = new KeyedQueue();
 
 // ─── Schedule ─────────────────────────────────────────────────────────
 
@@ -317,7 +302,7 @@ export async function createReminder(
   assertClean([text]);
 
   const reminders = collection();
-  return withGuildLock(guild.id, async () => {
+  return guildQueue.run(guild.id, async () => {
     await assertRoomForOne(guild, requester, target);
 
     const document: ReminderDocument = {

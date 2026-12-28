@@ -114,6 +114,8 @@ vi.mock("#root/jobs/scheduled/CountdownIconJob.ts", () => ({
 }));
 
 const { default: DiscordService } = await import("../DiscordService.ts");
+const { default: ChannelSessionCache } =
+  await import("../discord/ChannelSessionCache.ts");
 
 async function start(mode?: string) {
   started.mode = mode;
@@ -321,4 +323,32 @@ describe("a ready bot", () => {
       ]);
     },
   );
+});
+
+describe("an update of a message", () => {
+  const update = (extra: object = {}) => ({
+    id: "m1",
+    channel: { id: "c1" },
+    partial: false,
+    pinned: false,
+    editedTimestamp: null,
+    mentions: { has: () => false },
+    content: "hello",
+    ...extra,
+  });
+
+  it("drops the frozen session for an edit, and keeps it for a pin", async () => {
+    await start("messages");
+    const [, values] = seen.registered.find(
+      ([method]) => method === "onEventMessageUpdate",
+    )!;
+    const onUpdate = values.at(-1) as (...args: unknown[]) => Promise<void>;
+    const drop = vi.spyOn(ChannelSessionCache, "invalidateIfContains");
+
+    await onUpdate(client, {}, update(), update({ pinned: true }));
+    expect(drop).not.toHaveBeenCalled();
+
+    await onUpdate(client, {}, update(), update({ editedTimestamp: 5 }));
+    expect(drop).toHaveBeenCalledWith("c1", "m1");
+  });
 });

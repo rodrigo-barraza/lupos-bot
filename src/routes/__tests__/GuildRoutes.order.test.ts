@@ -42,6 +42,8 @@ it("registers the readiness check first, then every route in order", () => {
     "get /guild/reminders",
     "post /guild/reminders/cancel",
     "post /guild/nickname",
+    "post /guild/pin",
+    "post /guild/unpin",
     "get /bot/emotion-history",
     "get /bot/stats",
     "get /bot/avatar/:key",
