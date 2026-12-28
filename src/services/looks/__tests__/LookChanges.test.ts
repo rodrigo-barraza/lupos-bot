@@ -20,6 +20,7 @@ import {
   YAMZ,
 } from "./support/lookScene.ts";
 
+import DiscordState from "#root/services/discord/DiscordState.ts";
 import type { PersonLook } from "#root/services/looks/LookRecord.ts";
 
 const { changeLook, manageLook } = await import("../LookChanges.ts");
@@ -167,6 +168,36 @@ describe("telling him", () => {
     expect(texts()).toEqual([]);
   });
 
+  it("belongs to every message it was put together from", async () => {
+    const hat = {
+      userId: VESPER,
+      part: "extras",
+      look: "a tall blue wizard hat",
+    };
+    const told = async (then: string) => {
+      startTurn(YAMZ, 1, "give vesper a tall wizard hat", [
+        { id: "71", content: then },
+        { id: "72", content: "thanks" },
+      ]);
+      await changeLook(server().client, askedBy(YAMZ, hat));
+      return lookOf(VESPER)?.traits[0].sources.map(
+        ({ messageId }) => messageId,
+      );
+    };
+    expect(await told("make it blue")).toEqual([say(YAMZ, 1), "71"]);
+    await deleteMessages("72");
+    expect(texts()).toEqual(["a tall blue wizard hat"]);
+    await deleteMessages("71");
+    expect(texts()).toEqual([]);
+    DiscordState.cancelledMessageIds.clear();
+    // Whose word "blue" was is not known.
+    expect(await told("the colour of the sky")).toEqual([
+      say(YAMZ, 1),
+      "71",
+      "72",
+    ]);
+  });
+
   it("keeps each extra by the message that said it", async () => {
     const both = () => {
       startTurn(YAMZ, 1, "give vesper a red hat", [
@@ -274,14 +305,14 @@ describe("what he refuses", () => {
   it.each(["before he keeps it", "while he checks it"])(
     "is a look whose follow-up is deleted %s",
     async (when) => {
-      startTurn(YAMZ, 1, "lupos, hi", [
-        { id: "81", content: "vesper is a wooden log" },
-      ]);
+      const followUps = [{ id: "81", content: "vesper is a wooden log" }];
+      startTurn(YAMZ, 1, "lupos, hi", followUps);
       const checked = async () => {
+        followUps.push({ id: "82", content: "a wooden log, i said" });
         await deleteMessages("81");
         return { problem: "none", repeats: null };
       };
-      if (when.startsWith("before")) await checked();
+      if (when.startsWith("before")) await deleteMessages("81");
       else askAboutLooks.mockImplementationOnce(checked);
       const telling = changeLook(server().client, askedBy(YAMZ, log));
       await expect(telling).rejects.toThrow("was deleted");

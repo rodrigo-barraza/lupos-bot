@@ -66,7 +66,7 @@ export type ImageRulesContext =
 // service applies; the first sources (the replied-to picture) win.
 const MAX_SUBJECTS = 4;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-const MAX_UPLOADS_HASHED = 4;
+const UPLOADS_READ_AT_ONCE = 4;
 const UPLOAD_FETCH_TIMEOUT_MS = 8_000;
 
 export function sha256Of(bytes: Buffer | Uint8Array): string {
@@ -169,14 +169,19 @@ export async function uploadHashesOf(
   uploads: Attachment[],
   fetchBytes: (url: string) => Promise<Buffer | null> = fetchUploadBytes,
 ): Promise<string[]> {
-  const files = await Promise.all(
-    uploads
-      .filter(({ contentType }) => contentType?.startsWith("image/"))
-      .filter(({ size }) => !size || size <= MAX_UPLOAD_BYTES)
-      .slice(0, MAX_UPLOADS_HASHED)
-      .map(({ url }) => fetchBytes(url)),
-  );
-  return files.flatMap((bytes) => (bytes ? [sha256Of(bytes)] : []));
+  const pictures = uploads
+    .filter(({ contentType }) => contentType?.startsWith("image/"))
+    .filter(({ size }) => !size || size <= MAX_UPLOAD_BYTES);
+  const hashes: string[] = [];
+  for (let next = 0; next < pictures.length; next += UPLOADS_READ_AT_ONCE) {
+    const files = await Promise.all(
+      pictures
+        .slice(next, next + UPLOADS_READ_AT_ONCE)
+        .map(({ url }) => fetchBytes(url)),
+    );
+    hashes.push(...files.flatMap((bytes) => (bytes ? [sha256Of(bytes)] : [])));
+  }
+  return hashes;
 }
 
 async function fetchUploadBytes(url: string): Promise<Buffer | null> {

@@ -51,7 +51,7 @@ import {
   readLook,
   updateLook,
 } from "#root/services/looks/LookStore.ts";
-import { messageTelling } from "#root/services/looks/LookTurns.ts";
+import { messagesTelling } from "#root/services/looks/LookTurns.ts";
 import { plainWords } from "#root/services/looks/LookWords.ts";
 
 interface LookRequest extends ActionContext {
@@ -181,7 +181,9 @@ export async function changeLook(
     async () => {
       const texts = readTexts(body.look, part);
       // Now, before a follow-up he hasn't read can seem to have said it.
-      const toldIn = texts.map((text) => messageTelling(sourceMessageId, text));
+      const toldIn = texts.map((text) =>
+        messagesTelling(sourceMessageId, text),
+      );
       if (!(await mayBeRepeated(channel))) {
         throw new ActionError(403, "looks only change in public channels");
       }
@@ -204,7 +206,10 @@ export async function changeLook(
           by: requester.id,
           held: asker.isSubject,
           invented: false,
-          sources: [{ messageId: toldIn[index], channelId: channel.id }],
+          sources: toldIn[index].map((messageId) => ({
+            messageId,
+            channelId: channel.id,
+          })),
           setAt: now,
           lastSeenAt: now,
         };

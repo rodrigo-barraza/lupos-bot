@@ -67,7 +67,11 @@ describe("tidying", () => {
     };
     keepLook(VESPER, {
       traits: [
-        trait({ text: "a log", sources: [source("one"), source("two")] }),
+        trait({
+          text: "a log",
+          origin: "lupos",
+          sources: [source("one"), source("two")],
+        }),
       ],
       photo,
     });

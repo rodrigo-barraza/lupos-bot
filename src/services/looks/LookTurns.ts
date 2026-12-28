@@ -43,19 +43,30 @@ const longWordsOf = (text: string): Set<string> =>
   new Set(text.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
 
 /**
- * The message of the turn a look was told in: the one that shares the most
- * words with it, the later of two alike. Deleting that one takes the look
- * back, and deleting another leaves it.
+ * The messages of the turn a look was told in: the one that shares the most
+ * words with it, the later of two alike, then those that said the rest. Words
+ * nobody said may come from any of them, so then it is all. Deleting one of
+ * these takes the look back, and deleting another leaves it.
  */
-export function messageTelling(triggerId: string, look: string): string {
+export function messagesTelling(triggerId: string, look: string): string[] {
   const turn = openTurns.get(triggerId);
-  if (!turn) return triggerId;
-  const words = longWordsOf(look);
-  let told = { id: triggerId, shared: -1 };
-  for (const message of [turn.trigger, ...turn.followUps()]) {
-    const said = longWordsOf(message.cleanContent || message.content || "");
-    const shared = [...words].filter((word) => said.has(word)).length;
-    if (shared >= told.shared) told = { id: message.id, shared };
+  if (!turn) return [triggerId];
+  const messages = [turn.trigger, ...turn.followUps()].map((message) => ({
+    id: message.id,
+    said: longWordsOf(message.cleanContent || message.content || ""),
+  }));
+  const everyone = messages.map(({ id }) => id);
+  const telling: string[] = [];
+  let words = [...longWordsOf(look)];
+  while (words.length) {
+    const sharedBy = messages.map(
+      ({ said }) => words.filter((word) => said.has(word)).length,
+    );
+    const most = Math.max(...sharedBy);
+    if (!most) return everyone;
+    const { id, said } = messages[sharedBy.lastIndexOf(most)];
+    telling.push(id);
+    words = words.filter((word) => !said.has(word));
   }
-  return told.id;
+  return telling.length ? telling : everyone;
 }

@@ -114,23 +114,22 @@ describe("giving him a picture", () => {
   it("tells a PNG that moves by its chunks, not by the words in it", async () => {
     const still = guardedFetch.getMockImplementation()!;
     const png = Buffer.from(await (await still()).arrayBuffer());
-    const withChunk = (type: string, data: string) => {
+    const chunk = (type: string, data: string) => {
       const length = Buffer.alloc(4);
       length.writeUInt32BE(data.length);
       const body = Buffer.from(type + data, "latin1");
       const checksum = Buffer.alloc(4);
       checksum.writeUInt32BE(crc32(body));
-      const header = 33;
-      return Buffer.concat([
-        png.subarray(0, header),
-        Buffer.concat([length, body, checksum]),
-        png.subarray(header),
-      ]);
+      return Buffer.concat([length, body, checksum]);
     };
+    const header = 33;
+    const withChunks = (...chunks: Buffer[]) =>
+      Buffer.concat([png.subarray(0, header), ...chunks, png.subarray(header)]);
+    const control = chunk("acTL", "\0\0\0\x02\0\0\0\0");
     const pictures: Record<string, Buffer> = {
-      moving: withChunk("acTL", "\0\0\0\x02\0\0\0\0"),
-      hidden: withChunk("acTL", "IDAT\0\0\0\0"),
-      wordy: withChunk("tEXt", "Comment\0acTL"),
+      moving: withChunks(control),
+      hidden: withChunks(chunk("tEXt", "Comment\0IDAT"), control),
+      wordy: withChunks(chunk("tEXt", "Comment\0acTL")),
     };
     guardedFetch.mockImplementation(async (url: string) => {
       const picture = pictures[url.split("/").at(-1)!];

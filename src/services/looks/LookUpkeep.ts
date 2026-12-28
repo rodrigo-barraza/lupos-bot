@@ -58,7 +58,7 @@ async function isPhotoGone(
   }
 }
 
-/** The look without what faded or lost every message it came from. */
+/** The look without what faded or lost the messages it came from. */
 export function tidied(
   look: PersonLook,
   deleted: ReadonlySet<string>,
@@ -69,8 +69,11 @@ export function tidied(
     const sources = trait.sources.filter(
       ({ messageId }) => !deleted.has(messageId),
     );
-    // Lore never had a message to lose.
-    if (trait.sources.length && !sources.length) return [];
+    // Any remark he noticed bears a trait out; one he was told needs every
+    // message it was put together from. Lore never had one to lose.
+    const lost = trait.sources.length - sources.length;
+    const borneOut = trait.origin === "lupos" ? sources.length : !lost;
+    if (lost && !borneOut) return [];
     return [{ ...trait, sources }];
   });
   const { photo } = look;

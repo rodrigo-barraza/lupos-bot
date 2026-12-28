@@ -53,8 +53,8 @@ Anyone may set anyone's look, at once.
   or religion, sexual content, private facts, and a struck idea in other words. If the check fails, the change is
   refused.
 - Five messages a day per requester may change looks, ten changes each; a refused one costs nothing. Bots have none.
-- The source is the message it was told in: the one that asked him, or a follow-up he read in the same turn
-  (`LookTurns.messageTelling`).
+- The sources are the messages it was told in: the one that asked him, and the follow-ups he read in the same turn, as
+  far as their words are in it (`LookTurns.messagesTelling`). Deleting any of them takes the look back.
 - A member who says they are under 18 has their look erased and switched off; only a moderator can undo that.
 
 **The receipt is written by code.** After a turn that tried to change a look, lupos-bot reads `PersonLookChanges` by the

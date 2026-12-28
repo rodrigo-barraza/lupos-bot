@@ -114,16 +114,17 @@ describe("ImageRules", () => {
       url,
       size,
     });
+    const shown = ["one", "two", "three", "four", "a drawing of his"];
     const hashes = await uploadHashesOf(
       [
         upload("video/mp4", "clip"),
         upload("image/png", "huge", 1e9),
         upload("image/png", "gone"),
-        upload("image/png", "png"),
+        ...shown.map((name) => upload("image/png", name)),
       ] as never,
       async (url) => (url === "gone" ? null : Buffer.from(url)),
     );
-    expect(hashes).toEqual([sha256Of(Buffer.from("png"))]);
+    expect(hashes).toEqual(shown.map((name) => sha256Of(Buffer.from(name))));
   });
 
   it("gives rules in the order of the pictures, by message or by file", async () => {
