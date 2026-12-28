@@ -58,6 +58,6 @@ export const postLookChange = guarded("guild/look/change", changeLook);
 export const postLookManagement = guarded("guild/look/manage", manageLook);
 
 // ─── POST /guild/look/cast ──────────────────────────────────────
-// Body: { …the conversation, userIds[], places? }
+// Body: { …the conversation, userIds[], inWords? }
 // → { ok, cast: [{ userId, name, look, bodyReplaced, picture, appearance? }] }
 export const postLookCast = guarded("guild/look/cast", resolveCast);
