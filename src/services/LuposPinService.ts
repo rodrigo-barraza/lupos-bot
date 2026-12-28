@@ -110,11 +110,11 @@ const isOfUnknownOwner = (guildId: string, pin: LuposPin) =>
     409,
     `Lupos can't tell whether this pin is his or somebody else's, so he leaves it alone: https://discord.com/channels/${guildId}/${pin.channelId}/${pin.messageId}. Once it is taken down by hand, ask again.`,
   );
-/** Said also when he has a pin the requester can't see. */
+/** Said also when there is one that nothing may be told of here. */
 const hasNoPin = () =>
   new ActionError(
     404,
-    "Lupos has no pin to take down for you here. He only takes down his own, never one somebody else pinned.",
+    "Lupos has no pin he can take down from here. He only takes down his own, never one somebody else pinned, and one in another channel may have to be asked about there.",
   );
 /** Said of a pin in another channel, which others here may not see. */
 const cannotPinNow = () =>
@@ -224,22 +224,16 @@ async function findOwnPin(
   return isHis ? pinnedAt : null;
 }
 
-interface Discretion {
-  /** Thrown so that nothing is said about a pin. */
-  hidden: () => ActionError;
-  /** Whether trouble with a pin in another channel is told of. */
-  isElsewhereTold: boolean;
-}
-
 /**
- * Which of the pins still stand. One the requester cannot read is hidden
- * from them always.
+ * Which of the pins still stand. `hidden` is thrown for one the requester
+ * cannot read, and for trouble with one in another channel, which others
+ * in this one may not see: the answer is posted here.
  */
 async function findStandingPins(
   { guild, channel: here, requester }: ActionContext,
   bot: GuildMember,
   pins: LuposPin[],
-  { hidden, isElsewhereTold }: Discretion,
+  hidden: () => ActionError,
 ): Promise<StandingPin[]> {
   const standing: StandingPin[] = [];
   for (const pin of pins) {
@@ -255,7 +249,7 @@ async function findStandingPins(
       canRead(channel, requester) ||
       // They speak in it, so a private thread has them as a member.
       (isHere && channel.permissionsFor(requester).has(listing));
-    const isTold = isVisible && (isHere || isElsewhereTold);
+    const isTold = isVisible && isHere;
     const assertHeCan = (permissions: bigint[], what: string) => {
       if (isTold) return assertBotCan(channel, bot, permissions, what);
       if (channel.permissionsFor(bot)?.has(permissions)) return;
@@ -508,10 +502,7 @@ async function pinInTurn(
   }
   assertPinnable(target);
 
-  const standing = await findStandingPins(context, bot, pins, {
-    hidden: cannotPinNow,
-    isElsewhereTold: false,
-  });
+  const standing = await findStandingPins(context, bot, pins, cannotPinNow);
   await runPaced(guild, channel, requester, () =>
     swapPin(guild.id, channel, messageId, standing, auditReason(requester)),
   );
@@ -558,10 +549,7 @@ async function unpinInTurn(
 ): Promise<{ unpinned: true }> {
   const { guild, requester } = context;
   const pins = await readPins(guild.id);
-  const standing = await findStandingPins(context, bot, pins, {
-    hidden: hasNoPin,
-    isElsewhereTold: true,
-  });
+  const standing = await findStandingPins(context, bot, pins, hasNoPin);
   if (!standing.length) throw hasNoPin();
   const reason = auditReason(requester);
   await runPaced(guild, standing[0].channel, requester, () =>

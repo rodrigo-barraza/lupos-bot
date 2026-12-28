@@ -492,6 +492,22 @@ describe("unpinMessage", () => {
     expect((await unpin(scene, asModerator)).status).toBe(404);
   });
 
+  it("tells nothing of a pin in another channel he cannot take down", async () => {
+    const none = await unpin(makePinScene(), asModerator);
+    const barred = makePinScene();
+    await pinElsewhere(barred);
+    barred.other.grants[BOT_ID] = MEMBER_FLAGS;
+    expect(await unpin(barred, asModerator)).toEqual(none);
+
+    fakeDb.reset();
+    const unsure = makePinScene();
+    unsure.other.messages.fetchPins.mockRejectedValueOnce(new Error("aborted"));
+    await pinElsewhere(unsure);
+    unsure.guild.fetchAuditLogs.mockResolvedValueOnce({ entries: [] });
+    expect(await unpin(unsure, asModerator)).toEqual(none);
+    expect(pinnedIds(unsure)).toEqual([ELSEWHERE_ID]);
+  });
+
   it("keeps one list per server", async () => {
     const scene = makePinScene();
     await pin(scene, MESSAGE_ID);

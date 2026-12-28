@@ -283,6 +283,14 @@ describe("what a lend holds", () => {
     expect(visibleWords(withLentContent(blank))).toEqual(["news"]);
   });
 
+  it("may be a forward alone, whose text the filter then reads", () => {
+    const messageSnapshots = new Collection([["1", { content: "news" }]]);
+    const shown = Object.assign(new FakeMessage("80"), { messageSnapshots });
+    expect(lendMessage(shown as unknown as Message)).toBe(true);
+    const blank = new FakeMessage("80") as unknown as Message;
+    expect(visibleWords(withLentContent(blank))).toEqual(["news"]);
+  });
+
   it("includes a poll", () => {
     const poll = { question: { text: "Pizza?" } };
     const shown = Object.assign(new FakeMessage("78"), { poll });

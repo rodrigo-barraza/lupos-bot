@@ -32,8 +32,9 @@ interface Lend {
   attachments: Attachment[];
   embeds: Embed[];
   poll: Message["poll"];
-  /** For the content filter: nothing else reads them. */
+  /** These two are for the content filter. */
   components: Message["components"];
+  messageSnapshots: Message["messageSnapshots"];
   /** The message's edit stamp when it was shown; a later edit makes the lend stale. */
   editedTimestamp: number | null;
   lentAtMs: number;
@@ -53,7 +54,7 @@ function liveLend(messageId: string, nowMs: number): Lend | null {
 
 /**
  * Keep what Discord sent with a "Show Lupos" interaction. Returns false
- * when the message holds nothing to lend (no text, files, embeds, components or poll).
+ * when the message holds nothing to lend (no text, files, embeds, components, poll or forward).
  */
 export function lendMessage(
   message: Message,
@@ -71,6 +72,7 @@ export function lendMessage(
     embeds,
     poll,
     components: [...(message.components ?? [])],
+    messageSnapshots: new Collection(message.messageSnapshots ?? []),
     editedTimestamp: message.editedTimestamp ?? null,
     lentAtMs: nowMs,
   });
@@ -108,6 +110,7 @@ export function withLentContent(
   lent.embeds = [...lend.embeds];
   lent.poll = lend.poll;
   lent.components = [...lend.components];
+  lent.messageSnapshots = lend.messageSnapshots;
   return lent;
 }
 
