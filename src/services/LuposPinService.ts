@@ -6,12 +6,13 @@
 // (unpin_discord_message). He holds ONE pin per server, whichever
 // channel it is in: a new one takes the old one down first.
 //
-// The slot is in Mongo, so a restart does not forget the old pin. It is
-// written BEFORE Discord is asked to pin, and read as "he may have
-// pinned this then", never as proof: before anything is taken down,
-// Discord's own list says whether that pin still stands. So a crash or
-// a lost answer at any step leaves nothing the next request cannot
-// settle, and a message somebody else pinned is never unpinned.
+// Mongo keeps the pins that MAY be his, so a restart forgets nothing:
+// the new one is written beside the old one before either is touched,
+// and once Discord answered only the one that stands is left. Every
+// request first asks Discord's own list which of them still stand, by
+// the message and the time it was pinned. So a crash or a lost answer
+// leaves nothing the next request cannot settle, and a message somebody
+// else pinned, or pinned again, is never taken down.
 // ============================================================
 
 import { PermissionFlagsBits } from "discord.js";
@@ -31,6 +32,7 @@ import {
   assertClean,
   assertRequesterCan,
   auditReason,
+  findGuildChannel,
   mapDiscordError,
   readSnowflake,
   resolveActionContext,
@@ -41,8 +43,11 @@ import type {
   ActionBody,
   ActionContext,
 } from "#root/services/discord/AgentActionGuards.ts";
-import { errorMessage } from "#root/services/discord/errors.ts";
+import { canRead } from "#root/services/discord/ChannelVisibility.ts";
+import { errorMessage, isRefusal } from "#root/services/discord/errors.ts";
 import { withLentContent } from "#root/services/discord/LentMessages.ts";
+import { visibleWords } from "#root/services/discord/MessageWords.ts";
+import { isClosed, isGone } from "#root/services/discord/ReadErrors.ts";
 import { isMessageContentWithheld } from "#root/wrappers/DiscordWrapper.ts";
 import { KeyedQueue } from "#root/utilities/KeyedQueue.ts";
 import {
@@ -51,20 +56,26 @@ import {
   PIN_COOLDOWN_MS,
 } from "#root/constants/DiscordActionConstants.ts";
 
-/** The slot of one server. */
-export interface LuposPinDocument {
-  /** The guild's id. */
-  _id: string;
+/** A pin he asked Discord for. */
+interface LuposPin {
   channelId: string;
   messageId: string;
-  /** Who asked for it: they may take it down without waiting. */
-  requesterUserId: string;
-  /** When Lupos asked Discord to pin it. */
-  pinnedAt: Date;
+  requestedAt: Date;
+  /** Discord's own time for it; null until Discord's list showed it. */
+  pinnedAt: Date | null;
 }
 
-const UNKNOWN_CHANNEL = 10003;
-const UNKNOWN_MESSAGE = 10008;
+export interface LuposPinsDocument {
+  /** The guild's id. */
+  _id: string;
+  pins: LuposPin[];
+}
+
+/** A pin of his that is up, and where. */
+interface StandingPin {
+  pin: LuposPin;
+  channel: GuildTextBasedChannel;
+}
 
 const BOT_PIN_PERMISSIONS = [
   PermissionFlagsBits.ViewChannel,
@@ -73,7 +84,7 @@ const BOT_PIN_PERMISSIONS = [
 ];
 
 const pinCooldown = new CooldownWindow(PIN_COOLDOWN_MS); // per guild
-/** Two requests of one server must not both find the slot free. */
+/** Two requests of one server must not both find no pin of his. */
 const guildQueue = new KeyedQueue();
 
 /** Test hook: forget the cooldown. */
@@ -81,68 +92,144 @@ export function resetPinCooldown(): void {
   pinCooldown.reset();
 }
 
-const cooldownRefusal = (wait: string) =>
-  `Lupos already moved his pin in this server in the last 10 minutes — he can move it again in ${wait}.`;
+/** Discord did not say whether it was done: the wait counts all the same. */
+class UnansweredError extends ActionError {
+  constructor(cause: unknown) {
+    super(
+      502,
+      "Discord didn't answer, so Lupos can't tell whether his pin moved. Check the channel's pins before asking again.",
+    );
+    this.cause = cause;
+  }
+}
 
-function slots(): Collection<LuposPinDocument> {
-  return MongoService.getDb("local").collection<LuposPinDocument>(
+const isPinnedByOther = () =>
+  new ActionError(409, "Somebody already pinned that message.");
+/** Said also when he has a pin the requester can't see. */
+const hasNoPin = () =>
+  new ActionError(
+    404,
+    "Lupos has no pin to take down for you here. He only takes down his own, never one somebody else pinned.",
+  );
+const cannotPinNow = () =>
+  new ActionError(
+    403,
+    "Lupos can't pin that for you right now. A moderator can ask him to.",
+  );
+
+// ─── What Mongo keeps ─────────────────────────────────────────────────
+
+function collection(): Collection<LuposPinsDocument> {
+  return MongoService.getDb("local").collection<LuposPinsDocument>(
     LUPOS_PINS_COLLECTION,
   );
 }
 
-async function writeSlot({ _id, ...slot }: LuposPinDocument): Promise<void> {
-  await slots().updateOne({ _id }, { $set: slot }, { upsert: true });
+async function readPins(guildId: string): Promise<LuposPin[]> {
+  return (await collection().findOne({ _id: guildId }))?.pins ?? [];
 }
 
-function hasDiscordCode(error: unknown, code: number): boolean {
-  return (error as { code?: unknown } | null)?.code === code;
+async function writePins(guildId: string, pins: LuposPin[]): Promise<void> {
+  await collection().updateOne(
+    { _id: guildId },
+    { $set: { pins } },
+    { upsert: true },
+  );
 }
 
-/** A 4xx says it did not happen; a timeout or a 5xx says nothing. */
-function isCertainlyRefused(error: unknown): boolean {
-  const status = (error as { status?: unknown } | null)?.status;
-  return typeof status === "number" && status >= 400 && status < 500;
+/** Leaves only what stands. Failing costs the next request a look. */
+async function settlePins(guildId: string, pins: LuposPin[]): Promise<void> {
+  await writePins(guildId, pins).catch((error: unknown) =>
+    console.warn(
+      `📌 [LuposPinService] Pins of ${guildId} not settled: ${errorMessage(error)}`,
+    ),
+  );
+}
+
+// ─── What Discord lists ───────────────────────────────────────────────
+
+/**
+ * When Discord lists this pin of his as made, or null when it is down. A
+ * message pinned at another time than his was pinned again by somebody.
+ * Where he never learnt the time, his is the one made as he asked.
+ */
+async function findListedPin(
+  channel: GuildTextBasedChannel,
+  { messageId, requestedAt, pinnedAt }: LuposPin,
+): Promise<Date | null> {
+  const tolerance = pinnedAt ? 0 : PIN_CLOCK_TOLERANCE_MS;
+  const expected = (pinnedAt ?? requestedAt).getTime();
+  const earliest = expected - tolerance;
+  let before = expected + tolerance + 1;
+  for (;;) {
+    const { items, hasMore } = await channel.messages.fetchPins({ before });
+    const listed = items.find(({ message }) => message.id === messageId);
+    if (listed) {
+      return listed.pinnedTimestamp >= earliest
+        ? new Date(listed.pinnedTimestamp)
+        : null;
+    }
+    // Newest first: what follows was pinned before it.
+    const oldest = items.at(-1)?.pinnedTimestamp;
+    if (!hasMore || oldest === undefined || oldest < earliest) return null;
+    before = oldest;
+  }
+}
+
+/**
+ * Which of the pins still stand. `hidden` is thrown for one the requester
+ * cannot read, so that nothing about it is said.
+ */
+async function findStandingPins(
+  { guild, channel: here, requester }: ActionContext,
+  bot: GuildMember,
+  pins: LuposPin[],
+  hidden: () => ActionError,
+): Promise<StandingPin[]> {
+  const standing: StandingPin[] = [];
+  for (const pin of pins) {
+    const channel = await findGuildChannel(guild, pin.channelId).catch(
+      (error: unknown) => {
+        throw isClosed(error) ? hidden() : error;
+      },
+    );
+    if (!channel?.isTextBased()) continue;
+    const isVisible = channel.id === here.id || canRead(channel, requester);
+    // Without these Discord lists no pins, which would read as "down".
+    if (!channel.permissionsFor(bot)?.has(BOT_PIN_PERMISSIONS)) {
+      if (!isVisible) throw hidden();
+      assertBotCan(channel, bot, BOT_PIN_PERMISSIONS, "move his own pin");
+    }
+    const pinnedAt = await findListedPin(channel, pin);
+    if (!pinnedAt) continue;
+    if (!isVisible) throw hidden();
+    standing.push({ pin: { ...pin, pinnedAt }, channel });
+  }
+  return standing;
 }
 
 // ─── The message to pin ───────────────────────────────────────────────
 
-function wordsOf(message: Message): string[] {
-  return [message, ...(message.messageSnapshots?.values() ?? [])].flatMap(
-    ({ content, embeds, poll }) => [
-      content ?? "",
-      ...(embeds ?? []).flatMap((embed) => [
-        embed.title ?? "",
-        embed.description ?? "",
-        ...(embed.fields ?? []).flatMap(({ name, value }) => [name, value]),
-      ]),
-      poll?.question.text ?? "",
-      ...(poll?.answers.map((answer) => answer.text ?? "") ?? []),
-    ],
-  );
-}
-
-/** Read afresh, so that `pinned` is what Discord says now. */
+/** Read afresh, so that `pinned` and the words are what Discord has now. */
 async function fetchPinTarget(
   channel: GuildTextBasedChannel,
   messageId: string,
 ): Promise<Message> {
-  let message: Message;
   try {
-    message = await channel.messages.fetch({ message: messageId, force: true });
+    return await channel.messages.fetch({ message: messageId, force: true });
   } catch (error: unknown) {
-    if (!hasDiscordCode(error, UNKNOWN_MESSAGE)) throw error;
+    if (!isGone(error)) throw error;
     throw new ActionError(404, "That message isn't in this channel.");
   }
+}
+
+function assertPinnable(message: Message): void {
   if (message.system) {
     throw new ActionError(
       400,
       "That's one of Discord's own notices — those can't be pinned.",
     );
   }
-  return message;
-}
-
-function assertPinnableWords(message: Message): void {
   const readable = withLentContent(message);
   if (isMessageContentWithheld(readable)) {
     throw new ActionError(
@@ -150,156 +237,158 @@ function assertPinnableWords(message: Message): void {
       "Lupos can't read that message, so he won't pin it blind. Right-click it → Apps → \"Show Lupos\", then ask again.",
     );
   }
-  assertClean(wordsOf(readable));
+  assertClean(visibleWords(readable));
 }
 
-// ─── The pin he already has ───────────────────────────────────────────
+// ─── Moving the pin ───────────────────────────────────────────────────
 
-/** The slot's channel, or null once it is deleted. */
-async function fetchSlotChannel(
-  guild: Guild,
-  slot: LuposPinDocument,
-): Promise<GuildTextBasedChannel | null> {
+/** An archived thread takes no changes: it is opened while `action` runs. */
+async function withThreadsOpen<Result>(
+  standing: StandingPin[],
+  reason: string,
+  action: () => Promise<Result>,
+): Promise<Result> {
+  const reopened = [];
   try {
-    const channel =
-      guild.channels.cache.get(slot.channelId) ??
-      (await guild.channels.fetch(slot.channelId));
-    return channel?.isTextBased() ? channel : null;
-  } catch (error: unknown) {
-    if (hasDiscordCode(error, UNKNOWN_CHANNEL)) return null;
-    throw error;
+    for (const { channel } of standing) {
+      if (!channel.isThread() || !channel.archived) continue;
+      await channel.setArchived(false, reason);
+      reopened.push(channel);
+    }
+    return await action();
+  } finally {
+    for (const thread of reopened) {
+      await thread.setArchived(true, reason).catch((error: unknown) => {
+        console.warn(
+          `📌 [LuposPinService] Thread ${thread.id} stays open: ${errorMessage(error)}`,
+        );
+      });
+    }
   }
-}
-
-/**
- * Whether the pin in the slot still stands and is his. The list is asked
- * for pins made up to just after his: one that was taken down is absent,
- * and so is one somebody pinned again later, which is theirs.
- */
-async function isStillHisPin(
-  channel: GuildTextBasedChannel,
-  slot: LuposPinDocument,
-): Promise<boolean> {
-  const { items } = await channel.messages.fetchPins({
-    before: slot.pinnedAt.getTime() + PIN_CLOCK_TOLERANCE_MS,
-  });
-  return items.some(({ message }) => message.id === slot.messageId);
-}
-
-/** The channel of his standing pin, or null when he has none. */
-async function findStandingPin(
-  guild: Guild,
-  bot: GuildMember,
-  slot: LuposPinDocument | null,
-): Promise<GuildTextBasedChannel | null> {
-  const channel = slot && (await fetchSlotChannel(guild, slot));
-  if (!channel) return null;
-  // Without these Discord lists no pins, which would read as "taken down".
-  if (!channel.permissionsFor(bot)?.has(BOT_PIN_PERMISSIONS)) {
-    throw new ActionError(
-      403,
-      "Lupos can't reach the pin he already has, and he keeps only one: a moderator has to give him back View Channel, Read Message History and Pin Messages where it is.",
-    );
-  }
-  return (await isStillHisPin(channel, slot)) ? channel : null;
-}
-
-function canView(channel: GuildTextBasedChannel, member: GuildMember): boolean {
-  return Boolean(
-    channel.permissionsFor(member)?.has(PermissionFlagsBits.ViewChannel),
-  );
 }
 
 async function takeDown(
-  channel: GuildTextBasedChannel,
-  messageId: string,
+  standing: StandingPin[],
   reason: string,
 ): Promise<void> {
-  // An archived thread takes no changes: it is opened for the moment.
-  const reopened = channel.isThread() && channel.archived ? channel : null;
-  if (reopened) await reopened.setArchived(false, reason);
-  try {
-    await channel.messages.unpin(messageId, reason);
-  } catch (error: unknown) {
-    if (!hasDiscordCode(error, UNKNOWN_MESSAGE)) throw error;
-  } finally {
-    await reopened?.setArchived(true, reason).catch((error: unknown) => {
-      console.warn(
-        `📌 [LuposPinService] Thread ${channel.id} stays open: ${errorMessage(error)}`,
-      );
-    });
+  for (const { pin, channel } of standing) {
+    try {
+      await channel.messages.unpin(pin.messageId, reason);
+    } catch (error: unknown) {
+      if (isGone(error)) continue;
+      throw isRefusal(error) ? error : new UnansweredError(error);
+    }
   }
 }
 
-// ─── Pin ──────────────────────────────────────────────────────────────
-
-interface StandingPin {
-  slot: LuposPinDocument;
-  channel: GuildTextBasedChannel;
+/** Pins it, and learns the time Discord gave it. */
+async function putUp(
+  channel: GuildTextBasedChannel,
+  pin: LuposPin,
+  reason: string,
+): Promise<LuposPin> {
+  let unanswered: unknown;
+  try {
+    await channel.messages.pin(pin.messageId, reason);
+  } catch (error: unknown) {
+    if (isRefusal(error)) throw error;
+    unanswered = error;
+  }
+  const pinnedAt = await findListedPin(channel, pin).catch(() => null);
+  if (unanswered && !pinnedAt) throw new UnansweredError(unanswered);
+  return { ...pin, pinnedAt };
 }
+
+const newPin = (channelId: string, messageId: string): LuposPin => ({
+  channelId,
+  messageId,
+  requestedAt: new Date(),
+  pinnedAt: null,
+});
 
 /**
  * Discord refused the new pin after the old one came down: put the old one
- * back, and refuse in words that say how it stands.
+ * back, unless it may not be pinned any more, and say how it stands.
  */
 async function restorePin(
+  guildId: string,
   refusal: unknown,
-  previous: StandingPin | null,
+  { pin, channel }: StandingPin,
   reason: string,
-): Promise<never> {
-  if (!previous) throw refusal;
-  const why =
-    mapDiscordError(refusal)?.body.error ?? "Discord refused the pin.";
+): Promise<ActionError> {
   let outcome = "The pin he had before is back up.";
   try {
-    await writeSlot({ ...previous.slot, pinnedAt: new Date() });
-    await previous.channel.messages.pin(previous.slot.messageId, reason);
+    assertPinnable(await fetchPinTarget(channel, pin.messageId));
+    const again = newPin(pin.channelId, pin.messageId);
+    await writePins(guildId, [again]);
+    await settlePins(guildId, [await putUp(channel, again, reason)]);
   } catch (error: unknown) {
     console.error(
       `📌 [LuposPinService] Earlier pin not restored: ${errorMessage(error)}`,
     );
     outcome = "The pin he had before is down, and he couldn't put it back.";
   }
-  throw new ActionError(400, `${why} ${outcome}`);
+  const mapped = mapDiscordError(refusal);
+  return new ActionError(
+    mapped?.status ?? 400,
+    `${mapped?.body.error ?? "Discord refused the pin."} ${outcome}`,
+  );
 }
 
 async function swapPin(
+  guildId: string,
   channel: GuildTextBasedChannel,
-  slot: LuposPinDocument,
-  previous: StandingPin | null,
+  messageId: string,
+  standing: StandingPin[],
   reason: string,
 ): Promise<void> {
-  if (previous) {
-    await takeDown(previous.channel, previous.slot.messageId, reason);
-  }
-  await writeSlot(slot);
-  try {
-    await channel.messages.pin(slot.messageId, reason);
-  } catch (error: unknown) {
-    if (isCertainlyRefused(error)) await restorePin(error, previous, reason);
-    throw error;
-  }
+  const next = newPin(channel.id, messageId);
+  const before = standing.map(({ pin }) => pin);
+  await writePins(guildId, [...before, next]);
+  await withThreadsOpen(standing, reason, async () => {
+    try {
+      await takeDown(standing, reason);
+    } catch (error: unknown) {
+      if (isRefusal(error)) await settlePins(guildId, before);
+      throw error;
+    }
+    try {
+      await settlePins(guildId, [await putUp(channel, next, reason)]);
+    } catch (error: unknown) {
+      const [previous] = standing;
+      if (!previous || !isRefusal(error)) throw error;
+      throw await restorePin(guildId, error, previous, reason);
+    }
+  });
 }
 
-/** Whoever may pin for themselves is not held to the wait. */
-function runPaced<Result>(
+/**
+ * One change per server in the window; whoever may pin for themselves is
+ * not held to it. A change Discord did not answer for counts.
+ */
+async function runPaced(
   guild: Guild,
-  isExempt: boolean,
-  action: () => Promise<Result>,
-): Promise<Result> {
-  return isExempt
-    ? action()
-    : withCooldown(pinCooldown, guild.id, cooldownRefusal, action);
-}
-
-function canPinThemselves(
   channel: GuildTextBasedChannel,
   requester: GuildMember,
-): boolean {
-  return Boolean(
-    channel.permissionsFor(requester)?.has(PermissionFlagsBits.PinMessages),
+  change: () => Promise<void>,
+): Promise<void> {
+  const permissions = channel.permissionsFor(requester);
+  if (permissions?.has(PermissionFlagsBits.PinMessages)) return change();
+  const unanswered = await withCooldown(
+    pinCooldown,
+    guild.id,
+    (wait) =>
+      `Lupos already moved his pin in this server in the last 10 minutes — he can move it again in ${wait}.`,
+    () =>
+      change().catch((error: unknown) => {
+        if (error instanceof UnansweredError) return error;
+        throw error;
+      }),
   );
+  if (unanswered) throw unanswered;
 }
+
+// ─── Pin ──────────────────────────────────────────────────────────────
 
 interface PinResult extends Record<string, unknown> {
   messageId: string;
@@ -309,52 +398,29 @@ interface PinResult extends Record<string, unknown> {
 }
 
 async function pinInTurn(
-  { guild, channel, requester }: ActionContext,
+  context: ActionContext,
   bot: GuildMember,
   messageId: string,
 ): Promise<PinResult> {
+  const { guild, channel, requester } = context;
   const target = await fetchPinTarget(channel, messageId);
-  const slot = await slots().findOne({ _id: guild.id });
+  const { url } = target;
+  const pins = await readPins(guild.id);
   if (target.pinned) {
-    if (slot?.messageId !== messageId) {
-      throw new ActionError(409, "Somebody already pinned that message.");
-    }
-    return {
-      messageId,
-      url: target.url,
-      replacedPrevious: false,
-      unchanged: true,
-    };
+    const own = pins.find((pin) => pin.messageId === messageId);
+    if (!own || !(await findListedPin(channel, own))) throw isPinnedByOther();
+    return { messageId, url, replacedPrevious: false, unchanged: true };
   }
-  assertPinnableWords(target);
+  assertPinnable(target);
 
-  const standing = await findStandingPin(guild, bot, slot);
-  if (standing && !canView(standing, requester)) {
-    // Neither the place nor the message is said: the requester can't see it.
-    throw new ActionError(
-      403,
-      "Lupos can't move his pin for you right now — a moderator can ask him to.",
-    );
-  }
-  const previous = slot && standing ? { slot, channel: standing } : null;
-  await runPaced(guild, canPinThemselves(channel, requester), () =>
-    swapPin(
-      channel,
-      {
-        _id: guild.id,
-        channelId: channel.id,
-        messageId,
-        requesterUserId: requester.id,
-        pinnedAt: new Date(),
-      },
-      previous,
-      auditReason(requester),
-    ),
+  const standing = await findStandingPins(context, bot, pins, cannotPinNow);
+  await runPaced(guild, channel, requester, () =>
+    swapPin(guild.id, channel, messageId, standing, auditReason(requester)),
   );
   console.log(
-    `📌 [LuposPinService] Pinned ${messageId} in #${channel.name} for ${requester.user.username}${previous ? `, in place of ${previous.slot.messageId}` : ""}`,
+    `📌 [LuposPinService] Pinned ${messageId} in #${channel.name} for ${requester.user.username}`,
   );
-  return { messageId, url: target.url, replacedPrevious: previous !== null };
+  return { messageId, url, replacedPrevious: standing.length > 0 };
 }
 
 /**
@@ -385,26 +451,20 @@ export async function pinMessage(
 // ─── Unpin ────────────────────────────────────────────────────────────
 
 async function unpinInTurn(
-  { guild, channel, requester }: ActionContext,
+  context: ActionContext,
   bot: GuildMember,
 ): Promise<{ unpinned: true }> {
-  const slot = await slots().findOne({ _id: guild.id });
-  const standing = await findStandingPin(guild, bot, slot);
-  if (!slot || !standing || !canView(standing, requester)) {
-    throw new ActionError(
-      404,
-      "Lupos has no pin up that you can see. He only takes down his own, never one somebody else pinned.",
-    );
-  }
-  const isExempt =
-    slot.requesterUserId === requester.id ||
-    canPinThemselves(standing, requester);
-  await runPaced(guild, isExempt, () =>
-    takeDown(standing, slot.messageId, auditReason(requester)),
+  const { guild, requester } = context;
+  const pins = await readPins(guild.id);
+  const standing = await findStandingPins(context, bot, pins, hasNoPin);
+  if (!standing.length) throw hasNoPin();
+  const reason = auditReason(requester);
+  await runPaced(guild, standing[0].channel, requester, () =>
+    withThreadsOpen(standing, reason, () => takeDown(standing, reason)),
   );
-  await slots().deleteOne({ _id: guild.id });
+  await settlePins(guild.id, []);
   console.log(
-    `📌 [LuposPinService] Unpinned ${slot.messageId} for ${requester.user.username}, asked in #${channel.name}`,
+    `📌 [LuposPinService] Unpinned ${standing[0].pin.messageId} for ${requester.user.username}`,
   );
   return { unpinned: true };
 }

@@ -51,6 +51,7 @@ import {
   assertRequesterCan,
   assertScope,
   fetchMember,
+  findGuildChannel,
   readOptionalSnowflake,
   readSnowflake,
   readText,
@@ -579,16 +580,6 @@ async function markFailed(
   return "failed";
 }
 
-/** The channel, or null when Discord says there is no such channel. */
-async function fetchChannel(guild: Guild, channelId: string) {
-  try {
-    return await guild.channels.fetch(channelId);
-  } catch (error: unknown) {
-    if (errorCode(error) === RESTJSONErrorCodes.UnknownChannel) return null;
-    throw error;
-  }
-}
-
 /**
  * Where to post, or why this reminder can never be delivered. Throws when
  * Discord could not be asked: that says nothing about the channel.
@@ -599,9 +590,7 @@ async function resolveDeliveryChannel(
 ): Promise<GuildTextBasedChannel | string> {
   const guild = client.guilds.cache.get(reminder.guildId);
   if (!guild) return "Lupos is no longer in that server.";
-  const channel =
-    guild.channels.cache.get(reminder.channelId) ??
-    (await fetchChannel(guild, reminder.channelId));
+  const channel = await findGuildChannel(guild, reminder.channelId);
   if (!channel || !channel.isTextBased() || !channel.isSendable()) {
     return "The channel no longer exists.";
   }

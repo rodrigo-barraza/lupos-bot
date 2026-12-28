@@ -30,6 +30,7 @@ interface Lend {
   content: string;
   attachments: Attachment[];
   embeds: Embed[];
+  poll: Message["poll"];
   /** The message's edit stamp when it was shown; a later edit makes the lend stale. */
   editedTimestamp: number | null;
   lentAtMs: number;
@@ -49,7 +50,7 @@ function liveLend(messageId: string, nowMs: number): Lend | null {
 
 /**
  * Keep what Discord sent with a "Show Lupos" interaction. Returns false
- * when the message holds nothing to lend (no text, files or embeds).
+ * when the message holds nothing to lend (no text, files, embeds or poll).
  */
 export function lendMessage(
   message: Message,
@@ -57,13 +58,17 @@ export function lendMessage(
 ): boolean {
   const attachments = [...(message.attachments?.values() ?? [])];
   const embeds = [...(message.embeds ?? [])];
-  if (!message.content && !attachments.length && !embeds.length) return false;
+  const poll = message.poll ?? null;
+  if (!message.content && !attachments.length && !embeds.length && !poll) {
+    return false;
+  }
   // Re-showing a message moves it to the newest end of the eviction order.
   lends.delete(message.id);
   lends.set(message.id, {
     content: message.content ?? "",
     attachments,
     embeds,
+    poll,
     editedTimestamp: message.editedTimestamp ?? null,
     lentAtMs: nowMs,
   });
@@ -87,6 +92,8 @@ export function withLentContent(
   nowMs: number = Date.now(),
 ): Message | null | undefined {
   if (!message || lends.size === 0) return message;
+  // The update event may not have come yet, or was missed.
+  forgetLendIfEdited(message.id, message.editedTimestamp ?? null);
   const lend = liveLend(message.id, nowMs);
   if (!lend || !isMessageContentWithheld(message)) return message;
   // The same shallow clone discord.js's own _clone makes: getters such as
@@ -97,6 +104,7 @@ export function withLentContent(
     lend.attachments.map((attachment) => [attachment.id, attachment]),
   );
   lent.embeds = [...lend.embeds];
+  lent.poll = lend.poll;
   return lent;
 }
 

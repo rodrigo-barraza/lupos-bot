@@ -65,7 +65,7 @@ export const REMINDER_DELIVERIES_PER_TICK = 25;
 export const LUPOS_PINS_COLLECTION = "LuposPins";
 /** At most one change of his pin per guild in this window. */
 export const PIN_COOLDOWN_MS = TEN_MINUTES_MS;
-/** How far apart this machine's clock and Discord's may be. */
+/** How far apart this machine's clock and Discord's may be, answer included. */
 export const PIN_CLOCK_TOLERANCE_MS = 2 * 60_000;
 
 // ─── Reading back ─────────────────────────────────────────────────────

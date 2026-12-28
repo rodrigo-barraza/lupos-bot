@@ -264,3 +264,21 @@ describe("findAnsweredAsk", () => {
     ).toBeNull();
   });
 });
+
+describe("what a lend holds", () => {
+  it("is dropped by an edit no event told of", () => {
+    lendMessage(
+      new FakeMessage("77", { content: "clean" }) as unknown as Message,
+    );
+    const edited = new FakeMessage("77", { editedTimestamp: 9 });
+    expect(withLentContent(edited as unknown as Message).content).toBe("");
+  });
+
+  it("includes a poll", () => {
+    const poll = { question: { text: "Pizza?" } };
+    const shown = Object.assign(new FakeMessage("78"), { poll });
+    expect(lendMessage(shown as unknown as Message)).toBe(true);
+    const blank = new FakeMessage("78") as unknown as Message;
+    expect(withLentContent(blank).poll).toEqual(poll);
+  });
+});

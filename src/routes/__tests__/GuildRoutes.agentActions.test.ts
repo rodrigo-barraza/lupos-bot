@@ -422,7 +422,8 @@ describe("agent action routes", () => {
   });
 
   it("POST /guild/pin and /guild/unpin → 200", async () => {
-    useScene(makeScene({ botFlags: [...MEMBER_FLAGS, PinMessages] }));
+    const mayPin = [...MEMBER_FLAGS, PinMessages];
+    useScene(makeScene({ botFlags: mayPin, requesterFlags: mayPin }));
     expect(
       await call(
         "POST",

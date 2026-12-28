@@ -23,6 +23,7 @@ import type {
   Guild,
   GuildBasedChannel,
   GuildMember,
+  GuildTextBasedChannel,
 } from "discord.js";
 import config from "#root/config.ts";
 import {
@@ -72,6 +73,18 @@ function canSeePrivateThread(
   return (
     thread.permissionsFor(member)?.has(PermissionFlagsBits.ManageThreads) ??
     false
+  );
+}
+
+/** Whether `member` can read this channel or thread. */
+export function canRead(
+  channel: GuildTextBasedChannel,
+  member: GuildMember,
+): boolean {
+  if (!channel.permissionsFor(member)?.has(READ_FLAGS)) return false;
+  return (
+    channel.type !== ChannelType.PrivateThread ||
+    canSeePrivateThread(channel, member)
   );
 }
 
