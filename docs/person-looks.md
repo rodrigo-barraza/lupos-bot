@@ -76,8 +76,9 @@ taken out.
 
 ## Developing it himself
 
-Behind a runtime switch, the server list `GUILD_IDS_LOOKS_NOTICED` in `BotSettingsService`: on in the primary server,
-off everywhere when the variable is set and empty, and off while Discord withholds Message Content.
+Behind a runtime switch, the server list `GUILD_IDS_LOOKS_NOTICED` in `BotSettingsService`: on in the primary server
+and off while Discord withholds Message Content. The environment variable only seeds the list at the first boot (set and
+empty: off everywhere); from then on it is changed through `POST /bot/settings/GUILD_IDS_LOOKS_NOTICED`, and removing every server switches noticing off.
 
 - **Noticing.** After a reply, in the same channels, a cheap call reads the members' messages for remarks on how someone
   looks or is pictured, jokes included. Each is kept 30 days as an observation and never drawn from.
@@ -127,8 +128,8 @@ Simpfarmer.
 
 Reads carry private data, and `apiAuth` lets GET requests through and lets everything through when no secret is set. The
 three routes (`routes/guild/LookRoutes.ts`) are POST and refuse when the secret is absent or the guild, requester or
-channel is missing. A change needs the source message too; seeing a look and drawing do not, since a right-click ask was
-never posted and has none.
+channel is missing. A change needs the source message too. Seeing a look and drawing need only that the requester can read
+the channel (`LookReaders`), since a right-click ask was never posted and has no message to name.
 
 ## Policy
 

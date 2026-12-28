@@ -252,7 +252,6 @@ export async function collectReferences({
   people,
   peopleToDraw,
   pictures,
-  hasImageAttachments,
   emojisInMessagePromise,
   localMongo,
   endStage,
@@ -265,7 +264,6 @@ export async function collectReferences({
   /** Those found by name, group or self-reference (PeopleToDraw). */
   peopleToDraw: Set<string>;
   pictures: PicturesByMessage;
-  hasImageAttachments: boolean;
   /** Started before the prompt was; its captions depend on nothing here. */
   emojisInMessagePromise: Promise<MessageEmojis>;
   localMongo: MongoClient;
@@ -279,7 +277,7 @@ export async function collectReferences({
 }> {
   // The message's own pictures, the one it replies to and the ones
   // further up the chain; avatars and emojis join the list below.
-  const { references, sourceIds } = await messageReferences({
+  const { references, sourceIds, uploads } = await messageReferences({
     message,
     repliedTo,
     pictures,
@@ -288,7 +286,9 @@ export async function collectReferences({
   });
   const sources = {
     sourceIds,
-    uploadHashes: hasImageAttachments ? await uploadHashesOf(message) : [],
+    uploadHashes: (
+      await Promise.all(uploads.map((upload) => uploadHashesOf(upload)))
+    ).flat(),
   };
   const imageRuleRecords = await imageRulesOf(localMongo, sources);
 

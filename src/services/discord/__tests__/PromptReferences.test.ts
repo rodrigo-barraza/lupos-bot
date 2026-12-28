@@ -33,6 +33,8 @@ const DiscordUtilityService = (
 ).default;
 const { buildAndGenerateReply } = await import("../PromptBuilder.ts");
 
+const { sha256Of } = await import("../ImageRules.ts");
+
 const PICTURE = "https://cdn.discordapp.com/attachments/1/2/a.png";
 const picture = () => ({
   attachments: new Collection([
@@ -390,6 +392,25 @@ describe("the rules of the pictures being edited", () => {
     );
     expect(sent().agentContext).toMatchObject({ drawnUserIds: [BOB_ID] });
     expect(sent().agentContext).not.toHaveProperty("castUserIds");
+  });
+
+  it("know a drawing of his somebody posted anew, when it is replied to", async () => {
+    vi.stubGlobal("fetch", async () => new Response("a drawing"));
+    const find = (query: object) => ({
+      toArray: async () =>
+        JSON.stringify(query).includes(sha256Of(Buffer.from("a drawing")))
+          ? [{ messageId: "0", userIds: [BOB_ID] }]
+          : [],
+    });
+    const collection = () => ({ findOne: async () => null, find });
+    await buildAndGenerateReply(
+      turn(asked("make it bigger", { reference: { messageId: "1" } }), {
+        before: [said("1", carol, "look", picture())],
+        localMongo: { db: () => ({ collection }) },
+      }),
+    );
+    vi.unstubAllGlobals();
+    expect(sent().agentContext).toMatchObject({ drawnUserIds: [BOB_ID] });
   });
 
   it("are left out when they can't be read", async () => {

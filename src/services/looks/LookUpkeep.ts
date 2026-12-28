@@ -13,6 +13,7 @@ import MongoService from "#root/services/MongoService.ts";
 import {
   type LookPhoto,
   type PersonLook,
+  sourcesOf,
   strengthOf,
 } from "#root/services/looks/LookRecord.ts";
 import {
@@ -21,6 +22,7 @@ import {
   looks,
   updateLook,
 } from "#root/services/looks/LookStore.ts";
+import { noteWithdrawn } from "#root/services/looks/LookWithdrawals.ts";
 
 /** Which of these messages were deleted on Discord. */
 async function deletedAmong(messageIds: string[]): Promise<Set<string>> {
@@ -32,7 +34,7 @@ async function deletedAmong(messageIds: string[]): Promise<Set<string>> {
 }
 
 const messagesOf = ({ traits, photo }: PersonLook): string[] => [
-  ...traits.flatMap(({ sources }) => sources.map(({ messageId }) => messageId)),
+  ...sourcesOf(traits),
   ...(photo ? [photo.messageId] : []),
 ];
 
@@ -133,6 +135,7 @@ async function forgetDeletedRemarks(): Promise<void> {
  * the night takes out what this could not.
  */
 export async function withdrawMessages(messageIds: string[]): Promise<void> {
+  noteWithdrawn(messageIds);
   try {
     await forgetRemarksIn(messageIds);
     const among = { $in: messageIds };

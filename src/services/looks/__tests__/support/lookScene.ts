@@ -26,6 +26,7 @@ import {
 } from "#root/services/__tests__/support/fakeMongo.ts";
 import type { LookTrait, PersonLook } from "#root/services/looks/LookRecord.ts";
 import { openLookTurn } from "#root/services/looks/LookTurns.ts";
+import { forgetWithdrawals } from "#root/services/looks/LookWithdrawals.ts";
 
 const db = vi.hoisted(() => ({ current: null as unknown }));
 const askAboutLooks = vi.hoisted(() => vi.fn());
@@ -161,6 +162,7 @@ export const askedBy = (
   });
 
 beforeEach(() => {
+  forgetWithdrawals();
   fakeDb = createFakeDb();
   db.current = fakeDb;
   kept("PersonLooks").uniqueIndexes.push(["guildId", "userId"]);

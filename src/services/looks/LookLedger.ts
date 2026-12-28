@@ -33,6 +33,14 @@ const setOutcome = async (
   return matchedCount > 0;
 };
 
+/** A look that holds stays kept, though the line then says it isn't sure. */
+const confirmKept = (changeId: string) =>
+  setOutcome(changeId, "writing", { outcome: "kept" }).catch((error: unknown) =>
+    console.warn(
+      `🪞 [LookLedger] A kept look was not written down as one: ${(error as Error)?.message ?? error}`,
+    ),
+  );
+
 /**
  * Decide an attempt and write its outcome down. `decide` works out the
  * change and returns how to write it; what it throws is why it was refused.
@@ -63,7 +71,7 @@ export async function recordAttempt<Result>(
     });
     if (!isClaimed) throw new ActionError(409, "it took too long");
     const result = await write();
-    await setOutcome(_id, "writing", { outcome: "kept" });
+    await confirmKept(_id);
     return result;
   } catch (error: unknown) {
     const reason =

@@ -86,6 +86,35 @@ describe("the receipt", () => {
     expect(changes[0].look).toBeUndefined();
   });
 
+  it("isn't sure of a look that holds but was not written down as kept", async () => {
+    const changes = kept("PersonLookChanges");
+    const update = changes.updateOne.bind(changes);
+    const confirming = vi
+      .spyOn(changes, "updateOne")
+      .mockImplementation(async (query: never, { $set }: never) => {
+        if (($set as { outcome: string }).outcome === "kept") {
+          throw new Error("no database");
+        }
+        return update(query, { $set } as never);
+      });
+    await expect(
+      recordAttempt(attempt, async () => async () => "written"),
+    ).resolves.toBe("written");
+    confirming.mockRestore();
+    expect(receiptOf(await settledAttempts(SOURCE, { waitMs: 0 }))).toBe(
+      "-# look not confirmed yet: Vesper",
+    );
+  });
+
+  it("tells of an unfinished change whatever was refused after it", () => {
+    const refusals = Array.from({ length: 6 }, (_, index) =>
+      change({ outcome: "refused", reason: `no ${index}` }),
+    );
+    const lines = receiptOf([change({ outcome: "writing" }), ...refusals])!;
+    expect(lines.split("\n")).toHaveLength(6);
+    expect(lines).toContain("not confirmed yet");
+  });
+
   it("names everything kept, and the last five refusals", () => {
     const line = receiptOf([
       ...Array.from({ length: 7 }, (_, index) =>

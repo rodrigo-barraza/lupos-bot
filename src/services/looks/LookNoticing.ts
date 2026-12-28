@@ -25,6 +25,7 @@ import {
   readLooks,
   updateLook,
 } from "#root/services/looks/LookStore.ts";
+import { isWithdrawn } from "#root/services/looks/LookWithdrawals.ts";
 import { plainWords } from "#root/services/looks/LookWords.ts";
 import BoundedMap from "#root/utilities/BoundedMap.ts";
 import { hasGatewayIntent } from "#root/wrappers/DiscordWrapper.ts";
@@ -137,6 +138,7 @@ async function keepRemarks(guildId: string, remarks: NoticedRemark[]) {
     const { off, erasedAt } = looks.get(aboutUserId) ?? {};
     const saidAt = new Date(message.createdTimestamp);
     if (off || (erasedAt && saidAt <= erasedAt)) continue;
+    if (isWithdrawn(message.id)) continue;
     await lookObservations().updateOne(
       { guildId, aboutUserId, messageId: message.id } as never,
       {

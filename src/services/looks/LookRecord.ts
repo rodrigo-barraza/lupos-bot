@@ -87,6 +87,10 @@ export const LOOK_LIMITS = {
   toldReplacementDays: 60,
 };
 
+/** The messages these traits came from. */
+export const sourcesOf = (traits: LookTrait[]): string[] =>
+  traits.flatMap(({ sources }) => sources.map(({ messageId }) => messageId));
+
 export const DAY_MS = 24 * 60 * 60 * 1000;
 
 export function emptyLook(guildId: string, userId: string): PersonLook {

@@ -12,6 +12,8 @@ import {
   YAMZ,
 } from "./support/lookScene.ts";
 
+import { ChannelType } from "discord.js";
+
 import type { DrawingSources } from "#root/services/looks/DrawingCasts.ts";
 
 const captionImages = vi.hoisted(() => vi.fn());
@@ -32,12 +34,12 @@ const photo = {
 };
 
 async function scene() {
-  const { client, guild } = server();
+  const { client, guild, channel } = server();
   for (const id of [VESPER, YAMZ]) {
     const member = await guild.members.fetch(id);
     Object.assign(member.user, { avatar: `a_${id.at(-1)}` });
   }
-  return { client, guild };
+  return { client, guild, channel };
 }
 
 describe("POST /guild/look/cast", () => {
@@ -66,6 +68,20 @@ describe("POST /guild/look/cast", () => {
         picture: { kind: "avatar", url: expect.stringContaining(YAMZ) },
       }),
     ]);
+  });
+
+  it("tells only somebody who can read the conversation", async () => {
+    keepLook(VESPER, { photo });
+    const { client, channel } = await scene();
+    const ask = () => resolveCast(client, askedBy(YAMZ, { userIds: [VESPER] }));
+    channel.type = ChannelType.PrivateThread;
+    const isIn = vi.fn();
+    const members = { cache: new Map(), fetch: isIn };
+    Object.assign(channel, { members });
+    isIn.mockRejectedValueOnce(new Error("Unknown Member"));
+    await expect(ask()).rejects.toThrow("can't read");
+    isIn.mockResolvedValueOnce({ id: YAMZ });
+    await expect(ask()).resolves.toMatchObject({ cast: [{ name: "Vesper" }] });
   });
 
   it("puts the avatar in words when asked, never the photo", async () => {

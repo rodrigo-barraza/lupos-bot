@@ -15,9 +15,9 @@ import {
   ActionError,
   fetchMember,
   isSnowflake,
-  resolveActionContext,
 } from "#root/services/discord/AgentActionGuards.ts";
 import { stillAvatarUrlOf } from "#root/services/discord/MessagePictures.ts";
+import { resolveLookReader } from "#root/services/looks/LookReaders.ts";
 import { emptyLook } from "#root/services/looks/LookRecord.ts";
 import { readLooks } from "#root/services/looks/LookStore.ts";
 import {
@@ -117,7 +117,7 @@ export async function resolveCast(
   client: Client,
   body: ActionBody,
 ): Promise<{ cast: Record<string, unknown>[] }> {
-  const { guild } = await resolveActionContext(client, body);
+  const { guild } = await resolveLookReader(client, body);
   const { userIds, inWords } = body;
   if (!Array.isArray(userIds) || !userIds.every(isSnowflake)) {
     throw new ActionError(400, "userIds must be a list of Discord ids.");

@@ -25,6 +25,7 @@ import {
   assertWithinLimits,
   recordAttempt,
 } from "#root/services/looks/LookLedger.ts";
+import { resolveLookReader } from "#root/services/looks/LookReaders.ts";
 import {
   assertMayChange,
   assertStillHolds,
@@ -38,6 +39,7 @@ import {
   type LookTrait,
   type PersonLook,
   sameWords,
+  sourcesOf,
   strengthOf,
   traitNamed,
   withoutStruck,
@@ -49,6 +51,7 @@ import {
   updateLook,
 } from "#root/services/looks/LookStore.ts";
 import { messageTelling } from "#root/services/looks/LookTurns.ts";
+import { assertStillPosted } from "#root/services/looks/LookWithdrawals.ts";
 import { plainWords } from "#root/services/looks/LookWords.ts";
 
 interface LookRequest extends ActionContext {
@@ -201,7 +204,7 @@ export async function changeLook(
           invented: false,
           sources: [
             {
-              messageId: messageTelling(sourceMessageId, look),
+              messageId: messageTelling(sourceMessageId, text),
               channelId: channel.id,
             },
           ],
@@ -213,6 +216,7 @@ export async function changeLook(
       return async () => {
         await updateLook(guild.id, subject.id, (current) => {
           assertMayChange(current, part, asker);
+          assertStillPosted(sourcesOf(told));
           assertStillHolds(current, { blocked: before.blocked, since });
           return {
             ...withPart(current, part, told, asker),
@@ -308,7 +312,7 @@ async function setBy(guild: Guild, trait: LookTrait): Promise<string> {
 
 /** Somebody's look as it stands. The photo is named only to its subject. */
 async function viewLook(client: Client, body: ActionBody) {
-  const { guild, requester } = await resolveActionContext(client, body);
+  const { guild, requester } = await resolveLookReader(client, body);
   const subject = await subjectOf(guild, body.userId);
   const look = await readLook(guild.id, subject.id);
   const now = Date.now();

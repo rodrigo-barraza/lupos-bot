@@ -25,7 +25,7 @@ export const REPLY_CHAIN_DEPTH = 4;
 export interface ChainImage extends MessagePicture {
   label: string;
   /** The message that carried the picture, so its rules can be found. */
-  messageId: string;
+  carrier: Message;
 }
 
 /**
@@ -138,7 +138,7 @@ export async function earlierChainImages(
         : `posted by ${link.member?.displayName ?? link.author?.username ?? "someone"}`;
     images.push({
       ...picture,
-      messageId: link.id,
+      carrier: link,
       label: `EARLIER IN THE REPLY CHAIN (${step} ${step === 1 ? "link" : "links"} above the replied-to message, ${whose})`,
     });
   }

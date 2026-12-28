@@ -23,6 +23,7 @@ import {
   type LookTrait,
   mayDevelop,
   type PersonLook,
+  sourcesOf,
   withOwnTrait,
 } from "#root/services/looks/LookRecord.ts";
 import {
@@ -31,6 +32,7 @@ import {
   readLook,
   updateLook,
 } from "#root/services/looks/LookStore.ts";
+import { assertStillPosted } from "#root/services/looks/LookWithdrawals.ts";
 import { plainWords } from "#root/services/looks/LookWords.ts";
 
 /** The most people one night considers, and the remarks weighed for each. */
@@ -231,6 +233,7 @@ async function applyProposal(
       return () =>
         updateLook(look.guildId, look.userId, (current) => {
           assertStillHolds(current, { blocked: look.blocked, since });
+          assertStillPosted(sourcesOf([trait]));
           const changed = withOwnTrait(current, trait);
           const stands = reasonAgainst(current, proposal, now.getTime());
           if (stands || !changed) {

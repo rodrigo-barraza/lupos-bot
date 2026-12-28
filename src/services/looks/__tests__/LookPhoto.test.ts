@@ -24,6 +24,8 @@ vi.mock("#root/utilities/GuardedFetch.ts", () => ({
 const { giveLuposMyPicture } =
   await import("#root/commands/context/thisIsMe.ts");
 
+const { withdrawMessages } = await import("../LookUpkeep.ts");
+
 const attached = (contentType: string, name = "me") => ({
   url: `https://cdn.test/${name}`,
   contentType,
@@ -33,12 +35,13 @@ const give = (
   by: string,
   contentType = "image/png",
   attachments = [attached(contentType)],
+  messageId = "55",
 ) =>
   giveLuposMyPicture({
     guildId: GUILD_ID,
     user: { id: by },
     targetMessage: {
-      id: "55",
+      id: messageId,
       channelId: CHANNEL_ID,
       author: { id: VESPER },
       attachments: new Collection(
@@ -105,6 +108,37 @@ describe("giving him a picture", () => {
     );
     const bytes = Buffer.from(lookOf(VESPER)!.photo!.data, "base64");
     expect((await sharp(bytes).metadata()).width).toBe(768);
+  });
+
+  it("passes over a PNG that moves", async () => {
+    const chunk = Buffer.from(
+      "\0\0\0\x08acTL\0\0\0\x02\0\0\0\0\0\0\0\0",
+      "latin1",
+    );
+    const still = guardedFetch.getMockImplementation()!;
+    const png = Buffer.from(await (await still()).arrayBuffer());
+    const afterHeader = 33;
+    const moving = Buffer.concat([
+      png.subarray(0, afterHeader),
+      chunk,
+      png.subarray(afterHeader),
+    ]);
+    guardedFetch.mockImplementation(
+      async () => new Response(new Uint8Array(moving)),
+    );
+    expect(await give(VESPER)).toContain("no still picture");
+    expect(askAboutLooks).not.toHaveBeenCalled();
+  });
+
+  it("keeps nothing of a message deleted while it is checked", async () => {
+    askAboutLooks.mockImplementationOnce(async () => {
+      await withdrawMessages(["56"]);
+      return { problem: "none" };
+    });
+    expect(await give(VESPER, "image/png", undefined, "56")).toContain(
+      "was deleted",
+    );
+    expect(lookOf(VESPER)).toBeUndefined();
   });
 
   it("keeps nothing for somebody who switched looks off", async () => {

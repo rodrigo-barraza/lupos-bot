@@ -30,7 +30,7 @@ const collection = (mongo: MongoClient) =>
 export interface DrawingSources {
   /** The messages that carry them. */
   sourceIds: string[];
-  /** The fingerprints of files uploaded with the request. */
+  /** The fingerprints of files uploaded with the request, or it replies to. */
   uploadHashes: string[];
 }
 

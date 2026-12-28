@@ -166,6 +166,22 @@ describe("telling him", () => {
     await withdrawMessages(["71"]);
     expect(texts()).toEqual([]);
   });
+
+  it("keeps each extra by the message that said it", async () => {
+    const both = () => {
+      startTurn(YAMZ, 1, "give vesper a red hat", [
+        { id: "71", content: "and a golden cane" },
+      ]);
+      const look = "a red hat; a golden cane";
+      const what = { userId: VESPER, part: "extras", look };
+      return changeLook(server().client, askedBy(YAMZ, what));
+    };
+    await both();
+    await withdrawMessages(["71"]);
+    expect(texts()).toEqual(["a red hat"]);
+    await withdrawMessages([say(YAMZ, 1)]);
+    expect(texts()).toEqual([]);
+  });
 });
 
 describe("what he refuses", () => {
@@ -244,6 +260,15 @@ describe("what he refuses", () => {
       askAboutLooks.mockClear();
       expect(texts()).toEqual([]);
     }
+  });
+
+  it("is a look whose message is deleted while he checks it", async () => {
+    askAboutLooks.mockImplementationOnce(async () => {
+      await withdrawMessages([say(MARIN, 5)]);
+      return { problem: "none", repeats: null };
+    });
+    await expect(tell(MARIN, log, 5)).rejects.toThrow("was deleted");
+    expect(lookOf(VESPER)).toBeUndefined();
   });
 
   it("is a look that is locked, or switched off", async () => {
@@ -335,5 +360,12 @@ describe("asking what he keeps", () => {
       hasPhoto: true,
     });
     expect(await lineFor(YAMZ)).toBeNull();
+  });
+
+  it("answers only who can read where it is asked", async () => {
+    const { client, channel } = server();
+    channel.grants[MARIN] = [];
+    const view = askedBy(MARIN, { userId: VESPER, action: "view" });
+    await expect(manageLook(client, view)).rejects.toThrow("can't");
   });
 });

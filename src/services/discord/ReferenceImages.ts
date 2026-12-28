@@ -177,7 +177,8 @@ async function repliedToReference(
  * The pictures the message brings itself: its own, the one it replies to,
  * and the ones further up the reply chain, so a remix of a remix can
  * combine every image of the gag. `sourceIds` are the messages the last
- * two came from, whose in-world rules this turn must keep.
+ * two came from, whose in-world rules this turn must keep, and `uploads`
+ * those of anyone but Lupos: a drawing of his may be posted anew in one.
  */
 export async function messageReferences({
   message,
@@ -191,27 +192,35 @@ export async function messageReferences({
   pictures: PicturesByMessage;
   history: KnownMessages;
   botId: string;
-}): Promise<{ references: ReferenceImage[]; sourceIds: string[] }> {
+}): Promise<{
+  references: ReferenceImage[];
+  sourceIds: string[];
+  uploads: Message[];
+}> {
   const references: ReferenceImage[] = [];
   const add = (reference: ReferenceImage) =>
     addReference(references, reference);
   const repliedToId = message.reference?.messageId;
   const sourceIds = repliedToId ? [repliedToId] : [];
+  const carriers = [message];
   ownReferences(message, pictures).forEach(add);
   if (repliedTo) {
     const replied = await repliedToReference(repliedTo, pictures, botId);
     if (replied) add(replied);
-    for (const { messageId, ...picture } of await earlierChainImages(
+    carriers.push(repliedTo);
+    for (const { carrier, ...picture } of await earlierChainImages(
       repliedTo,
       botId,
       history,
       pictures,
     )) {
-      sourceIds.push(messageId);
+      sourceIds.push(carrier.id);
+      carriers.push(carrier);
       add(picture);
     }
   }
-  return { references, sourceIds };
+  const uploads = carriers.filter(({ author }) => author?.id !== botId);
+  return { references, sourceIds, uploads };
 }
 
 /**

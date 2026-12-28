@@ -261,7 +261,6 @@ async function buildPrompt(
       people: input,
       peopleToDraw,
       pictures: input.messagesImagesCollection as unknown as PicturesByMessage,
-      hasImageAttachments,
       emojisInMessagePromise,
       localMongo,
       endStage,

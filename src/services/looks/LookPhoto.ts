@@ -17,6 +17,7 @@ import {
   type LookPhoto,
 } from "#root/services/looks/LookRecord.ts";
 import { updateLook } from "#root/services/looks/LookStore.ts";
+import { assertStillPosted } from "#root/services/looks/LookWithdrawals.ts";
 import { guardedFetch, readCapped } from "#root/utilities/GuardedFetch.ts";
 
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
@@ -60,12 +61,22 @@ async function download({ url }: Attachment): Promise<Buffer> {
   return readCapped(response, MAX_DOWNLOAD_BYTES);
 }
 
-/** The first picture that doesn't move: a WebP may, and its type won't say. */
+/**
+ * Whether a PNG moves: only then is there an acTL chunk before the picture's
+ * data. Sharp reads the first frame of one and calls it still.
+ */
+function isAnimatedPng(picture: Buffer): boolean {
+  if (picture.toString("latin1", 1, 4) !== "PNG") return false;
+  const control = picture.indexOf("acTL");
+  return control >= 0 && control < picture.indexOf("IDAT");
+}
+
+/** The first picture that doesn't move: its type won't say whether it does. */
 async function firstStill(message: Message): Promise<Buffer> {
   for (const attachment of picturesOf(message)) {
     const picture = await download(attachment);
     const { pages = 1 } = await sharp(picture).metadata();
-    if (pages === 1) return picture;
+    if (pages === 1 && !isAnimatedPng(picture)) return picture;
   }
   throw new ActionError(400, "There's no still picture in that message.");
 }
@@ -133,6 +144,7 @@ export async function keepPhoto(
       );
     }
     assertStillHolds(look, { blocked: look.blocked, since });
+    assertStillPosted([message.id]);
     return { ...look, photo };
   });
 }

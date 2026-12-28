@@ -11,7 +11,7 @@ import type { LookChange } from "#root/services/looks/LookStore.ts";
 import { closeLookTurn } from "#root/services/looks/LookTurns.ts";
 import { plainWords } from "#root/services/looks/LookWords.ts";
 
-/** The most lines about what was not kept; what was kept has them all. */
+/** The most lines about refusals; what was kept or still may be has them all. */
 const MAX_REFUSALS = 5;
 
 /** What a control that went through says, before the name. */
@@ -42,11 +42,12 @@ function lineOf(change: LookChange): string {
 }
 
 export function receiptOf(changes: LookChange[]): string | null {
-  const refused = changes.filter(({ outcome }) => outcome !== "kept");
-  const told = new Set(refused.slice(-MAX_REFUSALS));
+  const isRefused = ({ outcome }: LookChange) =>
+    outcome === "refused" || outcome === "expired";
+  const told = new Set(changes.filter(isRefused).slice(-MAX_REFUSALS));
   const lines = new Set(
     changes
-      .filter((change) => change.outcome === "kept" || told.has(change))
+      .filter((change) => !isRefused(change) || told.has(change))
       .map((change) => `-# ${plainWords(lineOf(change))}`),
   );
   return lines.size ? [...lines].join("\n") : null;
