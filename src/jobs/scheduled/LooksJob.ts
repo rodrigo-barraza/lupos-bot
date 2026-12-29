@@ -10,7 +10,6 @@ import BotSettingsService from "#root/services/BotSettingsService.ts";
 import MongoService from "#root/services/MongoService.ts";
 import { developLooks } from "#root/services/looks/LookDevelopment.ts";
 import { tidyLooks } from "#root/services/looks/LookUpkeep.ts";
-import { moveLoreLooks } from "#root/services/looks/LoreLooks.ts";
 import TemporalHelpers from "#root/utilities/TemporalHelpers.ts";
 
 const STATE_ID = "looksJob";
@@ -37,10 +36,7 @@ export async function runLooksNight(client: Client): Promise<void> {
 
 const LooksJob = {
   startJob(client: Client) {
-    runNowAndEveryMidnight("LooksJob", async () => {
-      await moveLoreLooks();
-      await runLooksNight(client);
-    });
+    runNowAndEveryMidnight("LooksJob", () => runLooksNight(client));
   },
 };
 

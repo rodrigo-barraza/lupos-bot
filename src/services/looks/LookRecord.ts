@@ -16,9 +16,9 @@ export type LookEffect = "replaces" | "adds";
 
 /**
  * Who a trait comes from: the person themself, another member who told him,
- * Lupos (noticed or invented), or the server lore he was written with.
+ * or Lupos (noticed or invented).
  */
-export type LookOrigin = "subject" | "member" | "lupos" | "lore";
+export type LookOrigin = "subject" | "member" | "lupos";
 
 export interface LookSource {
   messageId: string;
@@ -30,7 +30,7 @@ export interface LookTrait {
   text: string;
   effect: LookEffect;
   origin: LookOrigin;
-  /** Who said it, by user id; null for his own and for lore. */
+  /** Who said it, by user id; null for his own. */
   by: string | null;
   /** The subject set it: nobody else changes it until they release it. */
   held: boolean;
@@ -284,7 +284,7 @@ export function mayDevelop(
     (trait) =>
       trait.held ||
       // A told replacement is somebody's joke still being told.
-      ((trait.origin === "member" || trait.origin === "lore") &&
+      (trait.origin === "member" &&
         (trait.effect === "replaces" || effect === "replaces") &&
         now - trait.setAt.getTime() < LOOK_LIMITS.toldReplacementDays * DAY_MS),
   );

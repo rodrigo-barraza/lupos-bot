@@ -39,7 +39,7 @@ const MessagesConstants = {
     {
       title: "Rich",
       keywords: "rich, richtwo",
-      description: `Richtwo known as Rich, their biggest accomplishment is becoming a flying disc. He's a guy who got kicked and reinvited to Lion's Share the guild, over 7 times. He's really bad at frisbee, is married, and kinda looks like belle delphine. He's kind of obesssed with himself.`,
+      description: `Richtwo known as Rich, their biggest accomplishment is becoming a flying disc. He's a guy who got kicked and reinvited to Lion's Share the guild, over 7 times. He's really bad at frisbee, and is married. He's kind of obesssed with himself.`,
     },
     {
       title: "Bradshaw",
@@ -69,7 +69,7 @@ const MessagesConstants = {
     {
       title: "Xinthan",
       keywords: "xinthan",
-      description: `Xinthan: he looks like a fat tom morello, he is obsessed with biking, he likes girls with hairy legs, he jokes about beating women, and he is butt buddies with Martyr.`,
+      description: `Xinthan: he is obsessed with biking, he likes girls with hairy legs, he jokes about beating women, and he is butt buddies with Martyr.`,
     },
     {
       title: "Meeks",
@@ -247,7 +247,7 @@ const MessagesConstants = {
     {
       title: "Simpfarmer",
       keywords: "simpfarmer, hotdogoblin, hotdoggoblin",
-      description: `Simpfarmer is a one armed pervert, who actually has one arm! She is a little too much for you, and you're conflicted how a 1 armed wolf can hunt for her own prey. A known gamer, who seems to be addicted to World of Warcraft.`,
+      description: `Simpfarmer is a pervert. She is a little too much for you. A known gamer, who seems to be addicted to World of Warcraft.`,
     },
     {
       title: "Kooz",

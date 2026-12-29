@@ -23,13 +23,13 @@ image and other images into the mix."
 
 `PersonLooks` in the `lupos` database, unique on `{guildId, userId}`, written with a revision check.
 
-| field           | holds                                                                                                                                                                                                                   |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `traits`        | one each for body, face, hair and clothes, and up to three extras: text (120 characters), `replaces` or `adds`, origin (`subject`, `member`, `lupos`, `lore`), who, the source messages and channel, created, last seen |
-| `photo`         | one, given by the subject, resized and kept in the document: the MinIO bucket is publicly readable                                                                                                                      |
-| `blocked`       | the last 20 ideas the subject struck                                                                                                                                                                                    |
-| `locked`, `off` | only the subject may change it; keep nothing                                                                                                                                                                            |
-| `erasedAt`      | when it was last erased: nothing said before that counts any more                                                                                                                                                       |
+| field           | holds                                                                                                                                                                                                           |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `traits`        | one each for body, face, hair and clothes, and up to three extras: text (120 characters), `replaces` or `adds`, origin (`subject`, `member`, `lupos`), who, the source messages and channel, created, last seen |
+| `photo`         | one, given by the subject, resized and kept in the document: the MinIO bucket is publicly readable                                                                                                              |
+| `blocked`       | the last 20 ideas the subject struck                                                                                                                                                                            |
+| `locked`, `off` | only the subject may change it; keep nothing                                                                                                                                                                    |
+| `erasedAt`      | when it was last erased: nothing said before that counts any more                                                                                                                                               |
 
 `PersonLookChanges` holds every attempt with its outcome for 90 days: the receipt and the limits read it. An attempt is
 written down as `pending`, claimed as `writing` once it passed every check, and `kept` only when the look holds it
@@ -120,9 +120,8 @@ strike, clear, switch off and remove the photo for others.
 
 A strike stops the idea being kept or added to a drawing. Someone can still ask for it in words, once, as today.
 
-Seven hand-written looks move into records of origin `lore`, once (`LoreLooks`): they don't fade, anyone may replace
-them, and a struck one stays away. Three stay in the lore because no member was found for them: Rich, Xinthan and
-Simpfarmer.
+Everyone starts without a look (the owner, 2026-12-28: "We are starting this fresh for everyone"): the ones written by
+hand in the lore were taken out and not moved into records.
 
 ## Safety of the routes
 
@@ -145,7 +144,7 @@ A drawn portrait used as a reference waits until pictures show that text is not 
   message and matching lore absent from the model's whole input.
 - A `people` entry with a description is refused; an id outside the server returns nothing; the routes refuse without
   the secret.
-- A struck idea stays out in other words, by the nightly change, and for a moved look (Monad).
+- A struck idea stays out in other words, and by the nightly change.
 - The receipt matches the database when kept, refused, timed out and never called, and after a reaction alone.
 - "Draw This" and "draw the person I'm replying to" include that person, with and without an avatar.
 - Sixty nights of invented observations never break the limits above.

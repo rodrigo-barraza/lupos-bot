@@ -70,7 +70,7 @@ export function tidied(
       ({ messageId }) => !deleted.has(messageId),
     );
     // Any remark he noticed bears a trait out; one he was told needs every
-    // message it was put together from. Lore never had one to lose.
+    // message it was put together from.
     const lost = trait.sources.length - sources.length;
     const borneOut = trait.origin === "lupos" ? sources.length : !lost;
     if (lost && !borneOut) return [];

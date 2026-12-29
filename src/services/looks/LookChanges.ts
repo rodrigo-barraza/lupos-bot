@@ -305,7 +305,6 @@ async function nameOf(guild: Guild, userId: string | null): Promise<string> {
 }
 
 async function setBy(guild: Guild, trait: LookTrait): Promise<string> {
-  if (trait.origin === "lore") return "the server's lore";
   if (trait.origin === "lupos") {
     return trait.invented ? "you made it up" : "you noticed it in chat";
   }
